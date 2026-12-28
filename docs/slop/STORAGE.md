@@ -41,13 +41,13 @@ A block lookup table and summary counts can be rebuilt. Local versions and tombs
 
 A custom engine also needs a recovery format, corruption detection, space reclamation and upgrades. SQL compatibility and compatibility with Syncthing database files are separate from BEP interoperability.
 
-## Decision, 2026-12-28: iterate, do not adopt
+## Journal-only baseline, 2026-12-28: iterate, do not adopt
 
 Keep the grouped base and ordered delta as an experiment. Keep SQLite as the control. Do not use the journal as the only copy of a folder index.
 
 At one million paths, a full scan with a digest after sparse edits took 89 ms versus 1.04 s for SQLite. Recovery peaked at 832 MiB versus 270 MiB for SQLite. The journal grows with every edit. Compaction only replaces the in-memory base.
 
-The next experiment needs a durable snapshot and a bounded journal suffix. Test crashes across snapshot publication and log retirement before any test with real data. Require the reference state after each crash. Measure peak memory and bytes on disk after repeated edits to a fixed set of paths. Reject this design if space grows with history or recovery still needs the whole delta in RAM.
+The checkpoint experiment below tests a durable snapshot and a bounded journal suffix. Test crashes across snapshot publication and log retirement before any test with real data. Require the reference state after each crash. Measure peak memory and bytes on disk after repeated edits to a fixed set of paths. Reject this design if space grows with history or recovery still needs the whole delta in RAM.
 
 ### Functional evidence
 
@@ -100,5 +100,51 @@ for n in 100000 1000000; do
 done
 for e in index sqlite sqlite index index sqlite; do
   "$(which time)" -f 'rss_kb=%M elapsed=%e' zig-out/bin/index-bench --engine "$e" --paths 1000000 --recover
+done
+```
+
+## Checkpoints, 2026-12-28: keep bounded replay, iterate on rewrite cost
+
+The snapshot removes the need to load all history into the tree. At one million paths, recovery took 167 ms and peak RSS was 227 MiB. The earlier journal-only test took 2.54 s and 832 MiB without the sparse edits. Both results use a warm OS cache.
+
+Do not adopt this file layout yet. At 2,902,341 paths, replacement wrote a 309,487,784-byte snapshot and blocked the sole writer for about 728 ms. At the 8 MiB cap, that is roughly 37 bytes of snapshot per journal byte, before the journal itself. The test forced replacement earlier, after 4,818,912 journal bytes. These are logical file sizes, not device write counts. The old and new files coexist until rename.
+
+The next comparison needs sustained edits, not another fresh load. Compare full replacement against independent sorted path ranges with a cap on total replay. Measure bytes per acknowledged edit, writer stalls and peak RSS. Include clustered edits, uniformly scattered edits and paths with little shared text. Require crash tests for any new publication protocol.
+
+### File and failure model
+
+`src/index/checkpoint.zig` uses one active file in a private directory. The snapshot header identifies the journal boundary. The writer closes the old handle, writes a fresh temporary snapshot, syncs it, renames it over the active file and syncs the directory. The next publish removes a stale temporary file. Open never promotes one. Open syncs the directory before any new suffix writes.
+
+`apply` returns `CheckpointRequired` before a batch crosses 8 MiB. The caller must close, publish the current view, reopen into an empty index and retry that batch. Other errors end the session. A successful append followed by an allocation failure can leave an unacknowledged batch on disk. A writeback failure still requires restoration from verified data. The cap bounds journal bytes, not base memory or total startup time.
+
+`checkpoint_test.zig` injects stops before and after file sync, rename and directory sync. Each test checks an acknowledged suffix from before the stop and a subsequent commit after reopen. This checks software ordering, not real power loss. `churn_test.zig` compares against SQLite through three forced replacements on 1,024 long keys. Tests also cover a suffix of exactly 8 MiB, every byte cut and single-bit flip in a snapshot fixture, and invalid lengths with repaired checksums.
+
+`proofs/Syncomatic/Checkpoint.lean` proves that equivalent valid snapshots remain equivalent after any future batch sequence. The rename theorem assumes a complete old or new generation. It does not establish those filesystem semantics.
+
+### Isolated changes
+
+- `f387c67`: grouped streaming snapshot and bounded suffix. At 1M paths, median initial publish took 627 ms and open took 573 ms.
+- `a0586e5`: `stdx.hash.crc32c` replaced the snapshot's IEEE CRC. The first three 1M runs gave 235 ms for publish and 164 ms for open. Journal records did not change.
+- `3b69e53`: each sorted path stores a shared prefix length and the remaining bytes. The 1M snapshot fell from 181,690,477 to 106,020,397 bytes. In three interleaved runs per layout, median opens took 164 versus 156 ms at 1M and 934 versus 947 ms at 2.9M. Keep this change for space, not speed. Synthetic names share unusually long prefixes. Version 3 rejects earlier experimental formats. There is no migration.
+
+### Results after sparse edits
+
+The same host, build mode and SQLite settings as above apply. Both engines receive one edit per hundred paths in batches of at most 1,024. The index timer covers open, snapshot decode and suffix replay. The SQLite timer includes a full scan, not just open. SQLite can answer a point query without that scan. These numbers do not rank time to first query.
+
+| Paths | Index open | Index replacement | SQLite reopen + scan | Peak RSS index / SQLite | Snapshot + suffix bytes | SQLite bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 14.9 ms | 29.4 ms | 104 ms | 37 / 51 MiB | 10,603,047 + 166,032 | 45,117,440 |
+| 1,000,000 | 167 ms | 243 ms | 986 ms | 227 / 274 MiB | 106,020,397 + 1,660,320 | 451,162,112 |
+| 2,902,341 | 940 ms | 728 ms | 2,855 ms | 590 / 279 MiB | 307,702,290 + 4,818,912 | 1,310,605,312 |
+
+Medians use three processes per cell, plus the three interleaved version 3 runs at each larger size. RSS includes setup and verification. The 1M opens ranged from 154 to 271 ms. Each index process also reopened the replacement with an empty suffix. All digests matched the trace and SQLite: `5c9e6bfc8629890a`, `549ccf75c0741a98` and `ea270d521c313bdc` respectively.
+
+```sh
+set -e
+zig build index-bench -Doptimize=fast
+for n in 100000 1000000 2902341; do
+  for e in index sqlite sqlite index index sqlite; do
+    "$(which time)" -f 'rss_kb=%M' zig-out/bin/index-bench --engine "$e" --paths "$n" --recover --checkpoint
+  done
 done
 ```

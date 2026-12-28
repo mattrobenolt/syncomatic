@@ -27,7 +27,7 @@ Keep this file short. Update it when commands, constraints or project decisions 
 ## Working notes
 
 - [Project plan](docs/slop/PLAN.md): proposed scope, independent components and interop tests.
-- [Storage investigation](docs/slop/STORAGE.md): observed workload and experiments. SQLite is the baseline. The grouped index is experimental. It needs bounded recovery before adoption.
+- [Storage investigation](docs/slop/STORAGE.md): observed workload and experiments. SQLite is the baseline. The grouped index is experimental. Recovery has a bounded journal. Each checkpoint still rewrites the entire snapshot.
 
 ## Development
 
@@ -45,7 +45,7 @@ Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do 
 - `just fixtures` regenerates the BEP reference fixtures in `src/bep/testdata`; `just check-fixtures` verifies the committed files.
 - `just check` builds the executable, runs Zig and Go tests, lints, and verifies the committed fixtures. Run it before each commit.
 - `just release` builds the optimized executable.
-- `just index-bench --engine index --paths 100000` runs the native storage benchmark. Use `--engine sqlite` for the control. Add `--recover` for replay tests.
+- `just index-bench --engine index --paths 100000` runs the native storage benchmark. Use `--engine sqlite` for the control. Add `--recover` for full journal replay. Add `--recover --checkpoint` for sparse edits and snapshot recovery.
 
 Check baskingspot libraries before you write a new primitive. Use `cli.Args` for flags and `stdx.stdio` for CLI output. For performance claims, record the workload, baseline and reproduction command.
 
