@@ -4,7 +4,7 @@ abbrev DeviceId :=
   Nat
 
 abbrev VersionVector :=
-  DeviceId -> Nat
+  DeviceId → Nat
 
 def a : VersionVector := fun device =>
   match device with

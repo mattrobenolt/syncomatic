@@ -1,3 +1,4 @@
+import Syncomatic.CompactIndex
 import Syncomatic.VersionVector
 
 /-!
