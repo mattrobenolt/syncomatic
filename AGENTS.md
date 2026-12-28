@@ -14,6 +14,8 @@ Use `design-for-verification` for design and tests. Apply `zig-017` and `tiger-s
 
 The lead agent owns integration. Review the diff and run the relevant checks before you accept a worker’s result. Return defects to the worker for correction.
 
+Use `baskingspot/testingx` for Zig fixtures and benchmarks, not just the test runner. Check `fixtures`, `hex`, `b64`, `txtar` and `bench` before you write custom helpers. Include this requirement in worker assignments.
+
 ## Where notes belong
 
 Put agent work in `docs/slop/`. This includes draft designs, investigations, benchmark logs and handoff notes. Update the relevant note instead of adding a session transcript.
@@ -29,12 +31,16 @@ Keep this file short. Update it when commands, constraints or project decisions 
 
 ## Development
 
-Use the Nix shell through `direnv allow` or `nix develop`. Add tools to `flake.nix`, not the global environment. The flake selects Zig from `minimum_zig_version` in `build.zig.zon`.
+Use the Nix shell through `direnv allow` or `nix develop`. Add tools to `flake.nix`, not the global environment. The flake selects Zig from `minimum_zig_version` in `build.zig.zon` and provides Go for `tools/bepref`, a separate Go module.
+
+Format and lint by language: Zig with `ziglint` and `zig fmt`, Go with `gofmt` and `go vet`. `just fmt` and `just lint` enforce both; the `gofmt` check and `go vet` are mandatory gates in `just check`.
 
 - `just run --help` runs the CLI.
-- `just test` runs the unit tests with `testingx`.
-- `just fmt` formats Zig sources.
-- `just check` builds the executable and runs tests and lint. Run it before each commit.
+- `just test` runs the Zig unit tests with `testingx`; `just test-go` runs the Go tests in `tools/bepref`.
+- `just fmt` formats Zig and Go sources.
+- `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`.
+- `just fixtures` regenerates the BEP reference fixtures in `src/bep/testdata`; `just check-fixtures` verifies the committed files.
+- `just check` builds the executable, runs Zig and Go tests, lints, and verifies the committed fixtures. Run it before each commit.
 - `just release` builds the optimized executable.
 
 Check baskingspot libraries before you write a new primitive. Use `cli.Args` for flags and `stdx.stdio` for CLI output. For performance claims, record the workload, baseline and reproduction command.

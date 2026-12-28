@@ -26,6 +26,7 @@
               zig
             ];
             packages = with pkgs; [
+              go
               hyperfine
               sqlite
               syncthing

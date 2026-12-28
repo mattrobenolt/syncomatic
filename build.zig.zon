@@ -17,6 +17,11 @@
             .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
             .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
         },
+        // Wire schemas and deterministic encoding for the BEP messages.
+        .protobuf = .{
+            .url = "https://baskingspot.dev/protobuf/v0.3.0.tar.gz",
+            .hash = "protobuf-0.3.0-cwbb_dIEAwDjSyKKCWVhO__A_tFKCsT1Ww4hWfLDMEid",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }
