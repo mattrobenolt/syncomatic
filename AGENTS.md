@@ -4,6 +4,16 @@ Syncomatic is a Zig implementation of Syncthing’s Block Exchange Protocol for 
 
 The project tests whether we can build a compatible peer, improve performance and exercise baskingspot libraries in a real application.
 
+## Delegation and review
+
+The lead agent works with Matt on scope and design. Delegate implementation and fixes to subagents. The only exception is an experiment that Matt and the lead agent work on together.
+
+Read `model-guide` before each assignment. Choose the model for the task. Give each worker a clear scope and an independent way to check the result.
+
+Use `design-for-verification` for design and tests. Apply `zig-017` and `tiger-style` to Zig implementation and review.
+
+The lead agent owns integration. Review the diff and run the relevant checks before you accept a worker’s result. Return defects to the worker for correction.
+
 ## Where notes belong
 
 Put agent work in `docs/slop/`. This includes draft designs, investigations, benchmark logs and handoff notes. Update the relevant note instead of adding a session transcript.
