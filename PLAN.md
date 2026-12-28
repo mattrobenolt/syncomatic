@@ -21,10 +21,19 @@ The watcher reports hints, not an exact change log. Syncomatic owns debounce, sc
 
 ### No new library yet
 
-- **Storage:** SQLite is the first candidate. A thin local adapter can test it against the actual workload. An in-memory `stdx.btree` does not supply durable transactions.
-- **Self-signed certificates:** `syncthing generate` supplies disposable test identities. Native issuance only matters if Syncomatic must bootstrap a device on its own.
+- **Storage:** The [index investigation](STORAGE.md) uses SQLite as a baseline. The engine choice remains open.
+- **Self-signed certificates:** `syncthing generate` supplies disposable test identities. Native issuance needs a library API, not a call to `scute`.
 - **Codecs:** `protobuf`, `compress.lz4`, `crypto.sha2` and `text.normalize` cover the underlying formats. Interop tests must prove the combinations.
-- **Connectivity:** TCP needs no QUIC dependency. Static addresses need no discovery service. WAN access still needs a reachable endpoint.
+
+Upstream issues: [Base32](https://github.com/baskingspot/stdx/issues/68), [peer identity](https://github.com/baskingspot/tls/issues/280) and [certificate creation](https://github.com/baskingspot/crypto/issues/68).
+
+## Transport and I/O targets
+
+Linux and macOS are the only targets. Prefer `baskingspot/quic` for direct BEP when both peers support it. Keep TCP with `baskingspot/tls` for interoperability and fallback. The fixed TCP proof isolates the wire format from transport work. An early independent QUIC test must prove peer identity and bidirectional block exchange with stock Syncthing in both connection roles.
+
+Discovery includes local IPv4 broadcast, local IPv6 multicast and global HTTPS queries and announcements. Relay pool discovery and relay sessions provide a separate fallback. NAT traversal needs separate tests because discovery alone does not establish reachability.
+
+Use `std.Io` at application boundaries. Compare [zio](https://github.com/lalinsky/zio) with a dedicated `baskingspot/uring` path for Linux scans and block I/O. The zio runtime offers fibers and Linux io_uring. On macOS it uses kqueue for sockets and workers for file operations. Measure syscall batches, CPU time and throughput at equal concurrency. Include a warm metadata scan and a cold block transfer.
 
 ## Independent work in Syncomatic
 
@@ -64,11 +73,11 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
 ### Decisions before implementation expands
 
 - **First transfer:** The proposal pulls a file. A sender-first proof instead tests our scanner and block server without any remote writes to our tree.
-- **State and migration:** The proposal starts with a private SQLite schema and fresh test identities. Existing identity reuse and history import need a separate cutover design.
-- **WAN:** A fixed reachable address is the smallest option. Dynamic peers can require global discovery, NAT traversal or relay support. LAN discovery alone cannot replace the observed route.
+- **State and migration:** The sandbox starts with fresh test identities. Identity reuse and history import need a separate cutover design.
+- **WAN:** The replacement rehearsal needs tests for direct QUIC, TCP fallback, discovery and relay access.
 - **Operations:** A native config and CLI are enough for the sandbox. The replacement needs an inventory of callers that depend on Syncthing XML, REST or service conventions.
 
-QUIC, parallel connections, encrypted folders, version archives, ownership, extended attributes and a web GUI are outside the proposed first replacement.
+Parallel connections, encrypted folders, version archives, ownership, extended attributes and a web GUI are outside the proposed first replacement.
 
 ## References
 
