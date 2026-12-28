@@ -1,0 +1,22 @@
+.{
+    .name = .syncomatic,
+    .version = "0.0.0",
+    .fingerprint = 0xf52d7907e2f7f8ec,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .testingx = .{
+            .url = "https://baskingspot.dev/testingx/v0.6.0.tar.gz",
+            .hash = "testingx-0.6.0-ib95-yaGAwC1_nvSTOk8ktbCgVfBtDAVTCjNKgXRxBeo",
+            .lazy = true,
+        },
+        .stdx = .{
+            .url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz",
+            .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
+        },
+        .cli = .{
+            .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
+            .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
