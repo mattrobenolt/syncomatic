@@ -69,6 +69,13 @@ const RecordStatus = enum {
     incomplete,
 };
 
+/// Return the exact encoded size of one batch, including header and trailer.
+/// Input validation is identical to `append`, so callers can enforce a size
+/// bound without modifying either their index or the journal.
+pub fn encodedSize(changes: []const Change) !u32 {
+    return record_overhead + try encodedPayloadSize(changes);
+}
+
 /// Append one atomic batch at `File.length` and synchronize it before success.
 ///
 /// The caller must establish a clean boundary as described above; this function
@@ -76,8 +83,8 @@ const RecordStatus = enum {
 /// is modified. A non-sync error requires successful recovery before another
 /// append; a sync/writeback error is fatal for the file as described above.
 pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !void {
-    const payload_size = try encodedPayloadSize(changes);
-    const record_size: u32 = record_overhead + payload_size;
+    const record_size = try encodedSize(changes);
+    const payload_size = record_size - record_overhead;
     const record = try gpa.alloc(u8, record_size);
     defer gpa.free(record);
     encodeRecord(record, changes, payload_size);
@@ -93,8 +100,21 @@ pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !v
 /// writeback failure before any replay; such failure is fatal for the file.
 /// `receiver.apply(changes)` must copy data it needs after the callback returns.
 pub fn recover(io: Io, file: Io.File, gpa: Allocator, receiver: anytype) !void {
+    try recoverFrom(io, file, gpa, 0, receiver);
+}
+
+/// Recover only the journal suffix beginning at a verified snapshot boundary.
+/// The prefix is neither scanned nor truncated. All other semantics are the
+/// same as `recover`; an offset past EOF is `error.CorruptJournal`.
+pub fn recoverFrom(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    offset: u64,
+    receiver: anytype,
+) !void {
     try file.sync(io);
-    try scan(io, file, gpa, receiver);
+    try scan(io, file, gpa, offset, receiver);
 }
 
 fn encodedPayloadSize(changes: []const Change) !u32 {
@@ -155,9 +175,16 @@ fn encodeEntry(writer: *Io.Writer, entry: Entry) void {
     writer.writeAll(&revision.block_hash) catch unreachable;
 }
 
-fn scan(io: Io, file: Io.File, gpa: Allocator, receiver: anytype) !void {
+fn scan(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    start: u64,
+    receiver: anytype,
+) !void {
     const file_size = try file.length(io);
-    var offset: u64 = 0;
+    if (start > file_size) return error.CorruptJournal;
+    var offset = start;
     while (offset < file_size) {
         var header_bytes: [header_size]u8 = undefined;
         const header_read = try file.readPositionalAll(io, &header_bytes, offset);

@@ -20,6 +20,7 @@ const stdio = stdx.stdio;
 const testingx = @import("testingx");
 
 const Checksum = @import("bench_checksum.zig").Checksum;
+const checkpoint = @import("checkpoint.zig");
 const Index = @import("Index.zig");
 const journal = @import("journal.zig");
 const Sqlite = @import("Sqlite.zig");
@@ -42,6 +43,8 @@ const journal_filename = "index.log";
 const database_filename = "index.sqlite";
 const sample_seed: u64 = 0x9E37_79B9_7F4A_7C15;
 const sqlite_cache_kib: u32 = 262_144;
+// At this cap the 1% sparse edit suffix is 8,301,568 bytes, below 8 MiB.
+const checkpoint_paths_max: u32 = 5_000_000;
 
 const usage =
     \\Usage: index-bench [--engine sqlite|index] [--paths N] [testingx options]
@@ -54,6 +57,8 @@ const usage =
     \\  --paths N               Synthetic paths to create, at least 64 (default: 100000).
     \\  --recover               Initial load, then one fixed 1x journal recover+compact
     \\                          or SQLite reopen+scan; verify and report the digest.
+    \\  --checkpoint            With --recover: index publish/reopen with a sparse
+    \\                          suffix, or SQLite load, sparse edits, reopen+scan.
     \\  -h, --help              Show this help.
     \\
     \\testingx benchmark options:
@@ -66,7 +71,8 @@ const usage =
     \\Normal suites pass testingx options through; the durable suite overrides
     \\--benchtime with a fixed 64 measured transactions per repeat. --recover
     \\runs one fixed 1x task and ignores --benchtime, --count, --filter,
-    \\--parallelism and --disasm.
+    \\--parallelism and --disasm. --checkpoint requires --recover and caps
+    \\--paths at 5000000 so the sparse suffix stays under 8 MiB.
     \\
 ;
 
@@ -76,6 +82,7 @@ const CliOptions = struct {
     engine: Engine = .sqlite,
     paths: u32 = default_paths,
     recover: bool = false,
+    checkpoint: bool = false,
     help: bool = false,
     bench_args: std.ArrayList([]const u8) = .empty,
 };
@@ -194,9 +201,7 @@ fn run(init: std.process.Init) !u8 {
         stdio.out.writeAll(usage);
         return 0;
     }
-    if (parsed.recover) {
-        return executeRecover(init, &parsed, arena);
-    }
+    if (parsed.recover) return executeRecover(init, &parsed, arena);
     return execute(init, &parsed, arena);
 }
 
@@ -274,6 +279,10 @@ fn parseArgs(allocator: Allocator, args: *cli.Args) !CliOptions {
         .positional => return error.UnexpectedPositional,
         .option => |opt| try parseOption(allocator, args, &parsed, opt),
     };
+    if (parsed.checkpoint and !parsed.recover) return error.InvalidCheckpoint;
+    if (parsed.checkpoint and parsed.paths > checkpoint_paths_max) {
+        return error.InvalidPaths;
+    }
     return parsed;
 }
 
@@ -301,6 +310,10 @@ fn parseOption(
     }
     if (opt.isSwitch("recover", null)) {
         parsed.recover = true;
+        return;
+    }
+    if (opt.isSwitch("checkpoint", null)) {
+        parsed.checkpoint = true;
         return;
     }
     try appendBenchOption(allocator, args, parsed, opt);
@@ -587,6 +600,15 @@ fn loadIndexInto(
     try journal_file.sync(io);
 }
 
+fn loadIndexBase(index: *Index, paths_count: u32) !void {
+    var path_buf: [128]u8 = undefined;
+    var path_index: u32 = 0;
+    while (path_index < paths_count) : (path_index += 1) {
+        const path = trace.path(&path_buf, path_index);
+        try index.append(path, initialEntries(path_index));
+    }
+}
+
 fn loadIndexBatch(
     index: *Index,
     paths: [][128]u8,
@@ -614,13 +636,13 @@ fn loadIndexBatch(
     return change_count;
 }
 
-fn buildSparseChanges(ctx: *Context, arena: Allocator) ![]types.Change {
-    const count: u32 = (ctx.paths - 1) / sparse_stride + 1;
+fn buildSparseChanges(paths_count: u32, arena: Allocator) ![]types.Change {
+    const count: u32 = (paths_count - 1) / sparse_stride + 1;
     const paths = try arena.alloc([128]u8, @intCast(count));
     const changes = try arena.alloc(types.Change, @intCast(count));
     var ordinal: u32 = 0;
     var path_index: u32 = 0;
-    while (path_index < ctx.paths) : (path_index += sparse_stride) {
+    while (path_index < paths_count) : (path_index += sparse_stride) {
         const device: u8 = @intCast(ordinal % device_count);
         const path = trace.path(&paths[ordinal], path_index);
         changes[ordinal] = .{
@@ -634,7 +656,7 @@ fn buildSparseChanges(ctx: *Context, arena: Allocator) ![]types.Change {
 }
 
 fn applySparseEdits(ctx: *Context, arena: Allocator) !void {
-    const changes = try buildSparseChanges(ctx, arena);
+    const changes = try buildSparseChanges(ctx.paths, arena);
     switch (ctx.store) {
         .sqlite => |*sqlite| try sqlite.apply(changes),
         .index => |*index_store| try applySparseIndex(ctx, index_store, changes),
@@ -657,6 +679,32 @@ fn applySparseIndex(
     }
 }
 
+fn applySparseSqlite(sqlite: *Sqlite, changes: []const types.Change) !void {
+    var start: u32 = 0;
+    const total: u32 = @intCast(changes.len);
+    while (start < total) {
+        const end = @min(start + journal_batch_changes, total);
+        try sqlite.apply(changes[start..end]);
+        start = end;
+    }
+}
+
+fn applyCheckpointChanges(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    index: *Index,
+    changes: []const types.Change,
+) !void {
+    var start: u32 = 0;
+    const total: u32 = @intCast(changes.len);
+    while (start < total) {
+        const end = @min(start + journal_batch_changes, total);
+        try checkpoint.apply(io, file, gpa, index, changes[start..end]);
+        start = end;
+    }
+}
+
 fn applyFinalEdits(ctx: *Context) !void {
     var index: u32 = 0;
     while (index < edit_path_count) : (index += 1) {
@@ -666,7 +714,20 @@ fn applyFinalEdits(ctx: *Context) !void {
     try ctx.store.applyDurable(ctx.gpa, ctx.io, ctx.changes);
 }
 
+const TraceEdits = enum {
+    sparse_only,
+    sparse_and_final,
+};
+
 fn traceFinalChecksum(paths: u32) Checksum {
+    return traceEditedChecksum(paths, .sparse_and_final);
+}
+
+fn traceSparseChecksum(paths: u32) Checksum {
+    return traceEditedChecksum(paths, .sparse_only);
+}
+
+fn traceEditedChecksum(paths: u32, edits: TraceEdits) Checksum {
     var checksum: Checksum = .empty;
     var path_buf: [128]u8 = undefined;
     var index: u32 = 0;
@@ -681,8 +742,12 @@ fn traceFinalChecksum(paths: u32) Checksum {
                     entry = trace.edit(index, device, sparse_edit_round);
                 }
             }
-            if (index < edit_path_count and device == @as(u8, @intCast(index % device_count))) {
-                entry = trace.edit(index, device, final_edit_round);
+            if (edits == .sparse_and_final) {
+                if (index < edit_path_count and
+                    device == @as(u8, @intCast(index % device_count)))
+                {
+                    entry = trace.edit(index, device, final_edit_round);
+                }
             }
             if (entry) |present| checksum.add(path, device, &present);
         }
@@ -768,6 +833,7 @@ fn runRecoverSuite(
     engine: Engine,
     name: []const u8,
     func: testingx.Function,
+    emit_environment: bool,
 ) !bool {
     var options = try parseBenchOptions(allocator, bench_args);
     options.benchtime = .{ .count = 1 };
@@ -775,6 +841,7 @@ fn runRecoverSuite(
     options.filter = null;
     options.disasm = null;
     options.parallelism = 1;
+    if (!emit_environment) options.emit_environment = false;
     try addCacheMetadata(allocator, &options, engine);
     var suite: testingx.B = .init(allocator, io, options);
     defer suite.deinit();
@@ -827,10 +894,16 @@ fn executeRecover(init: std.process.Init, parsed: *const CliOptions, arena: Allo
     defer dir.close(io);
 
     return switch (parsed.engine) {
-        .index => recoverIndex(io, gpa, arena, dir, parsed),
+        .index => if (parsed.checkpoint)
+            checkpointIndex(io, gpa, arena, dir, parsed)
+        else
+            recoverIndex(io, gpa, arena, dir, parsed),
         .sqlite => blk: {
             const db_path = try arena.printSentinel("{s}/{s}", .{ dir_path, database_filename }, 0);
-            break :blk recoverSqlite(io, arena, dir, db_path, parsed);
+            break :blk if (parsed.checkpoint)
+                checkpointSqlite(io, arena, dir, db_path, parsed)
+            else
+                recoverSqlite(io, arena, dir, db_path, parsed);
         },
     };
 }
@@ -873,6 +946,7 @@ fn recoverIndex(
         .index,
         "RecoverJournal",
         benchmarkRecoverJournal,
+        true,
     );
     var restored: Checksum = .empty;
     ctx.index.scan("", restored.visitor());
@@ -914,6 +988,7 @@ fn recoverSqlite(
         .sqlite,
         "ReopenSqliteScan",
         benchmarkReopenSqliteScan,
+        true,
     );
     var restored: Checksum = .empty;
     {
@@ -930,6 +1005,199 @@ fn recoverSqlite(
             "restored_checksum=0x{x:0>16} restored_entries={d}\n",
         .{ parsed.paths, database_bytes, restored.finish(), restored.count },
     );
+    return if (ok) 0 else 1;
+}
+
+const CheckpointPublishContext = struct {
+    io: Io,
+    gpa: Allocator,
+    dir: Io.Dir,
+    index: *const Index,
+};
+
+const CheckpointOpenContext = struct {
+    io: Io,
+    gpa: Allocator,
+    dir: Io.Dir,
+    index: Index,
+    file: ?Io.File = null,
+};
+
+var checkpoint_publish_context: *CheckpointPublishContext = undefined;
+var checkpoint_open_context: *CheckpointOpenContext = undefined;
+
+fn benchmarkCheckpointPublish(b: *testingx.B) !void {
+    const ctx = checkpoint_publish_context;
+    while (try b.loop()) {
+        try checkpoint.publish(ctx.io, ctx.dir, ctx.gpa, ctx.index);
+    }
+}
+
+fn benchmarkCheckpointOpen(b: *testingx.B) !void {
+    const ctx = checkpoint_open_context;
+    while (try b.loop()) {
+        ctx.file = try checkpoint.open(ctx.io, ctx.dir, ctx.gpa, &ctx.index);
+    }
+}
+
+fn checkpointSqlite(
+    io: Io,
+    arena: Allocator,
+    dir: Io.Dir,
+    db_path: [:0]const u8,
+    parsed: *const CliOptions,
+) !u8 {
+    {
+        var initial: Sqlite = try openSqlite(db_path);
+        defer initial.deinit();
+        try loadSqlite(&initial, parsed.paths);
+        const changes = try buildSparseChanges(parsed.paths, arena);
+        try applySparseSqlite(&initial, changes);
+    }
+    const initial = traceChecksum(parsed.paths, parsed.paths);
+    const expected = traceSparseChecksum(parsed.paths);
+    stdio.out.print(
+        "engine=sqlite mode=checkpoint paths={d} initial_checksum=0x{x:0>16} initial_entries={d}\n",
+        .{ parsed.paths, initial.finish(), initial.count },
+    );
+
+    recover_sqlite_path = db_path;
+    const ok = try runRecoverSuite(
+        arena,
+        io,
+        parsed.bench_args.items,
+        .sqlite,
+        "ReopenSqliteScan",
+        benchmarkReopenSqliteScan,
+        true,
+    );
+    var restored: Checksum = .empty;
+    {
+        var sqlite: Sqlite = try openSqlite(db_path);
+        defer sqlite.deinit();
+        try sqlite.scan("", restored.visitor());
+    }
+    if (restored.count != expected.count or restored.finish() != expected.finish()) {
+        return error.RecoveryChecksumMismatch;
+    }
+    const database_bytes = (try dir.statFile(io, database_filename, .{})).size;
+    stdio.out.print(
+        "engine=sqlite mode=checkpoint paths={d} database_bytes={d} log_bytes=0 " ++
+            "restored_checksum=0x{x:0>16} restored_entries={d}\n",
+        .{ parsed.paths, database_bytes, restored.finish(), restored.count },
+    );
+    return if (ok) 0 else 1;
+}
+
+fn openCheckpointResult(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    dir: Io.Dir,
+    parsed: *const CliOptions,
+    snapshot_bytes: u64,
+    suffix_bytes: u64,
+    expected: Checksum,
+) !bool {
+    var open_context: CheckpointOpenContext = .{
+        .io = io,
+        .gpa = gpa,
+        .dir = dir,
+        .index = .init(gpa),
+    };
+    defer {
+        if (open_context.file) |file| file.close(io);
+        open_context.index.deinit();
+    }
+    checkpoint_open_context = &open_context;
+    const ok = try runRecoverSuite(
+        arena,
+        io,
+        parsed.bench_args.items,
+        .index,
+        "CheckpointOpen",
+        benchmarkCheckpointOpen,
+        false,
+    );
+    const recovered_file = open_context.file orelse return error.MissingCheckpointFile;
+    recovered_file.close(io);
+    open_context.file = null;
+
+    var restored: Checksum = .empty;
+    open_context.index.scan("", restored.visitor());
+    if (restored.count != expected.count or restored.finish() != expected.finish()) {
+        return error.RecoveryChecksumMismatch;
+    }
+    stdio.out.print(
+        "engine=index mode=checkpoint paths={d} snapshot_bytes={d} suffix_bytes={d} " ++
+            "restored_checksum=0x{x:0>16} restored_entries={d}\n",
+        .{ parsed.paths, snapshot_bytes, suffix_bytes, restored.finish(), restored.count },
+    );
+    return ok;
+}
+
+fn checkpointIndex(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    dir: Io.Dir,
+    parsed: *const CliOptions,
+) !u8 {
+    const initial = traceChecksum(parsed.paths, parsed.paths);
+    const expected = traceSparseChecksum(parsed.paths);
+    stdio.out.print(
+        "engine=index mode=checkpoint paths={d} initial_checksum=0x{x:0>16} initial_entries={d}\n",
+        .{ parsed.paths, initial.finish(), initial.count },
+    );
+
+    var ok = true;
+    {
+        var base: Index = .init(gpa);
+        defer base.deinit();
+        try loadIndexBase(&base, parsed.paths);
+        var publish_context: CheckpointPublishContext = .{
+            .io = io,
+            .gpa = gpa,
+            .dir = dir,
+            .index = &base,
+        };
+        checkpoint_publish_context = &publish_context;
+        const published = try runRecoverSuite(
+            arena,
+            io,
+            parsed.bench_args.items,
+            .index,
+            "CheckpointPublish",
+            benchmarkCheckpointPublish,
+            true,
+        );
+        if (!published) ok = false;
+    }
+    const snapshot_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
+
+    const changes = try buildSparseChanges(parsed.paths, arena);
+    {
+        var working: Index = .init(gpa);
+        defer working.deinit();
+        const file = try checkpoint.open(io, dir, gpa, &working);
+        defer file.close(io);
+        try applyCheckpointChanges(io, file, gpa, &working, changes);
+    }
+    const active_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
+    if (active_bytes < snapshot_bytes) return error.InvalidCheckpointSize;
+    const suffix_bytes = active_bytes - snapshot_bytes;
+    if (suffix_bytes > checkpoint.suffix_size_max) return error.InvalidCheckpointSuffix;
+    const open_ok = try openCheckpointResult(
+        io,
+        gpa,
+        arena,
+        dir,
+        parsed,
+        snapshot_bytes,
+        suffix_bytes,
+        expected,
+    );
+    if (!open_ok) ok = false;
     return if (ok) 0 else 1;
 }
 
@@ -950,6 +1218,7 @@ test "parseArgs selects engine and forwards testingx options" {
     try testing.expectEqual(Engine.index, parsed.engine);
     try testing.expectEqual(@as(u32, 1000), parsed.paths);
     try testing.expect(!parsed.recover);
+    try testing.expect(!parsed.checkpoint);
     try testing.expect(!parsed.help);
     try testing.expectEqual(@as(usize, 3), parsed.bench_args.items.len);
     try testing.expectEqualStrings("index-bench", parsed.bench_args.items[0]);
@@ -1015,4 +1284,68 @@ test "parseArgs accepts help and short bench values" {
     const parsed_short = try parseArgs(allocator, &short);
     try testing.expectEqualStrings("-c=2", parsed_short.bench_args.items[1]);
     try testing.expectEqualStrings("-t=5x", parsed_short.bench_args.items[2]);
+}
+
+test "parseArgs accepts checkpoint with recover for both engines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var index_args: cli.Args = .fromSlice(&.{
+        "--checkpoint",
+        "--recover",
+        "--engine",
+        "index",
+        "--paths",
+        "1000",
+    });
+    defer index_args.deinit();
+    const index_parsed = try parseArgs(arena, &index_args);
+    try testing.expect(index_parsed.checkpoint);
+    try testing.expect(index_parsed.recover);
+    try testing.expectEqual(Engine.index, index_parsed.engine);
+    try testing.expectEqual(@as(u32, 1000), index_parsed.paths);
+
+    var sqlite_args: cli.Args = .fromSlice(&.{ "--checkpoint", "--recover", "--engine", "sqlite" });
+    defer sqlite_args.deinit();
+    const sqlite_parsed = try parseArgs(arena, &sqlite_args);
+    try testing.expect(sqlite_parsed.checkpoint);
+    try testing.expect(sqlite_parsed.recover);
+    try testing.expectEqual(Engine.sqlite, sqlite_parsed.engine);
+}
+
+test "parseArgs validates checkpoint mode and caps its paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var missing_recover: cli.Args = .fromSlice(&.{"--checkpoint"});
+    defer missing_recover.deinit();
+    try testing.expectError(error.InvalidCheckpoint, parseArgs(arena, &missing_recover));
+
+    var too_many: cli.Args = .fromSlice(&.{
+        "--checkpoint",
+        "--recover",
+        "--paths",
+        "5000001",
+    });
+    defer too_many.deinit();
+    try testing.expectError(error.InvalidPaths, parseArgs(arena, &too_many));
+
+    var at_cap: cli.Args = .fromSlice(&.{
+        "--checkpoint",
+        "--recover",
+        "--paths",
+        "5000000",
+    });
+    defer at_cap.deinit();
+    const capped = try parseArgs(arena, &at_cap);
+    try testing.expectEqual(@as(u32, 5_000_000), capped.paths);
+
+    // Plain --recover keeps its prior path range.
+    var plain: cli.Args = .fromSlice(&.{ "--recover", "--paths", "5000001" });
+    defer plain.deinit();
+    const plain_parsed = try parseArgs(arena, &plain);
+    try testing.expect(!plain_parsed.checkpoint);
+    try testing.expectEqual(@as(u32, 5_000_001), plain_parsed.paths);
 }
