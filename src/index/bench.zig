@@ -52,18 +52,21 @@ const usage =
     \\Options:
     \\  --engine sqlite|index   Backend to measure (default: sqlite).
     \\  --paths N               Synthetic paths to create, at least 64 (default: 100000).
-    \\  --recover               Measure one journal recover+compact or SQLite reopen+scan.
+    \\  --recover               Initial load, then one fixed 1x journal recover+compact
+    \\                          or SQLite reopen+scan; verify and report the digest.
     \\  -h, --help              Show this help.
     \\
-    \\testingx benchmark options are passed through:
-    \\  -t, --benchtime D       Duration per read benchmark, or Nx iterations.
-    \\  -c, --count N           Repeat every benchmark N times.
-    \\  -f, --filter P          Run only matching benchmarks.
+    \\testingx benchmark options:
+    \\  -t, --benchtime D       Duration per benchmark, or Nx iterations (default 1s).
+    \\  -c, --count N           Repeat every benchmark N times (default 1).
+    \\  -f, --filter P          Run only benchmarks matching P.
     \\  -p, --parallelism N     Accepted; these benchmarks run serially.
     \\  --no-env, --jsonl, --cycles, --config K=V, --disasm P
     \\
-    \\The durable benchmark runs a fixed 64 transactions per measurement so an
-    \\fsync-bound pass stays bounded even for small datasets.
+    \\Normal suites pass testingx options through; the durable suite overrides
+    \\--benchtime with a fixed 64 measured transactions per repeat. --recover
+    \\runs one fixed 1x task and ignores --benchtime, --count, --filter,
+    \\--parallelism and --disasm.
     \\
 ;
 
@@ -390,6 +393,7 @@ fn runSparseSuite(allocator: Allocator, io: Io, bench_args: []const []const u8) 
     var suite: testingx.B = .init(allocator, io, options);
     defer suite.deinit();
     try suite.add("ScanPrefix64AfterSparseEdits", benchmarkScanPrefix64);
+    try suite.add("ScanDigestAfterSparseEdits", benchmarkScanDigestAfterSparseEdits);
     return suite.finish();
 }
 
@@ -420,6 +424,15 @@ fn benchmarkScanPrefix64(b: *testingx.B) !void {
     const visit: types.Visit = .{ .context = @ptrCast(&sink), .callback = scanVisit };
     while (try b.loop()) {
         try ctx.store.scan(ctx.prefix(), visit);
+    }
+}
+
+fn benchmarkScanDigestAfterSparseEdits(b: *testingx.B) !void {
+    const ctx = benchmark_context;
+    while (try b.loop()) {
+        var checksum: Checksum = .empty;
+        try ctx.store.scan("", checksum.visitor());
+        b.keepAlive(checksum.finish());
     }
 }
 

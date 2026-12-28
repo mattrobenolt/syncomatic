@@ -16,10 +16,11 @@ const assert = std.debug.assert;
 const maxInt = std.math.maxInt;
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const sortUnstable = mem.sortUnstable;
 const startsWith = mem.startsWith;
 const MultiArrayList = std.MultiArrayList;
-const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+
+const stdx = @import("stdx");
+const btree = stdx.btree;
 
 const types = @import("types.zig");
 const Change = types.Change;
@@ -37,6 +38,7 @@ const inherit_slot: u8 = device_count + 1;
 gpa: Allocator,
 base: Base,
 delta: DeltaMap,
+key_scratch: ArrayList([]const u8),
 phase: Phase,
 
 const Phase = enum {
@@ -243,14 +245,92 @@ const Row = struct {
     }
 };
 
-const DeltaMap = StringHashMapUnmanaged(Row);
-const PathSet = StringHashMapUnmanaged(void);
+const DeltaMap = btree.String(Row);
+
+const MergeItem = struct {
+    path: []const u8,
+    base_index: ?u32,
+    delta_row: ?*const Row,
+};
+
+const Merge = struct {
+    base: *const Base,
+    base_index: u32,
+    base_count: u32,
+    delta_iterator: DeltaMap.Iterator,
+    delta_entry: ?DeltaMap.Entry,
+    prefix: []const u8,
+
+    fn init(index: *const Index, prefix: []const u8) Merge {
+        var result: Merge = .{
+            .base = &index.base,
+            .base_index = index.base.lowerBound(prefix),
+            .base_count = @intCast(index.base.rows.len),
+            .delta_iterator = index.delta.iteratorFrom(prefix, true),
+            .delta_entry = undefined,
+            .prefix = prefix,
+        };
+        result.delta_entry = result.delta_iterator.next();
+        return result;
+    }
+
+    fn next(self: *Merge) ?MergeItem {
+        if (self.base_index >= self.base_count) return self.nextDelta();
+        const base_path = self.base.pathAt(self.base_index);
+        if (!startsWith(u8, base_path, self.prefix)) {
+            self.base_index = self.base_count;
+            return self.nextDelta();
+        }
+        const delta_entry = self.delta_entry orelse return self.nextBase();
+        const delta_path = delta_entry.key_ptr.*;
+        if (!startsWith(u8, delta_path, self.prefix)) {
+            self.delta_entry = null;
+            return self.nextBase();
+        }
+        switch (mem.order(u8, base_path, delta_path)) {
+            .lt => return self.nextBase(),
+            .gt => return self.nextDelta(),
+            .eq => {
+                const item: MergeItem = .{
+                    .path = base_path,
+                    .base_index = self.base_index,
+                    .delta_row = delta_entry.value_ptr,
+                };
+                self.base_index += 1;
+                self.delta_entry = self.delta_iterator.next();
+                return item;
+            },
+        }
+    }
+
+    fn nextBase(self: *Merge) MergeItem {
+        const item: MergeItem = .{
+            .path = self.base.pathAt(self.base_index),
+            .base_index = self.base_index,
+            .delta_row = null,
+        };
+        self.base_index += 1;
+        return item;
+    }
+
+    fn nextDelta(self: *Merge) ?MergeItem {
+        const entry = self.delta_entry orelse return null;
+        const path = entry.key_ptr.*;
+        if (!startsWith(u8, path, self.prefix)) {
+            self.delta_entry = null;
+            return null;
+        }
+        self.delta_entry = self.delta_iterator.next();
+        return .{ .path = path, .base_index = null, .delta_row = entry.value_ptr };
+    }
+};
 
 pub fn init(gpa: Allocator) Index {
     return .{
         .gpa = gpa,
         .base = .empty,
         .delta = .empty,
+        .key_scratch = .empty,
         .phase = .loading,
     };
 }
@@ -292,69 +372,42 @@ pub fn get(self: *const Index, path: []const u8, device: u8) ?Entry {
 
 /// Visit every visible path/device entry matching a raw byte prefix.
 pub fn scan(self: *const Index, prefix: []const u8, visit: Visit) void {
-    var row_index = self.base.lowerBound(prefix);
-    const row_count: u32 = @intCast(self.base.rows.len);
-    while (row_index < row_count) : (row_index += 1) {
-        const path = self.base.pathAt(row_index);
-        if (!startsWith(u8, path, prefix)) break;
-        const delta_row: ?*const Row = self.delta.getPtr(path);
-        self.scanBaseRow(row_index, path, delta_row, visit);
-    }
-
-    var iterator = self.delta.iterator();
-    while (iterator.next()) |item| {
-        const path = item.key_ptr.*;
-        if (!startsWith(u8, path, prefix)) continue;
-        if (self.base.find(path) != null) continue;
-        scanDeltaRow(path, item.value_ptr, visit);
+    var merge: Merge = .init(self, prefix);
+    while (merge.next()) |item| {
+        if (item.base_index) |base_index| {
+            self.scanBaseRow(base_index, item.path, item.delta_row, visit);
+        } else {
+            scanDeltaRow(item.path, item.delta_row.?, visit);
+        }
     }
 }
 
 /// Apply a batch from left to right, with no visible changes on failure.
 pub fn apply(self: *Index, changes: []const Change) !void {
     try applyValidate(changes);
-    var staged = try self.applyStagePaths(changes);
-    defer applyFreePaths(self.gpa, &staged);
-
-    try self.delta.ensureUnusedCapacity(self.gpa, staged.count());
+    const checkpoint = self.key_scratch.items.len;
+    var inserted_count: usize = 0;
+    self.applyPreinsert(changes, &inserted_count) catch |err| {
+        self.applyRollback(checkpoint, inserted_count);
+        return err;
+    };
+    self.key_scratch.shrinkRetainingCapacity(checkpoint);
+    self.pruneKeyScratch();
     self.phase = .editing;
-    self.applyCommit(changes, &staged);
+    self.applyCommit(changes);
 }
 
 /// Rebuild the base from visible entries and release all superseded state.
 pub fn compact(self: *Index) !void {
-    var delta_paths: ArrayList([]const u8) = .empty;
-    defer delta_paths.deinit(self.gpa);
-    var iterator = self.delta.iterator();
-    while (iterator.next()) |item| {
-        if (!item.value_ptr.hasVisible()) continue;
-        if (self.base.find(item.key_ptr.*) != null) continue;
-        try delta_paths.append(self.gpa, item.key_ptr.*);
-    }
-    sortUnstable([]const u8, delta_paths.items, {}, pathLessThan);
-
     var replacement: Base = .empty;
     errdefer replacement.deinit(self.gpa);
-    var base_index: u32 = 0;
-    var delta_index: u32 = 0;
-    const base_count: u32 = @intCast(self.base.rows.len);
-    const delta_count: u32 = @intCast(delta_paths.items.len);
-    while (base_index < base_count and delta_index < delta_count) {
-        const order = mem.order(u8, self.base.pathAt(base_index), delta_paths.items[delta_index]);
-        assert(order != .eq);
-        if (order == .lt) {
-            try self.compactBaseRow(&replacement, base_index);
-            base_index += 1;
+    var merge: Merge = .init(self, "");
+    while (merge.next()) |item| {
+        if (item.base_index != null) {
+            try self.compactBaseRow(&replacement, item);
         } else {
-            try self.compactDeltaRow(&replacement, delta_paths.items[delta_index]);
-            delta_index += 1;
+            try compactDeltaRow(self.gpa, &replacement, item);
         }
-    }
-    while (base_index < base_count) : (base_index += 1) {
-        try self.compactBaseRow(&replacement, base_index);
-    }
-    while (delta_index < delta_count) : (delta_index += 1) {
-        try self.compactDeltaRow(&replacement, delta_paths.items[delta_index]);
     }
 
     try replacement.shrinkToLen(self.gpa);
@@ -365,7 +418,11 @@ pub fn compact(self: *Index) !void {
 }
 
 fn deinitDelta(self: *Index) void {
-    applyFreePaths(self.gpa, &self.delta);
+    var iterator = self.delta.iterator();
+    while (iterator.next()) |entry| self.gpa.free(entry.key_ptr.*);
+    self.delta.clearAndFree(self.gpa);
+    for (self.key_scratch.items) |path| self.gpa.free(path);
+    self.key_scratch.clearAndFree(self.gpa);
 }
 
 fn scanBaseRow(
@@ -405,61 +462,84 @@ fn applyValidate(changes: []const Change) !void {
     }
 }
 
-fn applyStagePaths(self: *Index, changes: []const Change) !PathSet {
-    var staged: PathSet = .empty;
-    errdefer applyFreePaths(self.gpa, &staged);
+fn applyPreinsert(self: *Index, changes: []const Change, inserted_count: *usize) !void {
     for (changes) |change| {
-        if (self.delta.contains(change.path)) continue;
-        if (staged.contains(change.path)) continue;
+        if (self.delta.getPtr(change.path) != null) continue;
+        try self.key_scratch.ensureUnusedCapacity(self.gpa, 1);
         const owned = try self.gpa.dupe(u8, change.path);
-        const result = staged.getOrPut(self.gpa, owned) catch |err| {
-            self.gpa.free(owned);
+        const result = self.delta.getOrPut(self.gpa, owned) catch |err| {
+            // A failed insertion can retain its key in the tree's outer fences.
+            self.key_scratch.appendAssumeCapacity(owned);
             return err;
         };
         assert(!result.found_existing);
+        result.value_ptr.* = .inherited;
+        self.key_scratch.appendAssumeCapacity(owned);
+        inserted_count.* += 1;
     }
-    return staged;
 }
 
-fn applyCommit(self: *Index, changes: []const Change, staged: *PathSet) void {
+fn applyRollback(self: *Index, checkpoint: usize, inserted_count: usize) void {
+    const scratch_count = self.key_scratch.items.len - checkpoint;
+    assert(scratch_count >= inserted_count);
+    assert(scratch_count <= inserted_count + 1);
+    var index = checkpoint + inserted_count;
+    while (index > checkpoint) {
+        index -= 1;
+        const path = self.key_scratch.items[index];
+        assert(self.delta.remove(self.gpa, path));
+        self.gpa.free(path);
+    }
+    if (scratch_count == inserted_count + 1) {
+        self.key_scratch.items[checkpoint] = self.key_scratch.items[checkpoint + inserted_count];
+        self.key_scratch.shrinkRetainingCapacity(checkpoint + 1);
+    } else {
+        self.key_scratch.shrinkRetainingCapacity(checkpoint);
+    }
+    self.pruneKeyScratch();
+}
+
+fn pruneKeyScratch(self: *Index) void {
+    var target: usize = 0;
+    for (self.key_scratch.items) |path| {
+        if (self.isDeltaFence(path)) {
+            self.key_scratch.items[target] = path;
+            target += 1;
+        } else {
+            self.gpa.free(path);
+        }
+    }
+    self.key_scratch.shrinkRetainingCapacity(target);
+    assert(self.key_scratch.items.len <= 2);
+}
+
+fn isDeltaFence(self: *const Index, path: []const u8) bool {
+    if (self.delta.lowest) |lowest| {
+        if (lowest.ptr == path.ptr) return true;
+    }
+    if (self.delta.highest) |highest| {
+        if (highest.ptr == path.ptr) return true;
+    }
+    return false;
+}
+
+fn applyCommit(self: *Index, changes: []const Change) void {
     for (changes) |change| {
-        const row = self.delta.getPtr(change.path) orelse blk: {
-            const owned = staged.fetchRemove(change.path).?.key;
-            const result = self.delta.getOrPutAssumeCapacity(owned);
-            assert(!result.found_existing);
-            result.value_ptr.* = .inherited;
-            break :blk result.value_ptr;
-        };
+        const row = self.delta.getPtr(change.path).?;
         row.set(change.device, change.value);
     }
-    assert(staged.count() == 0);
 }
 
-fn applyFreePaths(gpa: Allocator, paths: anytype) void {
-    var iterator = paths.keyIterator();
-    while (iterator.next()) |path| gpa.free(path.*);
-    paths.deinit(gpa);
-    paths.* = .empty;
+fn compactBaseRow(self: *const Index, replacement: *Base, item: MergeItem) !void {
+    var row = self.base.toRow(item.base_index.?);
+    if (item.delta_row) |overlay| row.merge(overlay);
+    if (row.hasVisible()) try replacement.appendRow(self.gpa, item.path, &row);
 }
 
-fn compactBaseRow(self: *const Index, replacement: *Base, row_index: u32) !void {
-    const path = self.base.pathAt(row_index);
-    var row = self.base.toRow(row_index);
-    const delta_row: ?*const Row = self.delta.getPtr(path);
-    if (delta_row) |overlay| row.merge(overlay);
-    if (row.hasVisible()) try replacement.appendRow(self.gpa, path, &row);
-}
-
-fn compactDeltaRow(self: *const Index, replacement: *Base, path: []const u8) !void {
-    const delta_row: *const Row = self.delta.getPtr(path).?;
+fn compactDeltaRow(gpa: Allocator, replacement: *Base, item: MergeItem) !void {
     var row: Row = .empty;
-    row.merge(delta_row);
-    assert(row.hasVisible());
-    try replacement.appendRow(self.gpa, path, &row);
-}
-
-fn pathLessThan(_: void, left: []const u8, right: []const u8) bool {
-    return mem.order(u8, left, right) == .lt;
+    row.merge(item.delta_row.?);
+    if (row.hasVisible()) try replacement.appendRow(gpa, item.path, &row);
 }
 
 test {

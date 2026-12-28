@@ -40,3 +40,65 @@ A block lookup table and summary counts can be rebuilt. Local versions and tombs
 5. Test an offline peer after compaction. Reject any policy that revives a deleted file or loses a concurrent edit.
 
 A custom engine also needs a recovery format, corruption detection, space reclamation and upgrades. SQL compatibility and compatibility with Syncthing database files are separate from BEP interoperability.
+
+## Decision, 2026-12-28: iterate, do not adopt
+
+Keep the grouped base and ordered delta as an experiment. Keep SQLite as the control. Do not use the journal as the only copy of a folder index.
+
+At one million paths, a full scan with a digest after sparse edits took 89 ms versus 1.04 s for SQLite. Recovery peaked at 832 MiB versus 270 MiB for SQLite. The journal grows with every edit. Compaction only replaces the in-memory base.
+
+The next experiment needs a durable snapshot and a bounded journal suffix. Test crashes across snapshot publication and log retirement before any test with real data. Require the reference state after each crash. Measure peak memory and bytes on disk after repeated edits to a fixed set of paths. Reject this design if space grows with history or recovery still needs the whole delta in RAM.
+
+### Functional evidence
+
+`src/index/Index.zig` stores one `std.MultiArrayList` row per path. Variable path bytes and distinct revisions live in separate arrays. Three device slots share only exact revisions. A removal hides the base entry. A tombstone remains visible. `stdx.btree.String(Row)` stores edits. Prefix scans and compaction share an ordered merge.
+
+`src/index/index_test.zig` checks a separate map model, binary ranges, key ownership and allocation failures. `recovery_test.zig` compares the index with SQLite across edits, compaction and replay. Tests cover failures at B+tree splits. In stdx 0.11.0 a failed split can retain a borrowed extreme key. The index keeps at most two such keys alive.
+
+`proofs/Syncomatic/Transaction.lean` assumes one writer and a durable prefix of complete batches. The acknowledged history remains a prefix. A crash during a flush can preserve or lose that batch. The proof covers the logical model, not Zig, the codec or the filesystem.
+
+`journal_test.zig` checks every byte cut and single-bit flip in small fixtures. Recovery syncs the file and discards a short final record. It rejects checksum errors and full-length torn pages. There is no safe way to distinguish those pages from damage to acknowledged data. A writeback failure requires restoration from verified data. Discard the index after any failed replay or failed in-memory update after append. No test simulates actual power loss or guarantees durable directory creation.
+
+### Measurements
+
+Linux aarch64, Neoverse V3, Btrfs on NVMe under `/tmp`, Zig 0.17.1 fast, SQLite 3.54.1. The SQLite control uses prepared statements, a `WITHOUT ROWID` table keyed by `(path, device)`, WAL, FULL sync and a 256 MiB cache limit. This is not a benchmark of Syncthing's schema or daemon.
+
+`src/index/trace.zig` generates 91-byte names in groups of 64. Two devices always have entries. A third has 59% coverage. About 63% of paths have tombstones and 99% share exact revisions across devices. The revision contains a version ID and a 32-byte hash, not a full vector or block list.
+
+Medians of three fresh processes per cell. Each process verifies the initial state before timed reads. The OS page cache stays warm. The point test cycles through 1,024 hits. Prefix tests repeat the first directory. Sparse edits change one device on every hundredth path. The digest covers every field and path. The lighter scan consumes numeric fields, path length and one hash byte.
+
+| Metric | Index 100k | SQLite 100k | Index 1M | SQLite 1M |
+| --- | ---: | ---: | ---: | ---: |
+| Full scan + digest after edits, ms | 8.90 | 96.19 | 89.34 | 1038.05 |
+| Light scan before edits, ms | 1.79 | 93.15 | 18.09 | 1010.68 |
+| Prefix before edits, µs | 1.87 | 64.56 | 1.96 | 64.79 |
+| Prefix after edits, µs | 1.92 | 64.56 | 2.04 | 64.78 |
+| Point hit, µs | 0.64 | 2.00 | 0.84 | 2.11 |
+| Durable batch, ms | 2.99 | 3.88 | 3.00 | 3.30 |
+| Peak process RSS, MiB | 27 | 50 | 202 | 273 |
+| Final file bytes | 43,862,080 | 45,117,440 | 432,386,816 | 451,162,112 |
+
+The durable test changes sequences on the same 64 paths for 64 transactions. Both engines request a sync per commit. The 1M process means overlap (2.89–5.72 ms versus 3.28–6.18 ms). No write winner. SQLite checkpoints before the size report. The index retains all records. Bulk load uses different transaction sizes and has no timing comparison.
+
+The 1M recovery test uses the initial 2,590,000 entries. Replay into an empty tree plus compaction took 2.54 s (2.38–2.85 s). SQLite reopen **plus a full scan** took 1.24 s (1.23–1.37 s). SQLite can serve a point read without that scan. RSS includes setup. Neither test measures a cold boot. The restored digest was `ede1e7587c7a3f77` in all six runs. All normal runs agreed on the final digest: `0e6c99800fb8524e` at 100k and `ce312ceb08ce9b5e` at 1M.
+
+### Why the tree stayed
+
+The hash delta at `d50309a` examined every edit on each prefix scan. At 1M paths the three post-edit times were 57.47, 50.85 and 52.56 µs. The tree took 2.04, 2.04 and 2.17 µs. It also removes the sort from compaction. The tradeoff was a slower light scan without edits (15.41 to 18.09 ms). Both layouts use `std.MultiArrayList`. The earlier separate arrays took 17.49 ms in one pilot. That single run does not establish a layout speedup.
+
+### Reproduction
+
+Run in the Nix shell on a disk-backed `/tmp`. Use GNU Time for RSS in KiB.
+
+```sh
+set -e
+zig build index-bench -Doptimize=fast
+for n in 100000 1000000; do
+  for e in index sqlite sqlite index index sqlite; do
+    "$(which time)" -f 'rss_kb=%M elapsed=%e' zig-out/bin/index-bench --engine "$e" --paths "$n" -t 500ms
+  done
+done
+for e in index sqlite sqlite index index sqlite; do
+  "$(which time)" -f 'rss_kb=%M elapsed=%e' zig-out/bin/index-bench --engine "$e" --paths 1000000 --recover
+done
+```

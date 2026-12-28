@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const print = mem.print;
 const testing = std.testing;
 const FailingAllocator = testing.FailingAllocator;
 
@@ -13,9 +14,11 @@ const Visit = types.Visit;
 
 const device_count: u8 = 3;
 const test_paths = [_][]const u8{
-    "a",   "a/0", "a/1", "a/2", "b", "b/0",
-    "b/1", "c",   "c/0", "c/1", "d", "d/0",
-    "d/1", "e",   "e/0", "e/1", "z", "z/0",
+    "\x00",      "\x00\x00", "\x00\xff", "a",   "a\x00", "a\x00\x00",
+    "a\x00\xff", "a/0",      "a/1",      "a/2", "b",     "b/0",
+    "b/1",       "c",        "c/0",      "c/1", "d",     "d/0",
+    "d/1",       "e",        "e/0",      "e/1", "z",     "z/0",
+    "\x80",      "\x80\x00", "\xff",
 };
 const path_count = test_paths.len;
 
@@ -119,14 +122,22 @@ const ScanCheck = struct {
     }
 };
 
-fn expectPoints(index: *const Index, reference: *const Reference) !void {
-    for (0..path_count) |path_index| {
+fn expectPathList(
+    index: *const Index,
+    reference: *const Reference,
+    paths: []const []const u8,
+) !void {
+    for (paths, 0..) |path, path_index| {
         for (0..device_count) |device_index| {
             const device: u8 = @intCast(device_index);
             const expected = reference.get(@intCast(path_index), device);
-            try expectEntryEqual(expected, index.get(test_paths[path_index], device));
+            try expectEntryEqual(expected, index.get(path, device));
         }
     }
+}
+
+fn expectPoints(index: *const Index, reference: *const Reference) !void {
+    try expectPathList(index, reference, &test_paths);
 }
 
 fn expectScan(index: *const Index, reference: *const Reference, prefix: []const u8) !void {
@@ -207,8 +218,8 @@ test "removal differs from a visible tombstone" {
 
     var reference: Reference = .{};
     defer reference.deinit(testing.allocator);
-    try reference.map.put(testing.allocator, .{ .path = 0, .device = 0 }, tombstone);
-    try reference.map.put(testing.allocator, .{ .path = 4, .device = 2 }, tombstone);
+    try reference.map.put(testing.allocator, .{ .path = findPath("a").?, .device = 0 }, tombstone);
+    try reference.map.put(testing.allocator, .{ .path = findPath("b").?, .device = 2 }, tombstone);
     try expectScan(&index, &reference, "");
     try expectEntryEqual(null, index.get("a", 1));
 
@@ -293,7 +304,7 @@ test "compaction drops obsolete paths and delta state" {
     });
     try index.compact();
 
-    try testing.expectEqual(@as(u32, 0), index.delta.count());
+    try testing.expectEqual(@as(usize, 0), index.delta.count());
     try testing.expectEqual(@as(usize, 1), index.base.rows.len);
     try testing.expectEqual(@as(usize, 1), index.base.revisions.items.len);
     try expectEntryEqual(null, index.get("a", 0));
@@ -338,7 +349,7 @@ test "random updates and scans match an independent map" {
         if (step % 83 == 0) try expectScan(&index, &reference, "");
         if (step % 251 == 0) {
             try index.compact();
-            try testing.expectEqual(@as(u32, 0), index.delta.count());
+            try testing.expectEqual(@as(usize, 0), index.delta.count());
             try expectPoints(&index, &reference);
             try expectScan(&index, &reference, "");
         }
@@ -350,6 +361,39 @@ test "random updates and scans match an independent map" {
     try expectScan(&index, &reference, "");
 }
 
+fn expectBinaryScans(index: *const Index, reference: *const Reference) !void {
+    try expectScan(index, reference, "\x00");
+    try expectScan(index, reference, "a\x00");
+    try expectScan(index, reference, "\x80");
+    try expectScan(index, reference, "\xff");
+    try expectScan(index, reference, "");
+}
+
+test "binary prefixes merge base and delta in byte order" {
+    var index: Index = .init(testing.allocator);
+    defer index.deinit();
+    var reference: Reference = .{};
+    defer reference.deinit(testing.allocator);
+    try loadBase(&index, &reference, testing.allocator);
+    const changes = [_]Change{
+        .{ .path = "\x00", .device = 0, .value = makeEntry(1, 42, 1) },
+        .{ .path = "\x00\x00", .device = 1, .value = makeEntry(2, 43, 2) },
+        .{ .path = "a\x00", .device = 2, .value = makeEntry(3, 44, 3) },
+        .{ .path = "a\x00\x00", .device = 0, .value = makeEntry(4, 45, 4) },
+        .{ .path = "\x80", .device = 1, .value = makeEntry(5, 46, 5) },
+        .{ .path = "\x80\x00", .device = 2, .value = makeEntry(6, 47, 6) },
+    };
+    try index.apply(&changes);
+    for (changes) |change| {
+        try reference.apply(testing.allocator, findPath(change.path).?, change);
+    }
+    try expectPoints(&index, &reference);
+    try expectBinaryScans(&index, &reference);
+    try index.compact();
+    try expectPoints(&index, &reference);
+    try expectBinaryScans(&index, &reference);
+}
+
 fn expectApplyFailureState(index: *const Index, original: Entry) !void {
     for (0..device_count) |device_index| {
         const device: u8 = @intCast(device_index);
@@ -358,6 +402,22 @@ fn expectApplyFailureState(index: *const Index, original: Entry) !void {
         try expectEntryEqual(null, index.get("b", device));
         try expectEntryEqual(null, index.get("c", device));
     }
+}
+
+test "existing delta overwrites do not allocate" {
+    var failing: FailingAllocator = .init(testing.allocator, .{});
+    var index: Index = .init(failing.allocator());
+    defer index.deinit();
+    try index.apply(&.{.{ .path = "a", .device = 0, .value = makeEntry(1, 42, 1) }});
+    failing.fail_index = failing.alloc_index;
+    try index.apply(&.{
+        .{ .path = "a", .device = 0, .value = makeEntry(2, 43, 2) },
+        .{ .path = "a", .device = 1, .value = makeEntry(2, 43, 3) },
+        .{ .path = "a", .device = 0, .value = null },
+    });
+    try testing.expect(!failing.has_induced_failure);
+    try expectEntryEqual(null, index.get("a", 0));
+    try expectEntryEqual(makeEntry(2, 43, 3), index.get("a", 1));
 }
 
 test "apply is atomic at every allocation failure" {
@@ -393,9 +453,95 @@ test "apply is atomic at every allocation failure" {
     try testing.expect(saw_failure);
 }
 
+const split_initial_count = 40;
+const split_path_count = 64;
+
+test "apply rollback covers btree splits" {
+    var storage: [split_path_count][16]u8 = undefined;
+    var paths: [split_path_count][]const u8 = undefined;
+    for (0..split_initial_count) |index| {
+        paths[index] = try print(&storage[index], "p/{d:0>3}", .{index});
+    }
+    paths[split_initial_count] = "a/low";
+    for (split_initial_count + 1..split_path_count) |index| {
+        paths[index] = try print(&storage[index], "p/{d:0>3}", .{index - 1});
+    }
+    var initial: [split_initial_count]Change = undefined;
+    var batch: [split_path_count - split_initial_count]Change = undefined;
+    for (&initial, 0..) |*change, index| {
+        change.* = .{ .path = paths[index], .device = 0, .value = makeEntry(1, 42, index + 1) };
+    }
+    for (&batch, split_initial_count..) |*change, index| {
+        change.* = .{ .path = paths[index], .device = 1, .value = makeEntry(2, 43, index + 1) };
+    }
+
+    var fail_offset: usize = 0;
+    var saw_failure = false;
+    var saw_success = false;
+    while (fail_offset < 256 and !saw_success) : (fail_offset += 1) {
+        var failing: FailingAllocator = .init(testing.allocator, .{});
+        var index: Index = .init(failing.allocator());
+        defer index.deinit();
+        var reference: Reference = .{};
+        defer reference.deinit(testing.allocator);
+        try index.apply(&initial);
+        for (initial, 0..) |change, path_index| {
+            try reference.apply(testing.allocator, @intCast(path_index), change);
+        }
+        failing.fail_index = failing.alloc_index + fail_offset;
+        if (index.apply(&batch)) {
+            try testing.expect(!failing.has_induced_failure);
+            for (batch, split_initial_count..) |change, path_index| {
+                try reference.apply(testing.allocator, @intCast(path_index), change);
+            }
+            try expectPathList(&index, &reference, &paths);
+            try testing.expectEqual(@as(usize, 0), index.key_scratch.items.len);
+            saw_success = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try expectPathList(&index, &reference, &paths);
+            try testing.expectEqual(@as(usize, split_initial_count), index.delta.count());
+            try testing.expect(index.key_scratch.items.len <= 2);
+            saw_failure = true;
+        }
+    }
+    try testing.expect(saw_failure);
+    try testing.expect(saw_success);
+}
+
+test "repeated split failures retain only live fence keys" {
+    var failing: FailingAllocator = .init(testing.allocator, .{});
+    var index: Index = .init(failing.allocator());
+    defer index.deinit();
+    var storage: [31][16]u8 = undefined;
+    var changes: [31]Change = undefined;
+    for (&changes, &storage, 0..) |*change, *path, sequence| {
+        const owned = try print(path, "p/{d:0>3}", .{sequence});
+        change.* = .{ .path = owned, .device = 0, .value = makeEntry(1, 42, sequence) };
+    }
+    try index.apply(&changes);
+    for (0..12) |attempt| {
+        var buffer: [16]u8 = undefined;
+        const path = if (attempt % 2 == 0)
+            try print(&buffer, "a/{d:0>3}", .{1_000 - attempt})
+        else
+            try print(&buffer, "z/{d:0>3}", .{attempt});
+        failing.fail_index = failing.alloc_index + 1;
+        const change: Change = .{ .path = path, .device = 0, .value = null };
+        try testing.expectError(error.OutOfMemory, index.apply(&.{change}));
+        try testing.expect(index.key_scratch.items.len <= 2);
+        try testing.expectEqual(@as(usize, 31), index.delta.count());
+    }
+    failing.fail_index = failing.alloc_index + 1_000_000;
+    try index.compact();
+    try testing.expectEqual(@as(usize, 0), index.key_scratch.items.len);
+}
+
+const compaction_paths = [3][]const u8{ "a", "a/0", "a/1" };
+
 fn captureThreePaths(index: *const Index) [3][device_count]?Entry {
     var result: [3][device_count]?Entry = @splat(@splat(null));
-    for (test_paths[0..3], 0..) |path, path_index| {
+    for (compaction_paths, 0..) |path, path_index| {
         for (0..device_count) |device_index| {
             result[path_index][device_index] = index.get(path, @intCast(device_index));
         }
@@ -404,7 +550,7 @@ fn captureThreePaths(index: *const Index) [3][device_count]?Entry {
 }
 
 fn expectThreePaths(index: *const Index, expected: *const [3][device_count]?Entry) !void {
-    for (test_paths[0..3], 0..) |path, path_index| {
+    for (compaction_paths, 0..) |path, path_index| {
         for (0..device_count) |device_index| {
             const actual = index.get(path, @intCast(device_index));
             try expectEntryEqual(expected[path_index][device_index], actual);
@@ -431,7 +577,7 @@ test "compaction is atomic at every allocation failure" {
         if (index.compact()) {
             try testing.expect(!failing.has_induced_failure);
             try expectThreePaths(&index, &expected);
-            try testing.expectEqual(@as(u32, 0), index.delta.count());
+            try testing.expectEqual(@as(usize, 0), index.delta.count());
             break;
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
