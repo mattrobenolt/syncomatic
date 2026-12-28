@@ -25,10 +25,10 @@
 //!
 //! The caller provides a regular, seekable file opened read/write and excludes
 //! all concurrent writers and file-size changes. Success requires the filesystem
-//! to honor positional writes and `File.sync`; no directory is synced because
-//! this API never creates or renames the file. A non-sync write error can leave
-//! a partial batch; recovery determines what is present and removes the tail
-//! before retrying. Any `File.sync` error, including deferred writeback failure,
+//! to honor positional writes and `durability.sync`; no directory is synced
+//! because this API never creates or renames the file. A non-sync write error
+//! can leave a partial batch; recovery determines what is present and removes
+//! the tail before retrying. Any sync error, including deferred writeback failure,
 //! is fatal for the file. Reopening or repeating recovery cannot repair it or
 //! prove which writes reached stable storage; the caller must restore verified
 //! data. Sync/writeback failures are outside the automatic recovery model.
@@ -42,6 +42,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
+const durability = @import("durability.zig");
 const types = @import("types.zig");
 const Change = types.Change;
 const Entry = types.Entry;
@@ -91,7 +92,7 @@ pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !v
 
     const end = try file.length(io);
     try file.writePositionalAll(io, record, end);
-    try file.sync(io);
+    try durability.sync(io, file);
 }
 
 /// Replay complete batches and remove an incomplete final record.
@@ -113,7 +114,7 @@ pub fn recoverFrom(
     offset: u64,
     receiver: anytype,
 ) !void {
-    try file.sync(io);
+    try durability.sync(io, file);
     try scan(io, file, gpa, offset, receiver);
 }
 
@@ -343,7 +344,7 @@ fn decodeEntry(reader: *Io.Reader) !Entry {
 
 fn truncateTail(io: Io, file: Io.File, end: u64) !void {
     try file.setLength(io, end);
-    try file.sync(io);
+    try durability.sync(io, file);
 }
 
 test {

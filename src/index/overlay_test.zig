@@ -1,0 +1,490 @@
+//! Wire-format, round-trip, truncation, and corruption tests for overlays.
+
+const std = @import("std");
+const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const testing = std.testing;
+const io = testing.io;
+
+const testingx = @import("testingx");
+
+const Index = @import("Index.zig");
+const snapshot = @import("snapshot.zig");
+const types = @import("types.zig");
+const Entry = types.Entry;
+const Revision = types.Revision;
+
+const overlay_header_size: u32 = 41;
+const revision_size: u32 = 61;
+
+const BaseFile = struct {
+    file: Io.File,
+    binding: snapshot.Binding,
+    end: u64,
+};
+
+const OverlayFile = struct {
+    file: Io.File,
+    end: u64,
+};
+
+const EncodedFixture = struct {
+    base: BaseFile,
+    head: OverlayFile,
+    bytes: []u8,
+
+    fn close(self: *const EncodedFixture) void {
+        self.base.file.close(io);
+        self.head.file.close(io);
+    }
+};
+
+fn createFile(dir: Io.Dir, name: []const u8) !Io.File {
+    return dir.createFile(io, name, .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+    });
+}
+
+fn replaceContents(file: Io.File, bytes: []const u8) !void {
+    try file.setLength(io, 0);
+    try file.writePositionalAll(io, bytes, 0);
+}
+
+fn readAll(file: Io.File, arena: Allocator) ![]u8 {
+    const size = try file.length(io);
+    const bytes = try arena.alloc(u8, size);
+    const count = try file.readPositionalAll(io, bytes, 0);
+    try testing.expectEqual(size, @as(u64, @intCast(count)));
+    return bytes;
+}
+
+fn makeEntry(version: u64, salt: u64, sequence: u64) Entry {
+    var revision: Revision = .{
+        .version = version,
+        .size = 1_000 + salt,
+        .mtime_ns = @intCast(1_700_000_000_000_000_000 + salt),
+        .mode = @intCast(0o600 + salt % 8),
+        .deleted = salt % 4 == 0,
+        .block_hash = @splat(0),
+    };
+    mem.writeInt(u64, revision.block_hash[0..8], salt, .little);
+    mem.writeInt(u64, revision.block_hash[8..16], version, .little);
+    return .{ .revision = revision, .sequence = sequence };
+}
+
+fn expectEntry(expected: ?Entry, actual: ?Entry) !void {
+    if (expected == null or actual == null) {
+        try testing.expectEqual(expected == null, actual == null);
+        return;
+    }
+    try testing.expectEqual(expected.?.sequence, actual.?.sequence);
+    try testing.expect(expected.?.revision.eql(&actual.?.revision));
+}
+
+fn expectBinding(expected: snapshot.Binding, actual: snapshot.Binding) !void {
+    try testing.expectEqual(expected.slot, actual.slot);
+    try testing.expectEqual(expected.size, actual.size);
+    try testing.expectEqual(expected.checksum, actual.checksum);
+}
+
+fn writeBase(dir: Io.Dir, gpa: Allocator, index: *const Index, slot: u8) !BaseFile {
+    const file = try createFile(dir, "base");
+    errdefer file.close(io);
+    const end = try snapshot.write(io, file, gpa, index);
+    const binding = try snapshot.binding(io, file, slot);
+    try testing.expectEqual(end, binding.size);
+    return .{ .file = file, .binding = binding, .end = end };
+}
+
+fn writeHead(
+    dir: Io.Dir,
+    gpa: Allocator,
+    index: *const Index,
+    base: snapshot.Binding,
+) !OverlayFile {
+    const file = try createFile(dir, "head");
+    errdefer file.close(io);
+    const end = try snapshot.writeOverlay(io, file, gpa, index, base);
+    return .{ .file = file, .end = end };
+}
+
+fn writeCorruptionFixture(dir: Io.Dir, gpa: Allocator, arena: Allocator) !EncodedFixture {
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const old = makeEntry(1, 42, 1);
+    try index.append("a", .{ old, old, old });
+    const base = try writeBase(dir, gpa, &index, 0);
+    errdefer base.file.close(io);
+    try index.apply(&.{
+        .{ .path = "a", .device = 0, .value = makeEntry(2, 43, 2) },
+        .{ .path = "a", .device = 1, .value = makeEntry(3, 44, 3) },
+        .{ .path = "b", .device = 0, .value = makeEntry(4, 45, 4) },
+    });
+    const head = try writeHead(dir, gpa, &index, base.binding);
+    errdefer head.file.close(io);
+    return .{ .base = base, .head = head, .bytes = try readAll(head.file, arena) };
+}
+
+fn repairChecksums(bytes: []u8) void {
+    const payload_checksum = crc32c.hash(bytes[overlay_header_size..]);
+    mem.writeInt(u32, bytes[33..37], payload_checksum, .little);
+    const header_checksum = crc32c.hash(bytes[0..37]);
+    mem.writeInt(u32, bytes[37..41], header_checksum, .little);
+}
+
+fn expectReadError(file: Io.File, bytes: []const u8) !void {
+    try replaceContents(file, bytes);
+    var recovered: Index = .init(testing.allocator);
+    defer recovered.deinit();
+    try testing.expectError(
+        error.CorruptOverlay,
+        snapshot.readOverlay(io, file, testing.allocator, &recovered),
+    );
+}
+
+test "empty overlay is self-delimiting and base binding requires exact length" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const original = makeEntry(1, 42, 1);
+    try index.append("a", .{ original, null, null });
+
+    const base = try writeBase(temporary.dir, gpa, &index, 0);
+    defer base.file.close(io);
+    const head = try writeHead(temporary.dir, gpa, &index, base.binding);
+    defer head.file.close(io);
+    try testing.expectEqual(@as(u64, overlay_header_size), head.end);
+    try testing.expectEqual(head.end, try head.file.length(io));
+    const info = try snapshot.overlayInfo(io, head.file);
+    try expectBinding(base.binding, info.base);
+    try testing.expectEqual(head.end, info.end);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    try testing.expectEqual(@as(usize, 0), recovered.deltaCount());
+    try expectEntry(original, recovered.get("a", 0));
+
+    try testing.expectError(error.InvalidSlot, snapshot.binding(io, base.file, 2));
+    try testing.expectError(
+        error.NonEmptyFile,
+        snapshot.writeOverlay(io, head.file, gpa, &index, base.binding),
+    );
+    try base.file.writePositionalAll(io, testingx.hex("00"), base.end);
+    try testing.expectError(error.CorruptSnapshot, snapshot.binding(io, base.file, 0));
+}
+
+test "overlay encodes net overrides without materializing inherited devices" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var index: Index = .init(gpa);
+    defer index.deinit();
+
+    const old0 = makeEntry(1, 41, 1);
+    const old1 = makeEntry(2, 42, 2);
+    const old2 = makeEntry(3, 43, 3);
+    try index.append("a", .{ old0, old1, old2 });
+    try index.append("b", .{ old0, null, null });
+    const base = try writeBase(temporary.dir, gpa, &index, 1);
+    defer base.file.close(io);
+
+    const tombstone = makeEntry(9, 48, 90);
+    const latest = makeEntry(10, 49, 100);
+    try testing.expect(tombstone.revision.deleted);
+    try index.apply(&.{.{ .path = "a", .device = 0, .value = makeEntry(8, 47, 80) }});
+    try index.apply(&.{
+        .{ .path = "a", .device = 0, .value = tombstone },
+        .{ .path = "a", .device = 1, .value = null },
+        .{ .path = "b", .device = 0, .value = old0 },
+        .{ .path = "c", .device = 2, .value = makeEntry(9, 50, 91) },
+        .{ .path = "c", .device = 2, .value = latest },
+        .{ .path = "d", .device = 0, .value = null },
+    });
+    try testing.expectEqual(@as(usize, 4), index.deltaCount());
+    const head = try writeHead(temporary.dir, gpa, &index, base.binding);
+    defer head.file.close(io);
+    const encoded = try readAll(head.file, arena);
+
+    try testing.expectEqualSlices(u8, testingx.hex("53 59 4e 4f 56 4c 30 31"), encoded[0..8]);
+    try testing.expectEqual(@as(u8, 1), encoded[12]);
+    try testing.expectEqual(base.binding.size, mem.readInt(u64, encoded[13..21], .little));
+    try testing.expectEqual(base.binding.checksum, mem.readInt(u32, encoded[21..25], .little));
+    try testing.expectEqual(@as(u8, 1), encoded[45]);
+    try testing.expectEqualSlices(u8, &.{ 0, 3, 4 }, encoded[46..49]);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    try testing.expectEqual(@as(usize, 4), recovered.deltaCount());
+    try expectEntry(tombstone, recovered.get("a", 0));
+    try expectEntry(null, recovered.get("a", 1));
+    try expectEntry(old2, recovered.get("a", 2));
+    try expectEntry(old0, recovered.get("b", 0));
+    try expectEntry(latest, recovered.get("c", 2));
+    try expectEntry(null, recovered.get("d", 0));
+
+    try head.file.writePositionalAll(io, testingx.hex("de ad be ef 00 ff"), head.end);
+    const info = try snapshot.overlayInfo(io, head.file);
+    try expectBinding(base.binding, info.base);
+    try testing.expectEqual(head.end, info.end);
+    var with_journal: Index = .init(gpa);
+    defer with_journal.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &with_journal);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &with_journal));
+    try expectEntry(old2, with_journal.get("a", 2));
+}
+
+test "binary paths and repeated keys recover in arbitrary byte order" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const paths = [_][]const u8{
+        "\x00", "\x00\x00", "\x00\xff", "a", "a\x00", "a\x00\xff", "b", "\x80", "\xff",
+    };
+    var expected: [paths.len][3]?Entry = @splat(@splat(null));
+    for (paths, 0..) |path, path_index| {
+        if (path_index % 2 != 0) continue;
+        for (0..3) |device| {
+            expected[path_index][device] = makeEntry(
+                path_index,
+                40 + device,
+                path_index * 10 + device,
+            );
+        }
+        try index.append(path, expected[path_index]);
+    }
+    const base = try writeBase(temporary.dir, gpa, &index, 0);
+    defer base.file.close(io);
+
+    var reverse_index = paths.len;
+    while (reverse_index > 0) {
+        reverse_index -= 1;
+        const path = paths[reverse_index];
+        const present: u8 = @intCast(reverse_index % 3);
+        const removed: u8 = @intCast((reverse_index + 1) % 3);
+        const final = makeEntry(100 + reverse_index, 50 + reverse_index, 200 + reverse_index);
+        try index.apply(&.{.{ .path = path, .device = present, .value = makeEntry(90, 60, 90) }});
+        try index.apply(&.{
+            .{ .path = path, .device = present, .value = final },
+            .{ .path = path, .device = removed, .value = null },
+        });
+        expected[reverse_index][present] = final;
+        expected[reverse_index][removed] = null;
+    }
+    try testing.expectEqual(paths.len, index.deltaCount());
+    const head = try writeHead(temporary.dir, gpa, &index, base.binding);
+    defer head.file.close(io);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    try testing.expectEqual(paths.len, recovered.deltaCount());
+    for (paths, 0..) |path, path_index| {
+        for (0..3) |device| {
+            try expectEntry(expected[path_index][device], recovered.get(path, @intCast(device)));
+        }
+    }
+}
+
+test "every overlay truncation and single-bit flip is rejected" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
+    defer fixture.close();
+    const original = fixture.bytes;
+    const damaged = try arena.dupe(u8, original);
+
+    for (0..original.len) |cut| {
+        try replaceContents(fixture.head.file, original[0..cut]);
+        try testing.expectError(
+            error.CorruptOverlay,
+            snapshot.overlayInfo(io, fixture.head.file),
+        );
+        var recovered: Index = .init(gpa);
+        defer recovered.deinit();
+        try testing.expectError(
+            error.CorruptOverlay,
+            snapshot.readOverlay(io, fixture.head.file, gpa, &recovered),
+        );
+    }
+
+    for (original, 0..) |byte, byte_index| {
+        @memcpy(damaged, original);
+        for (0..8) |raw_bit| {
+            const bit: u3 = @intCast(raw_bit);
+            damaged[byte_index] = byte ^ (@as(u8, 1) << bit);
+            try replaceContents(fixture.head.file, damaged);
+            if (byte_index < overlay_header_size) {
+                try testing.expectError(
+                    error.CorruptOverlay,
+                    snapshot.overlayInfo(io, fixture.head.file),
+                );
+            } else {
+                const info = try snapshot.overlayInfo(io, fixture.head.file);
+                try testing.expectEqual(original.len, info.end);
+            }
+            try expectReadError(fixture.head.file, damaged);
+        }
+    }
+}
+
+test "overlay semantic bounds are checked with repaired checksums" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
+    defer fixture.close();
+    const original = fixture.bytes;
+    const damaged = try arena.dupe(u8, original);
+
+    const Mutation = struct { offset: u32, value: u8 };
+    const mutations = [_]Mutation{
+        .{ .offset = 41, .value = 1 }, // Prefix before the first path.
+        .{ .offset = 43, .value = 0 }, // Empty suffix.
+        .{ .offset = 45, .value = 4 }, // Too many revisions.
+        .{ .offset = 46, .value = 5 }, // Invalid slot marker.
+        .{ .offset = 77, .value = 2 }, // Non-boolean deletion flag.
+        .{ .offset = 188, .value = 2 }, // Prefix beyond the previous path.
+    };
+    for (mutations) |mutation| {
+        @memcpy(damaged, original);
+        damaged[mutation.offset] = mutation.value;
+        repairChecksums(damaged);
+        try expectReadError(fixture.head.file, damaged);
+    }
+
+    @memcpy(damaged, original);
+    mem.writeInt(u16, damaged[43..45], 4097, .little);
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+    @memcpy(damaged, original);
+    mem.writeInt(u16, damaged[190..192], 0xffff, .little);
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+
+    @memcpy(damaged, original);
+    damaged[45] = 0;
+    @memcpy(damaged[46..49], &[_]u8{ 4, 4, 4 });
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+
+    const extended = try arena.alloc(u8, original.len + 1);
+    @memcpy(extended[0..original.len], original);
+    extended[original.len] = 0;
+    const payload_size = mem.readInt(u64, extended[25..33], .little) + 1;
+    mem.writeInt(u64, extended[25..33], payload_size, .little);
+    repairChecksums(extended);
+    try expectReadError(fixture.head.file, extended);
+}
+
+test "overlay rejects invalid headers, noncanonical revisions, and path disorder" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
+    defer fixture.close();
+    const original = fixture.bytes;
+    const damaged = try arena.dupe(u8, original);
+
+    const Mutation = struct { offset: u32, value: u8 };
+    const header_mutations = [_]Mutation{
+        .{ .offset = 8, .value = 2 }, // Unsupported overlay version.
+        .{ .offset = 12, .value = 2 }, // Unknown base slot.
+        .{ .offset = 13, .value = 0 }, // Impossible base length.
+    };
+    for (header_mutations) |mutation| {
+        @memcpy(damaged, original);
+        damaged[mutation.offset] = mutation.value;
+        repairChecksums(damaged);
+        try replaceContents(fixture.head.file, damaged);
+        try testing.expectError(error.CorruptOverlay, snapshot.overlayInfo(io, fixture.head.file));
+        try expectReadError(fixture.head.file, damaged);
+    }
+
+    const first_revision = overlay_header_size + 8;
+    @memcpy(damaged, original);
+    @memcpy(
+        damaged[first_revision + revision_size ..][0..revision_size],
+        original[first_revision..][0..revision_size],
+    );
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+
+    @memcpy(damaged, original);
+    damaged[47] = 0;
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+
+    const first_path = overlay_header_size + 8 + 2 * revision_size + 2 * @sizeOf(u64);
+    const second_path = original.len - 1;
+    @memcpy(damaged, original);
+    damaged[first_path] = 'b';
+    damaged[second_path] = 'a';
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+
+    @memcpy(damaged, original);
+    damaged[second_path] = 'a';
+    repairChecksums(damaged);
+    try expectReadError(fixture.head.file, damaged);
+}
+
+test "overlay payloads stream across the bounded I/O buffer" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const base = try writeBase(temporary.dir, gpa, &index, 0);
+    defer base.file.close(io);
+
+    const path_count = 128;
+    for (0..path_count) |path_index| {
+        var path: [1024]u8 = @splat('p');
+        _ = try mem.print(path[0..4], "{d:0>4}", .{path_index});
+        try index.apply(&.{.{
+            .path = &path,
+            .device = 0,
+            .value = makeEntry(path_index, 70, path_index),
+        }});
+    }
+    const head = try writeHead(temporary.dir, gpa, &index, base.binding);
+    defer head.file.close(io);
+    try testing.expect(head.end > 2 * 64 * 1024);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    try testing.expectEqual(path_count, recovered.deltaCount());
+    for (0..path_count) |path_index| {
+        var path: [1024]u8 = @splat('p');
+        _ = try mem.print(path[0..4], "{d:0>4}", .{path_index});
+        try expectEntry(makeEntry(path_index, 70, path_index), recovered.get(&path, 0));
+    }
+}

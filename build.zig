@@ -104,6 +104,25 @@ fn addIndex(
     });
     const install_bench = b.addInstallArtifact(bench, .{});
     b.step("index-bench", "Build the index benchmark").dependOn(&install_bench.step);
+
+    const write_bench_module = b.createModule(.{
+        .root_source_file = b.path("src/index/write_bench.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "testingx", .module = testingx },
+            .{ .name = "stdx", .module = stdx },
+            .{ .name = "cli", .module = cli },
+            .{ .name = "sqlite", .module = sqlite },
+        },
+    });
+    const write_bench = b.addExecutable(.{
+        .name = "write-bench",
+        .root_module = write_bench_module,
+    });
+    const install_write_bench = b.addInstallArtifact(write_bench, .{});
+    b.step("write-bench", "Build the sustained-write benchmark")
+        .dependOn(&install_write_bench.step);
 }
 
 fn addSqliteModule(b: *std.Build, optimize: std.builtin.Optimize) *std.Build.Module {

@@ -253,6 +253,32 @@ const MergeItem = struct {
     delta_row: ?*const Row,
 };
 
+/// One borrowed delta path. Its row remains valid until the index is mutated.
+pub const DeltaItem = struct {
+    path: []const u8,
+    row: *const Row,
+
+    pub fn entry(self: *const DeltaItem, device: u8) ?Entry {
+        assert(device < device_count);
+        return self.row.entry(device);
+    }
+
+    pub fn inherits(self: *const DeltaItem, device: u8) bool {
+        assert(device < device_count);
+        return self.row.slots[device] == inherit_slot;
+    }
+};
+
+/// Iterate net overrides in raw byte order without scanning the base.
+pub const DeltaIterator = struct {
+    iterator: DeltaMap.Iterator,
+
+    pub fn next(self: *DeltaIterator) ?DeltaItem {
+        const entry = self.iterator.next() orelse return null;
+        return .{ .path = entry.key_ptr.*, .row = entry.value_ptr };
+    }
+};
+
 const Merge = struct {
     base: *const Base,
     base_index: u32,
@@ -358,6 +384,16 @@ pub fn append(self: *Index, path: []const u8, entries: [device_count]?Entry) !vo
         if (entry_value) |present| row.set(@intCast(device_index), present);
     }
     try self.base.appendRow(self.gpa, path, &row);
+}
+
+/// Start a sorted delta iteration. Do not mutate the index until it finishes.
+pub fn deltaIterator(self: *const Index) DeltaIterator {
+    return .{ .iterator = self.delta.iterator() };
+}
+
+/// Count delta paths, including paths whose overrides hide every device.
+pub fn deltaCount(self: *const Index) usize {
+    return self.delta.count();
 }
 
 pub fn get(self: *const Index, path: []const u8, device: u8) ?Entry {

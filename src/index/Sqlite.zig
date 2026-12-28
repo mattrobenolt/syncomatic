@@ -2,7 +2,8 @@
 //!
 //! One WITHOUT ROWID table stores one row per (path, device), with every
 //! revision field and the per-device sequence. Statements are prepared once
-//! and reused; writes run under WAL with FULL synchronous durability.
+//! and reused; writes run under WAL with FULL synchronous durability. macOS
+//! enables SQLite's fullfsync mode before selecting WAL.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,6 +12,7 @@ const Io = std.Io;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 const c = @import("sqlite");
 const testingx = @import("testingx");
@@ -129,6 +131,7 @@ pub fn init(filename: [:0]const u8) !Sqlite {
     const db = handle orelse return error.Sqlite;
     errdefer _ = c.sqlite3_close(db);
 
+    if (builtin.os.tag == .macos) try exec(db, "PRAGMA fullfsync = ON");
     try exec(db, "PRAGMA journal_mode = WAL");
     try exec(db, "PRAGMA synchronous = FULL");
     try exec(db, schema_sql);
@@ -651,7 +654,7 @@ fn pragmaValue(db: *Sqlite, sql: [:0]const u8, out: []u8) ![]const u8 {
     return result;
 }
 
-test "init enables WAL and FULL synchronous durability" {
+test "init enables platform writeback, WAL, and FULL synchronous durability" {
     var tmp: testing.TmpDir = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -663,6 +666,10 @@ test "init enables WAL and FULL synchronous durability" {
     try testing.expectEqualStrings("wal", journal);
     const synchronous = try pragmaValue(&db, "PRAGMA synchronous", &buffer);
     try testing.expectEqualStrings("2", synchronous);
+    if (builtin.os.tag == .macos) {
+        const fullfsync = try pragmaValue(&db, "PRAGMA fullfsync", &buffer);
+        try testing.expectEqualStrings("1", fullfsync);
+    }
 
     try db.setCacheKiB(512);
     const cache = try pragmaValue(&db, "PRAGMA cache_size", &buffer);

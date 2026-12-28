@@ -23,6 +23,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
+const durability = @import("durability.zig");
 const Index = @import("Index.zig");
 const journal = @import("journal.zig");
 const snapshot = @import("snapshot.zig");
@@ -51,7 +52,7 @@ pub fn publish(io: Io, dir: Io.Dir, gpa: Allocator, index: *const Index) !void {
     {
         defer temporary.close(io);
         _ = try snapshot.write(io, temporary, gpa, index);
-        try temporary.sync(io);
+        try durability.sync(io, temporary);
     }
 
     try dir.rename(temporary_filename, dir, filename, io);
@@ -106,16 +107,18 @@ pub fn apply(
     try out.apply(changes);
 }
 
-fn syncDirectory(io: Io, dir: Io.Dir) !void {
+/// Sync directory entries before dependent writes or reclamation.
+pub fn syncDirectory(io: Io, dir: Io.Dir) !void {
     // Opening the directory as a regular read-only file works on Linux and
     // macOS. O_PATH must stay disabled because fsync rejects such handles.
+    // Darwin dispatches F_FULLFSYNC through the directory vnode as well.
     const directory_file = try dir.openFile(io, ".", .{
         .mode = .read_only,
         .allow_directory = true,
         .path_only = false,
     });
     defer directory_file.close(io);
-    try directory_file.sync(io);
+    try durability.sync(io, directory_file);
 }
 
 test {
