@@ -15,6 +15,12 @@ release:
 run *args:
     zig build run -- "$@"
 
+# Build and run the index benchmark
+[positional-arguments]
+index-bench *args:
+    zig build index-bench -Doptimize=fast
+    ./zig-out/bin/index-bench "$@"
+
 # Run unit tests
 test:
     zig build test --summary all
