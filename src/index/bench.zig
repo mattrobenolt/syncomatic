@@ -23,6 +23,7 @@ const Checksum = @import("bench_checksum.zig").Checksum;
 const checkpoint = @import("checkpoint.zig");
 const Index = @import("Index.zig");
 const journal = @import("journal.zig");
+const snapshot = @import("snapshot.zig");
 const Sqlite = @import("Sqlite.zig");
 const trace = @import("trace.zig");
 const types = @import("types.zig");
@@ -1040,6 +1041,43 @@ fn benchmarkCheckpointOpen(b: *testingx.B) !void {
     }
 }
 
+fn runCheckpointPublishSuite(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    dir: Io.Dir,
+    parsed: *const CliOptions,
+    index: *const Index,
+    name: []const u8,
+    emit_environment: bool,
+) !bool {
+    var publish_context: CheckpointPublishContext = .{
+        .io = io,
+        .gpa = gpa,
+        .dir = dir,
+        .index = index,
+    };
+    checkpoint_publish_context = &publish_context;
+    return runRecoverSuite(
+        arena,
+        io,
+        parsed.bench_args.items,
+        .index,
+        name,
+        benchmarkCheckpointPublish,
+        emit_environment,
+    );
+}
+
+fn verifyCheckpointDigest(index: *const Index, expected: Checksum) !Checksum {
+    var restored: Checksum = .empty;
+    index.scan("", restored.visitor());
+    if (restored.count != expected.count or restored.finish() != expected.finish()) {
+        return error.RecoveryChecksumMismatch;
+    }
+    return restored;
+}
+
 fn checkpointSqlite(
     io: Io,
     arena: Allocator,
@@ -1089,6 +1127,29 @@ fn checkpointSqlite(
     return if (ok) 0 else 1;
 }
 
+fn verifyReplacementSnapshot(
+    io: Io,
+    gpa: Allocator,
+    dir: Io.Dir,
+    parsed: *const CliOptions,
+    expected: Checksum,
+    replacement_bytes: u64,
+) !void {
+    var fresh: Index = .init(gpa);
+    defer fresh.deinit();
+    const file = try checkpoint.open(io, dir, gpa, &fresh);
+    defer file.close(io);
+    const snapshot_end = try snapshot.endOffset(io, file);
+    if (try file.length(io) != snapshot_end) return error.ReplacementSuffixNotEmpty;
+    if (snapshot_end != replacement_bytes) return error.InvalidCheckpointSize;
+    const restored = try verifyCheckpointDigest(&fresh, expected);
+    stdio.out.print(
+        "engine=index mode=checkpoint paths={d} replacement_snapshot_bytes={d} " ++
+            "suffix_bytes=0 restored_checksum=0x{x:0>16} restored_entries={d}\n",
+        .{ parsed.paths, replacement_bytes, restored.finish(), restored.count },
+    );
+}
+
 fn openCheckpointResult(
     io: Io,
     gpa: Allocator,
@@ -1099,41 +1160,54 @@ fn openCheckpointResult(
     suffix_bytes: u64,
     expected: Checksum,
 ) !bool {
-    var open_context: CheckpointOpenContext = .{
-        .io = io,
-        .gpa = gpa,
-        .dir = dir,
-        .index = .init(gpa),
-    };
-    defer {
-        if (open_context.file) |file| file.close(io);
-        open_context.index.deinit();
-    }
-    checkpoint_open_context = &open_context;
-    const ok = try runRecoverSuite(
-        arena,
-        io,
-        parsed.bench_args.items,
-        .index,
-        "CheckpointOpen",
-        benchmarkCheckpointOpen,
-        false,
-    );
-    const recovered_file = open_context.file orelse return error.MissingCheckpointFile;
-    recovered_file.close(io);
-    open_context.file = null;
+    var open_ok = false;
+    var replace_ok = true;
+    var replacement_bytes: u64 = 0;
+    {
+        var open_context: CheckpointOpenContext = .{
+            .io = io,
+            .gpa = gpa,
+            .dir = dir,
+            .index = .init(gpa),
+        };
+        defer {
+            if (open_context.file) |file| file.close(io);
+            open_context.index.deinit();
+        }
+        checkpoint_open_context = &open_context;
+        open_ok = try runRecoverSuite(
+            arena,
+            io,
+            parsed.bench_args.items,
+            .index,
+            "CheckpointOpen",
+            benchmarkCheckpointOpen,
+            false,
+        );
+        const recovered_file = open_context.file orelse return error.MissingCheckpointFile;
+        recovered_file.close(io);
+        open_context.file = null;
 
-    var restored: Checksum = .empty;
-    open_context.index.scan("", restored.visitor());
-    if (restored.count != expected.count or restored.finish() != expected.finish()) {
-        return error.RecoveryChecksumMismatch;
+        const restored = try verifyCheckpointDigest(&open_context.index, expected);
+        stdio.out.print(
+            "engine=index mode=checkpoint paths={d} snapshot_bytes={d} suffix_bytes={d} " ++
+                "restored_checksum=0x{x:0>16} restored_entries={d}\n",
+            .{ parsed.paths, snapshot_bytes, suffix_bytes, restored.finish(), restored.count },
+        );
+        replace_ok = try runCheckpointPublishSuite(
+            io,
+            gpa,
+            arena,
+            dir,
+            parsed,
+            &open_context.index,
+            "CheckpointReplace",
+            false,
+        );
+        replacement_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
     }
-    stdio.out.print(
-        "engine=index mode=checkpoint paths={d} snapshot_bytes={d} suffix_bytes={d} " ++
-            "restored_checksum=0x{x:0>16} restored_entries={d}\n",
-        .{ parsed.paths, snapshot_bytes, suffix_bytes, restored.finish(), restored.count },
-    );
-    return ok;
+    try verifyReplacementSnapshot(io, gpa, dir, parsed, expected, replacement_bytes);
+    return open_ok and replace_ok;
 }
 
 fn checkpointIndex(
@@ -1155,20 +1229,14 @@ fn checkpointIndex(
         var base: Index = .init(gpa);
         defer base.deinit();
         try loadIndexBase(&base, parsed.paths);
-        var publish_context: CheckpointPublishContext = .{
-            .io = io,
-            .gpa = gpa,
-            .dir = dir,
-            .index = &base,
-        };
-        checkpoint_publish_context = &publish_context;
-        const published = try runRecoverSuite(
-            arena,
+        const published = try runCheckpointPublishSuite(
             io,
-            parsed.bench_args.items,
-            .index,
+            gpa,
+            arena,
+            dir,
+            parsed,
+            &base,
             "CheckpointPublish",
-            benchmarkCheckpointPublish,
             true,
         );
         if (!published) ok = false;

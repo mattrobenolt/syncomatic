@@ -7,11 +7,14 @@
 //! every payload byte. All integers are little-endian. Trailing bytes are
 //! outside the snapshot and are deliberately accepted.
 //!
-//! Each payload group stores one nonempty path, its exact distinct revisions,
-//! three device slots, and the sequences of present devices. Slot 3 means
-//! absent; slots 0...2 select a group revision. A deleted revision is present
-//! data and therefore survives, while a path with no visible devices is not
-//! written. Readers reject truncation, noncanonical groups, unsorted paths,
+//! Each payload group stores a little-endian u16 shared-prefix length against
+//! the previous path, a nonempty u16 suffix length, and only that suffix. The
+//! first path has no predecessor and therefore has a zero prefix. Groups also
+//! store their exact distinct revisions, three device slots, and the sequences
+//! of present devices. Slot 3 means absent; slots 0...2 select a group
+//! revision. A deleted revision is present data and therefore survives, while
+//! a path with no visible devices is not written. Readers reject truncation,
+//! invalid path bounds, noncanonical groups, unsorted paths,
 //! malformed values, and checksum damage as `error.CorruptSnapshot`. The
 //! caller discards the partially filled index after any read error.
 //!
@@ -37,7 +40,7 @@ const Revision = types.Revision;
 const Visit = types.Visit;
 
 const snapshot_magic = "SYNSNP01";
-const snapshot_version: u32 = 2;
+const snapshot_version: u32 = 3;
 const header_size: u32 = 28;
 const header_checksum_offset: u32 = 24;
 const payload_size_max: u64 = maxInt(u64) - @as(u64, header_size);
@@ -89,7 +92,11 @@ pub fn read(io: Io, file: Io.File, gpa: Allocator, out: *Index) !u64 {
     try file_reader.seekTo(header_size);
     var payload: PayloadReader = .init(&file_reader.interface, header.payload_size);
 
-    while (payload.remaining > 0) try readGroup(&payload, out);
+    var path_buffer: [path_size_max]u8 = undefined;
+    var previous_size: u16 = 0;
+    while (payload.remaining > 0) {
+        try readGroup(&payload, out, &path_buffer, &previous_size);
+    }
 
     if (payload.checksum != header.payload_checksum) {
         return error.CorruptSnapshot;
@@ -135,11 +142,13 @@ const PayloadWriter = struct {
 const Group = struct {
     path: [path_size_max]u8,
     path_size: u16,
+    shared_size: u16,
     entries: [device_count]?Entry,
 
     const empty: Group = .{
         .path = undefined,
         .path_size = 0,
+        .shared_size = 0,
         .entries = @splat(null),
     };
 };
@@ -175,14 +184,18 @@ const GroupWriter = struct {
         assert(path.len > 0);
         assert(path.len <= path_size_max);
         assert(device < device_count);
+        var shared_size: u16 = 0;
         if (self.phase == .collecting) {
-            if (!mem.eql(u8, self.group.path[0..self.group.path_size], path)) {
+            const previous = self.group.path[0..self.group.path_size];
+            if (!mem.eql(u8, previous, path)) {
+                shared_size = sharedPrefixSize(previous, path);
                 try self.flush();
             }
         }
         if (self.phase == .empty) {
             @memcpy(self.group.path[0..path.len], path);
             self.group.path_size = @intCast(path.len);
+            self.group.shared_size = shared_size;
             self.group.entries = @splat(null);
             self.phase = .collecting;
         }
@@ -217,15 +230,24 @@ fn writeGroup(payload: *PayloadWriter, group: *const Group) WriteError!void {
         slots[device] = slot;
     }
     assert(revision_count > 0);
+    assert(group.shared_size < group.path_size);
+    const suffix_size = group.path_size - group.shared_size;
 
-    try payload.writeInt(u32, group.path_size);
+    try payload.writeInt(u16, group.shared_size);
+    try payload.writeInt(u16, suffix_size);
     try payload.writeByte(revision_count);
     try payload.writeAll(&slots);
     for (revisions[0..revision_count]) |*revision| try writeRevision(payload, revision);
     for (group.entries) |value| {
         if (value) |entry| try payload.writeInt(u64, entry.sequence);
     }
-    try payload.writeAll(group.path[0..group.path_size]);
+    try payload.writeAll(group.path[group.shared_size..group.path_size]);
+}
+
+fn sharedPrefixSize(previous: []const u8, next: []const u8) u16 {
+    assert(previous.len <= path_size_max);
+    assert(next.len <= path_size_max);
+    return @intCast(mem.findDiff(u8, previous, next) orelse previous.len);
 }
 
 fn findRevision(
@@ -274,10 +296,18 @@ const PayloadReader = struct {
     }
 };
 
-fn readGroup(payload: *PayloadReader, out: *Index) !void {
-    const path_size = try payload.readInt(u32);
-    if (path_size == 0) return error.CorruptSnapshot;
-    if (path_size > path_size_max) return error.CorruptSnapshot;
+fn readGroup(
+    payload: *PayloadReader,
+    out: *Index,
+    path_buffer: *[path_size_max]u8,
+    previous_size: *u16,
+) !void {
+    const shared_size = try payload.readInt(u16);
+    const suffix_size = try payload.readInt(u16);
+    if (shared_size > previous_size.*) return error.CorruptSnapshot;
+    if (suffix_size == 0) return error.CorruptSnapshot;
+    if (suffix_size > path_size_max - shared_size) return error.CorruptSnapshot;
+    const path_size = @as(u32, shared_size) + suffix_size;
     const revision_count = try payload.readInt(u8);
     if (revision_count == 0) return error.CorruptSnapshot;
     if (revision_count > device_count) return error.CorruptSnapshot;
@@ -301,13 +331,14 @@ fn readGroup(payload: *PayloadReader, out: *Index) !void {
         };
     }
 
-    var path_buffer: [path_size_max]u8 = undefined;
+    const suffix = path_buffer[shared_size..path_size];
+    try payload.readAll(suffix);
     const path = path_buffer[0..path_size];
-    try payload.readAll(path);
     out.append(path, entries) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.CorruptSnapshot,
     };
+    previous_size.* = @intCast(path_size);
 }
 
 fn validateSlots(slots: *const [device_count]u8, revision_count: u8) !void {

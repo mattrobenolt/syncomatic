@@ -181,8 +181,8 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
 
     const actual = try readAll(file, arena);
     const expected = testingx.hex(
-        "53 59 4e 53 4e 50 30 31 02 00 00 00 56 00 00 00 " ++
-            "00 00 00 00 80 43 08 2e b8 9b 1f 08 01 00 00 00 " ++
+        "53 59 4e 53 4e 50 30 31 03 00 00 00 56 00 00 00 " ++
+            "00 00 00 00 8f 22 8b 41 ff 59 c6 66 00 00 01 00 " ++
             "01 00 00 03 18 17 16 15 14 13 12 11 28 27 26 25 " ++
             "24 23 22 21 fe ff ff ff ff ff ff ff a4 01 00 00 " ++
             "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e " ++
@@ -208,26 +208,25 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
     try testing.expectError(error.NonEmptyFile, snapshot.write(io, file, gpa, &index));
 }
 
-test "previous version 1 snapshots are rejected without migration" {
+test "version 2 snapshots are rejected without migration" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var file = try createSnapshot(temporary.dir, "snapshot");
     defer file.close(io);
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    try appendFixture(&index);
+    _ = try snapshot.write(io, file, gpa, &index);
 
-    // This is the complete synthetic v1 fixture, including its IEEE CRC-32
-    // checksums. Rejection therefore exercises the version check, not damage.
-    const legacy = testingx.hex(
-        "53 59 4e 53 4e 50 30 31 01 00 00 00 56 00 00 00 " ++
-            "00 00 00 00 45 56 8f 16 ad 4f 1c b6 01 00 00 00 " ++
-            "01 00 00 03 18 17 16 15 14 13 12 11 28 27 26 25 " ++
-            "24 23 22 21 fe ff ff ff ff ff ff ff a4 01 00 00 " ++
-            "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e " ++
-            "0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e " ++
-            "1f 08 07 06 05 04 03 02 01 38 37 36 35 34 33 32 " ++
-            "31 61",
-    );
-    try replaceContents(file, legacy);
+    const previous = try readAll(file, arena);
+    mem.writeInt(u32, previous[8..12], 2, .little);
+    const header_checksum = crc32c.hash(previous[0..header_checksum_offset]);
+    mem.writeInt(u32, previous[header_checksum_offset..][0..4], header_checksum, .little);
+    try replaceContents(file, previous);
     try testing.expectError(error.CorruptSnapshot, snapshot.endOffset(io, file));
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
@@ -287,6 +286,107 @@ test "multiple groups preserve sharing, absences, and tombstones" {
     try expectEntry(tombstone_entry, recovered.get("c", 1));
     for (0..3) |device| try expectEntry(null, recovered.get("d", @intCast(device)));
     try expectVisibleCount(&recovered, 6);
+}
+
+test "front coding handles binary paths and checks previous prefix bounds" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var file = try createSnapshot(temporary.dir, "snapshot");
+    defer file.close(io);
+    var index: Index = .init(gpa);
+    defer index.deinit();
+
+    const paths = [_][]const u8{
+        "\x00",
+        "\x00\x00",
+        "\x00\xff",
+        "a",
+        "a\x00",
+        "a\x00\xff",
+        "b",
+    };
+    for (paths, 0..) |path, path_index| {
+        var entry = live_entry;
+        entry.sequence = path_index;
+        try index.append(path, .{ entry, null, null });
+    }
+
+    // Every transition has a one-byte suffix, including those with no prefix.
+    const group_size = 4 + 1 + 3 + revision_size + @sizeOf(u64) + 1;
+    const expected_end = header_size + paths.len * group_size;
+    const end = try snapshot.write(io, file, gpa, &index);
+    try testing.expectEqual(@as(u64, @intCast(expected_end)), end);
+    const encoded = try readAll(file, arena);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    for (paths, 0..) |path, path_index| {
+        var expected = live_entry;
+        expected.sequence = path_index;
+        try expectEntry(expected, recovered.get(path, 0));
+        try expectEntry(null, recovered.get(path, 1));
+    }
+
+    // The second group may share one byte, not two, with its one-byte predecessor.
+    const damaged = try arena.dupe(u8, encoded);
+    damaged[header_size + group_size] = 2;
+    repairChecksums(damaged);
+    try expectReadError(file, damaged, error.CorruptSnapshot);
+
+    // The largest suffix must not wrap when added to a valid nonzero prefix.
+    @memcpy(damaged, encoded);
+    const second_suffix = header_size + group_size + 2;
+    mem.writeInt(u16, damaged[second_suffix..][0..2], 0xffff, .little);
+    repairChecksums(damaged);
+    try expectReadError(file, damaged, error.CorruptSnapshot);
+}
+
+test "maximum shared prefix writes only the nonempty suffix" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var file = try createSnapshot(temporary.dir, "snapshot");
+    defer file.close(io);
+    var index: Index = .init(gpa);
+    defer index.deinit();
+
+    var previous: [4095]u8 = @splat('p');
+    var next: [4096]u8 = @splat('p');
+    next[4095] = 'x';
+    try index.append(&previous, .{ live_entry, null, null });
+    try index.append(&next, .{ live_entry, null, null });
+
+    const group_overhead = 4 + 1 + 3 + revision_size + @sizeOf(u64);
+    const first_group_size = group_overhead + previous.len;
+    const second_group_size = group_overhead + 1;
+    const expected_end = header_size + first_group_size + second_group_size;
+    const end = try snapshot.write(io, file, gpa, &index);
+    try testing.expectEqual(@as(u64, @intCast(expected_end)), end);
+    const encoded = try readAll(file, arena);
+    const second_group = header_size + first_group_size;
+    try testing.expectEqual(
+        @as(u16, 4095),
+        mem.readInt(u16, encoded[second_group..][0..2], .little),
+    );
+    try testing.expectEqual(
+        @as(u16, 1),
+        mem.readInt(u16, encoded[second_group + 2 ..][0..2], .little),
+    );
+    try testing.expectEqual(@as(u8, 'x'), encoded[encoded.len - 1]);
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try expectEntry(live_entry, recovered.get(&previous, 0));
+    try expectEntry(live_entry, recovered.get(&next, 0));
 }
 
 test "every truncation is rejected before a complete snapshot" {
@@ -375,8 +475,9 @@ test "semantic bounds are checked even when checksums are repaired" {
 
     const Mutation = struct { offset: u32, value: u8 };
     const mutations = [_]Mutation{
-        .{ .offset = 28, .value = 0 }, // Empty path.
-        .{ .offset = 29, .value = 0x10 }, // Path longer than 4096 bytes.
+        .{ .offset = 28, .value = 1 }, // Prefix before the first path.
+        .{ .offset = 30, .value = 0 }, // Empty suffix.
+        .{ .offset = 31, .value = 0x10 }, // Path longer than 4096 bytes.
         .{ .offset = 32, .value = 0 }, // No revisions.
         .{ .offset = 32, .value = 4 }, // Too many revisions.
         .{ .offset = 33, .value = 1 }, // Slot outside the revision array.
@@ -475,7 +576,7 @@ test "payloads larger than the I/O buffer stream without whole-file storage" {
     var index: Index = .init(gpa);
     defer index.deinit();
 
-    const group_count = 128;
+    const group_count = 2048;
     for (0..group_count) |path_index| {
         var path: [1024]u8 = @splat('p');
         const printed = try mem.print(path[0..4], "{d:0>4}", .{path_index});
