@@ -8,3 +8,4 @@ zig-pkg/
 result
 .DS_Store
 dist/
+/proofs/Playground.lean

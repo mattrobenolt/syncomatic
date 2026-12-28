@@ -1,0 +1,2 @@
+# Playground.lean holds deliberately broken examples for learning; keep it out of checks.
+exclude = ["Playground.lean"]
