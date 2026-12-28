@@ -33,12 +33,15 @@ Keep this file short. Update it when commands, constraints or project decisions 
 
 Use the Nix shell through `direnv allow` or `nix develop`. Add tools to `flake.nix`, not the global environment. The flake selects Zig from `minimum_zig_version` in `build.zig.zon` and provides Go for `tools/bepref`, a separate Go module.
 
-Format and lint by language: Zig with `ziglint` and `zig fmt`, Go with `gofmt` and `go vet`. `just fmt` and `just lint` enforce both; the `gofmt` check and `go vet` are mandatory gates in `just check`.
+Format and lint by language: Zig with `ziglint` and `zig fmt`, Go with `gofmt` and `go vet`, Lean with the Nix-built `lean-fmt` formatter and Lake's builtin linter (`lake lint --builtin-only`; warnings, including `sorry`, are errors). `just fmt` and `just lint` cover all three; the Zig, Go and Lean gates are mandatory in `just check`.
+
+Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do not use elan or add Mathlib. `lean-toolchain` only pins the matching Lean version for `lean-fmt`; it must match the Nix toolchain.
 
 - `just run --help` runs the CLI.
 - `just test` runs the Zig unit tests with `testingx`; `just test-go` runs the Go tests in `tools/bepref`.
-- `just fmt` formats Zig and Go sources.
-- `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`.
+- `just lean-build` builds the Lean model in `proofs/`; `just lean-lint` checks Lean formatting and Lake's builtin linter there.
+- `just fmt` formats Zig, Go and Lean sources.
+- `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`, and checks Lean formatting and lints.
 - `just fixtures` regenerates the BEP reference fixtures in `src/bep/testdata`; `just check-fixtures` verifies the committed files.
 - `just check` builds the executable, runs Zig and Go tests, lints, and verifies the committed fixtures. Run it before each commit.
 - `just release` builds the optimized executable.

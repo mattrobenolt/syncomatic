@@ -3,6 +3,8 @@
 .zig-cache/
 zig-out/
 zig-pkg/
+.lake/
+.lean-fmt-cache/
 result
 .DS_Store
 dist/

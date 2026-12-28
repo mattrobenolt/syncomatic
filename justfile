@@ -23,8 +23,17 @@ test:
 test-go:
     cd tools/bepref && go test ./...
 
-# Check Zig style and formatting, and Go formatting and vet
-lint:
+# Build the Lean model in proofs
+lean-build:
+    lake -d proofs build
+
+# Lint the Lean model in proofs
+lean-lint:
+    lake -d proofs lint --builtin-only
+    lean-fmt format --root proofs --check
+
+# Check Zig style and formatting, Go formatting and vet, and Lean formatting and lints
+lint: lean-lint
     ziglint
     baskingspot-lint src
     ziglint fmt --check
@@ -32,11 +41,12 @@ lint:
     @files=$(gofmt -l tools/bepref); if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
     cd tools/bepref && go vet ./...
 
-# Format Zig and Go sources
+# Format Zig, Go and Lean sources
 fmt:
     ziglint fmt
     zig fmt src build.zig build.zig.zon
     gofmt -w tools/bepref
+    lean-fmt format --root proofs
 
 # Regenerate the BEP reference fixtures in src/bep/testdata
 fixtures:
@@ -47,4 +57,4 @@ check-fixtures:
     cd tools/bepref && go run . -check -out ../../src/bep/testdata
 
 # Build, test, lint and verify committed fixtures
-check: build test test-go lint check-fixtures
+check: build test test-go lint check-fixtures lean-build

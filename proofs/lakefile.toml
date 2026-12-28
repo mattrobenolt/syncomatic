@@ -1,0 +1,9 @@
+name = "Syncomatic"
+defaultTargets = ["Syncomatic"]
+builtinLint = true
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Syncomatic"
