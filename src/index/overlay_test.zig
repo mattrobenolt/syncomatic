@@ -12,12 +12,17 @@ const testingx = @import("testingx");
 
 const Index = @import("Index.zig");
 const snapshot = @import("snapshot.zig");
+const Store = @import("Store.zig");
 const types = @import("types.zig");
+const Change = types.Change;
 const Entry = types.Entry;
 const Revision = types.Revision;
 
 const overlay_header_size: u32 = 41;
 const revision_size: u32 = 61;
+const long_path_size = 4096;
+const long_batch_size = 512;
+const long_paths_at_cap: u32 = @intCast(snapshot.overlay_path_bytes_max / long_path_size);
 
 const BaseFile = struct {
     file: Io.File,
@@ -60,6 +65,23 @@ fn readAll(file: Io.File, arena: Allocator) ![]u8 {
     const count = try file.readPositionalAll(io, bytes, 0);
     try testing.expectEqual(size, @as(u64, @intCast(count)));
     return bytes;
+}
+
+fn fillLongPath(path: *[long_path_size]u8, path_index: u32) void {
+    @memset(path, testingx.hex("70")[0]);
+    _ = mem.print(path[long_path_size - 8 ..], "{d:0>8}", .{path_index}) catch unreachable;
+}
+
+fn fillLongChanges(paths: [][long_path_size]u8, changes: []Change, first: u32) void {
+    for (paths, changes, 0..) |*path, *change, offset| {
+        const path_index: u32 = first + @as(u32, @intCast(offset));
+        fillLongPath(path, path_index);
+        change.* = .{
+            .path = path,
+            .device = 0,
+            .value = makeEntry(path_index, 70, path_index),
+        };
+    }
 }
 
 fn makeEntry(version: u64, salt: u64, sequence: u64) Entry {
@@ -487,4 +509,104 @@ test "overlay payloads stream across the bounded I/O buffer" {
         _ = try mem.print(path[0..4], "{d:0>4}", .{path_index});
         try expectEntry(makeEntry(path_index, 70, path_index), recovered.get(&path, 0));
     }
+}
+
+test "raw delta path bytes force rebase only above 32 MiB" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try arena.alloc([long_path_size]u8, long_batch_size);
+    const changes = try arena.alloc(Change, long_batch_size);
+
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var first: u32 = 0;
+    while (first < long_paths_at_cap) : (first += long_batch_size) {
+        fillLongChanges(paths, changes, first);
+        try store.apply(changes);
+    }
+    try store.checkpoint();
+    try testing.expectEqual(@as(u64, 0), store.stats.rebases);
+    try testing.expectEqual(@as(usize, long_paths_at_cap), store.view().deltaCount());
+
+    {
+        const head = try temporary.dir.openFile(io, Store.head_filename, .{
+            .mode = .read_only,
+            .allow_directory = false,
+            .path_only = false,
+        });
+        defer head.close(io);
+        const info = try snapshot.overlayInfo(io, head);
+        try testing.expect(info.end < 1024 * 1024);
+    }
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    try testing.expectEqual(@as(usize, long_paths_at_cap), reopened.view().deltaCount());
+    var last_path: [long_path_size]u8 = undefined;
+    fillLongPath(&last_path, long_paths_at_cap);
+    const last_entry = makeEntry(long_paths_at_cap, 70, long_paths_at_cap);
+    try reopened.apply(&.{.{ .path = &last_path, .device = 0, .value = last_entry }});
+    try reopened.checkpoint();
+    try testing.expectEqual(@as(u64, 1), reopened.stats.rebases);
+    try testing.expectEqual(@as(usize, 0), reopened.view().deltaCount());
+    try expectEntry(last_entry, reopened.view().get(&last_path, 0));
+    reopened.deinit();
+
+    var again: Store = try .open(io, temporary.dir, gpa);
+    defer again.deinit();
+    try expectEntry(last_entry, again.view().get(&last_path, 0));
+}
+
+test "recovery rejects excess raw path bytes before the offending row" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try arena.alloc([long_path_size]u8, long_batch_size);
+    const changes = try arena.alloc(Change, long_batch_size);
+    var index: Index = .init(gpa);
+    defer index.deinit();
+
+    {
+        const base = try createFile(temporary.dir, Store.base_filenames[0]);
+        defer base.close(io);
+        _ = try snapshot.write(io, base, gpa, &index);
+        const binding = try snapshot.binding(io, base, 0);
+        var first: u32 = 0;
+        while (first <= long_paths_at_cap) : (first += long_batch_size) {
+            const remaining: u32 = long_paths_at_cap + 1 - first;
+            const count: u32 = @min(remaining, long_batch_size);
+            fillLongChanges(paths[0..count], changes[0..count], first);
+            try index.apply(changes[0..count]);
+        }
+        const head = try createFile(temporary.dir, Store.head_filename);
+        defer head.close(io);
+        _ = try snapshot.writeOverlay(io, head, gpa, &index, binding);
+
+        var recovered: Index = .init(gpa);
+        defer recovered.deinit();
+        _ = try snapshot.read(io, base, gpa, &recovered);
+        try testing.expectError(
+            error.CheckpointRequired,
+            snapshot.readOverlay(io, head, gpa, &recovered),
+        );
+        try testing.expectEqual(@as(usize, long_paths_at_cap), recovered.deltaCount());
+        var offending_path: [long_path_size]u8 = undefined;
+        fillLongPath(&offending_path, long_paths_at_cap);
+        try expectEntry(null, recovered.get(&offending_path, 0));
+    }
+
+    const lock = try createFile(temporary.dir, Store.lock_filename);
+    lock.close(io);
+    try testing.expectError(
+        error.CheckpointRequired,
+        Store.open(io, temporary.dir, gpa),
+    );
 }

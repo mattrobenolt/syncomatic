@@ -49,8 +49,8 @@ pub const Limits = struct {
     bytes: u64,
 
     pub const defaults: Limits = .{
-        .paths = 262_144,
-        .bytes = 32 * 1024 * 1024,
+        .paths = snapshot.overlay_path_count_max,
+        .bytes = snapshot.overlay_encoded_size_max,
     };
 };
 
@@ -220,6 +220,10 @@ pub fn checkpoint(self: *Store) !void {
         try self.rebase();
         return;
     }
+    if (deltaPathBytes(&self.index) > snapshot.overlay_path_bytes_max) {
+        try self.rebase();
+        return;
+    }
     var pending = try writeHead(self.io, self.dir, self.gpa, &self.index, self.base);
     defer pending.close(self.io);
     self.stats.overlay_bytes +|= pending.size;
@@ -250,6 +254,17 @@ pub fn bytes(self: *const Store) !u64 {
     const head_size = try self.head.length(self.io);
     if (head_size > maxInt(u64) - base_size) return error.StoreTooLarge;
     return base_size + head_size;
+}
+
+fn deltaPathBytes(index: *const Index) u64 {
+    var total: u64 = 0;
+    var iterator = index.deltaIterator();
+    while (iterator.next()) |item| {
+        const path_size: u64 = @intCast(item.path.len);
+        total +|= path_size;
+        if (total > snapshot.overlay_path_bytes_max) return total;
+    }
+    return total;
 }
 
 fn append(self: *Store, changes: []const Change, record_size: u64) !void {
@@ -299,7 +314,7 @@ fn commitHead(self: *Store, pending: *PendingFile, base: ?snapshot.Binding) !voi
 fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !Recovery {
     const info = try snapshot.overlayInfo(io, head);
     if (info.base.slot >= base_filenames.len) return error.CorruptOverlay;
-    if (info.end > Limits.defaults.bytes) return error.CheckpointRequired;
+    if (info.end > snapshot.overlay_encoded_size_max) return error.CheckpointRequired;
     const file_size = try head.length(io);
     if (file_size < info.end) return error.CorruptOverlay;
     if (file_size - info.end > journal_size_max) return error.CheckpointRequired;
@@ -315,7 +330,6 @@ fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !R
     _ = try snapshot.read(io, base_file, gpa, index);
     const overlay_end = try snapshot.readOverlay(io, head, gpa, index);
     if (overlay_end != info.end) return error.CorruptOverlay;
-    if (index.deltaCount() > Limits.defaults.paths) return error.CheckpointRequired;
 
     try journal.recoverFrom(io, head, gpa, overlay_end, index);
     const recovered_size = try head.length(io);
@@ -392,7 +406,8 @@ fn prepareCreate(io: Io, dir: Io.Dir) !void {
         return;
     }
 
-    // A valid durable marker is the only permission to discard initial base0.
+    // Marker existence is the only permission to discard initial base0. The
+    // marker is empty by construction, so there is no payload to validate.
     try syncCreateMarker(io, dir);
     if (base_exists) try deleteReserved(io, dir, base_filenames[0]);
 }

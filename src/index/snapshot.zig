@@ -58,6 +58,9 @@ const overlay_version: u32 = 1;
 const overlay_header_size: u32 = 41;
 const overlay_header_checksum_offset: u32 = 37;
 const overlay_payload_size_max: u64 = maxInt(u64) - @as(u64, overlay_header_size);
+pub const overlay_encoded_size_max: u64 = 32 * 1024 * 1024;
+pub const overlay_path_bytes_max: u64 = 32 * 1024 * 1024;
+pub const overlay_path_count_max: u32 = 262_144;
 const base_slot_count: u8 = 2;
 const io_buffer_size: u32 = 64 * 1024;
 const path_size_max: u32 = 4096;
@@ -222,6 +225,8 @@ pub fn readOverlay(io: Io, file: Io.File, gpa: Allocator, index: *Index) !u64 {
     var path_buffer: [path_size_max]u8 = undefined;
     var previous_path: [path_size_max]u8 = undefined;
     var previous_size: u16 = 0;
+    var path_count: u32 = 0;
+    var path_bytes: u64 = 0;
     while (payload.remaining > 0) {
         const group = try readOverlayGroup(&payload, &path_buffer, previous_size);
         const path = path_buffer[0..group.path_size];
@@ -229,6 +234,11 @@ pub fn readOverlay(io: Io, file: Io.File, gpa: Allocator, index: *Index) !u64 {
             const previous = previous_path[0..previous_size];
             if (mem.order(u8, previous, path) != .lt) return error.CorruptOverlay;
         }
+        if (path_count >= overlay_path_count_max) return error.CheckpointRequired;
+        const path_size: u64 = @intCast(path.len);
+        if (path_size > overlay_path_bytes_max - path_bytes) return error.CheckpointRequired;
+        path_count += 1;
+        path_bytes += path_size;
         try applyOverlayGroup(index, path, &group);
         @memcpy(previous_path[0..path.len], path);
         previous_size = group.path_size;

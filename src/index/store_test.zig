@@ -15,14 +15,13 @@ const io = testing.io;
 
 const testingx = @import("testingx");
 
-const root = @import("root.zig");
-const Index = root.Index;
-const journal = root.journal;
-const snapshot = root.snapshot;
-const Sqlite = root.Sqlite;
-const Store = root.Store;
-const trace = root.trace;
-const types = root.types;
+const Index = @import("Index.zig");
+const journal = @import("journal.zig");
+const snapshot = @import("snapshot.zig");
+const Sqlite = @import("Sqlite.zig");
+const Store = @import("Store.zig");
+const trace = @import("trace.zig");
+const types = @import("types.zig");
 const Change = types.Change;
 const Entry = types.Entry;
 

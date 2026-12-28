@@ -7,6 +7,12 @@ pub fn build(b: *std.Build) void {
     const protobuf = b.dependency("protobuf", options);
     const cli = b.dependency("cli", options).module("cli");
     const stdx = b.dependency("stdx", options).module("stdx");
+    const index = b.createModule(.{
+        .root_source_file = b.path("src/index/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "stdx", .module = stdx }},
+    });
     const bep = b.createModule(.{
         .imports = &.{
             .{ .name = "protobuf", .module = protobuf.module("protobuf") },
@@ -19,6 +25,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "bep", .module = bep },
             .{ .name = "cli", .module = cli },
+            .{ .name = "index", .module = index },
             .{ .name = "stdx", .module = stdx },
         },
         .root_source_file = b.path("src/main.zig"),
@@ -53,8 +60,42 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_bep_tests.step);
 
+    addStoreCheck(b, target, optimize, index, testingx_mod, runner, test_step);
     if (target.query.isNative()) {
         addIndex(b, optimize, testingx_mod, stdx, cli, runner, test_step);
+    }
+}
+
+fn addStoreCheck(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    index: *std.Build.Module,
+    testingx: *std.Build.Module,
+    runner: std.Build.Step.Compile.TestRunner,
+    test_step: *std.Build.Step,
+) void {
+    const smoke = b.addTest(.{
+        .name = "store-smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/index_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "index", .module = index },
+                .{ .name = "testingx", .module = testingx },
+            },
+        }),
+        .test_runner = runner,
+    });
+    const check_store = b.step("check-store", "Check the public store API without SQLite");
+    if (target.query.isNative()) {
+        const run_smoke = b.addRunArtifact(smoke);
+        run_smoke.addPassthruArgs();
+        check_store.dependOn(&run_smoke.step);
+        test_step.dependOn(&run_smoke.step);
+    } else {
+        check_store.dependOn(&smoke.step);
     }
 }
 
@@ -68,16 +109,17 @@ fn addIndex(
     test_step: *std.Build.Step,
 ) void {
     const sqlite = addSqliteModule(b, optimize);
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "testingx", .module = testingx },
+        .{ .name = "stdx", .module = stdx },
+        .{ .name = "cli", .module = cli },
+        .{ .name = "sqlite", .module = sqlite },
+    };
     const index = b.createModule(.{
-        .root_source_file = b.path("src/index/root.zig"),
+        .root_source_file = b.path("src/index/test.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "testingx", .module = testingx },
-            .{ .name = "stdx", .module = stdx },
-            .{ .name = "cli", .module = cli },
-            .{ .name = "sqlite", .module = sqlite },
-        },
+        .imports = imports,
     });
     const index_tests = b.addTest(.{
         .name = "index-test",
@@ -94,12 +136,7 @@ fn addIndex(
             .root_source_file = b.path("src/index/bench.zig"),
             .target = b.graph.host,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "testingx", .module = testingx },
-                .{ .name = "stdx", .module = stdx },
-                .{ .name = "cli", .module = cli },
-                .{ .name = "sqlite", .module = sqlite },
-            },
+            .imports = imports,
         }),
     });
     const install_bench = b.addInstallArtifact(bench, .{});
@@ -109,12 +146,7 @@ fn addIndex(
         .root_source_file = b.path("src/index/write_bench.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "testingx", .module = testingx },
-            .{ .name = "stdx", .module = stdx },
-            .{ .name = "cli", .module = cli },
-            .{ .name = "sqlite", .module = sqlite },
-        },
+        .imports = imports,
     });
     const write_bench = b.addExecutable(.{
         .name = "write-bench",
