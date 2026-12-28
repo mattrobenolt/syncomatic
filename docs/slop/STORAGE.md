@@ -1,4 +1,68 @@
-# What the index must remember
+# Storage decision: use the grouped index with sparse checkpoints
+
+Use `@import("index").Store` as Syncomatic's internal metadata store. Keep SQLite and the full checkpoint implementation as controls. The choice covers the engine, not a stable disk format or a production cutover. The earlier experiments below explain the alternatives.
+
+At 2,902,341 paths, 786,432 changes to a hot set took 3.52 s instead of 28.40 s. Scattered changes took 7.90 s instead of 30.62 s. The new layout reduced logical writes by 97% and 81%, respectively. The scattered workload still paused the writer for up to 1.91 s. Keep storage work off the network loop.
+
+## Contract
+
+`src/index/root.zig` exposes the store and index types without SQLite. `src/index_smoke.zig` exercises the public API. One writer owns a private directory and holds an advisory lock. The caller owns the directory handle. `Store.create` takes ownership of the initial sorted index on success. `Store.open` requires an existing store. `Store.view` borrows the current index. Reads and writes must not overlap.
+
+`Store.apply` commits one batch of up to 1,024 changes and 4 MiB of encoded payload. `null` removes one device entry. A tombstone is a present revision. The latest override for each path and device wins. A device without an override inherits its base value.
+
+The immutable base holds a grouped snapshot. `store.head` identifies the active base by slot, length and checksum. It contains the latest overrides and at most 8 MiB of journal records. A checkpoint normally replaces only the head. A full rebuild replaces the base if the overlay exceeds any limit:
+
+- 262,144 distinct paths
+- 32 MiB of decoded path bytes
+- 32 MiB of encoded overlay data
+
+These limits apply at checkpoint boundaries. The active journal can add more paths. The entire base still lives in memory.
+
+Only the head rename commits a new generation. The writer syncs the inactive base and its directory before that rename. It syncs the directory again before it reclaims the old base. A durable `store.creating` marker permits a retry after interrupted initialization. An orphaned base without that marker never authorizes an overwrite.
+
+An error after an attempted write poisons the handle. The batch can be durable even if the caller never received success. A real writeback failure requires restoration from verified data. Recovery truncates a short final record but rejects a full-length corrupt record. It never silently selects an older base.
+
+## Sustained writes, 2026-12-28
+
+Each run starts with the same three-device synthetic trace. The hot pattern cycles through 4,096 names. The scattered pattern visits distinct paths with a stride coprime to the path count. Each transaction has 1,024 changes: 896 updates, 64 tombstones and 64 removals. The 768 transactions fill the journal 15 times.
+
+| 2,902,341 paths | Logical bytes written | Amplification | Full rebuilds | Write time | Slowest batch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hot, full snapshot | 4,749,468,720 | 37.34× | 15 | 28.40 s | 1.91 s |
+| Hot, sparse | 140,538,900 | 1.11× | 0 | 3.52 s | 97 ms |
+| Scattered, full snapshot | 5,094,389,448 | 40.06× | 15 | 30.62 s | 2.01 s |
+| Scattered, sparse | 966,243,301 | 7.60× | 2 | 7.90 s | 1.91 s |
+
+Amplification divides journal plus checkpoint file lengths by 127,180,800 encoded journal bytes. It excludes setup, header rewrites, directory metadata and device effects. These are not SSD write counts. At one million paths the same comparison gave 13.56× versus 1.11× hot and 16.27× versus 4.38× scattered.
+
+Write time is the median of three fresh processes. Slowest batch is the maximum across those runs. The first run used `8f3f46e`. Two repeats used `1df9db6` with the decoded key limit. All byte counts agreed. Both live and reopened digests matched the independent trace: `b8582ab624fb2a8a` hot and `69e5de45da3bc0ca` scattered.
+
+The scattered store used up to 971 MiB peak process RSS versus 871 MiB with full checkpoints. Both figures include precomputed inputs and reference data. Scattered store reopen took 1.02–1.33 s. The two full rebuilds still dominate the worst stalls. The design reduces their frequency, not their duration.
+
+One SQLite control run per pattern used WAL, FULL sync and a 256 MiB cache. Writes took 6.84 s hot and 321.25 s scattered, including a final WAL checkpoint. SQLite opened in about 0.3 ms without a scan. The store reconstructs all state on open. SQLite wrote an unmeasured number of bytes. The results describe this schema and host, not Syncthing performance.
+
+The host ran Linux aarch64 on Neoverse V3 with Zig 0.17.1 and SQLite 3.54.1. `/tmp` used Btrfs on NVMe. The benchmark removes its own temporary directory. Use a disk-backed parent for durability measurements.
+
+```sh
+set -e
+zig build write-bench -Doptimize=fast
+for pattern in hot scatter; do
+  for engine in store full full store store full sqlite; do
+    "$(which time)" -f 'rss_kb=%M' zig-out/bin/write-bench --dir /tmp \
+      --engine "$engine" --pattern "$pattern" --paths 2902341 --batches 768
+  done
+done
+```
+
+## Evidence and limits
+
+`store_test.zig` injects stops before and after sync and rename operations during creation, checkpoint and rebuild. It checks acknowledged data and subsequent writes across restart. The tests also compare repeated rebuilds against SQLite. `overlay_test.zig` checks corruption, raw key limits and inheritance. `proofs/Syncomatic/Overlay.lean` proves that the logical overlay and a rebuilt base agree with reference replay under any future suffix.
+
+The tests do not simulate real power loss. Both macOS targets compile the store smoke test. A Mac still needs to exercise file and directory `F_FULLFSYNC` on APFS. Unsupported barriers fail closed.
+
+The current model represents three devices, a numeric version and one block hash. It does not yet store complete BEP vectors, block lists or peer cursors. A later schema must commit each peer cursor with its batch. No migration or disaster recovery utility exists. Do not use this format for the only copy of a live index.
+
+## What the index must remember
 
 The filesystem holds file contents. Syncomatic needs a durable record of what each replica knew, even after the last copy of a file disappears.
 

@@ -21,7 +21,7 @@ The watcher reports hints, not an exact change log. Syncomatic owns debounce, sc
 
 ### No new library yet
 
-- **Storage:** The [index investigation](STORAGE.md) uses SQLite as a baseline. The engine choice remains open.
+- **Storage:** Use the [grouped index with sparse checkpoints](STORAGE.md) for three-device metadata. SQLite remains a test control. The peer cursor and full BEP records still need a durable representation.
 - **Self-signed certificates:** `syncthing generate` supplies disposable test identities. Native issuance needs a library API, not a call to `scute`.
 - **Codecs:** `protobuf`, `compress.lz4`, `crypto.sha2` and `text.normalize` cover the underlying formats. Interop tests must prove the combinations.
 
