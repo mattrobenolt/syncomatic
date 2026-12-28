@@ -1,7 +1,7 @@
 //! Wire-format, round-trip, truncation, and corruption tests for snapshots.
 
 const std = @import("std");
-const Crc32 = std.hash.Crc32;
+const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -118,10 +118,17 @@ fn expectFixture(index: *const Index) !void {
     try expectEntry(null, index.get("missing", 0));
 }
 
+fn expectChecksums(bytes: []const u8) !void {
+    const payload_checksum = mem.readInt(u32, bytes[payload_checksum_offset..][0..4], .little);
+    try testing.expectEqual(crc32c.hash(bytes[header_size..]), payload_checksum);
+    const header_checksum = mem.readInt(u32, bytes[header_checksum_offset..][0..4], .little);
+    try testing.expectEqual(crc32c.hash(bytes[0..header_checksum_offset]), header_checksum);
+}
+
 fn repairChecksums(bytes: []u8) void {
-    const payload_checksum = Crc32.hash(bytes[header_size..]);
+    const payload_checksum = crc32c.hash(bytes[header_size..]);
     mem.writeInt(u32, bytes[payload_checksum_offset..][0..4], payload_checksum, .little);
-    const header_checksum = Crc32.hash(bytes[0..header_checksum_offset]);
+    const header_checksum = crc32c.hash(bytes[0..header_checksum_offset]);
     mem.writeInt(u32, bytes[header_checksum_offset..][0..4], header_checksum, .little);
 }
 
@@ -174,8 +181,8 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
 
     const actual = try readAll(file, arena);
     const expected = testingx.hex(
-        "53 59 4e 53 4e 50 30 31 01 00 00 00 56 00 00 00 " ++
-            "00 00 00 00 45 56 8f 16 ad 4f 1c b6 01 00 00 00 " ++
+        "53 59 4e 53 4e 50 30 31 02 00 00 00 56 00 00 00 " ++
+            "00 00 00 00 80 43 08 2e b8 9b 1f 08 01 00 00 00 " ++
             "01 00 00 03 18 17 16 15 14 13 12 11 28 27 26 25 " ++
             "24 23 22 21 fe ff ff ff ff ff ff ff a4 01 00 00 " ++
             "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e " ++
@@ -184,6 +191,7 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
             "31 61",
     );
     try testing.expectEqualSlices(u8, expected, actual);
+    try expectChecksums(actual);
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
@@ -198,6 +206,35 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
     try testing.expectEqual(end, try snapshot.read(io, file, gpa, &with_trailing));
     try expectFixture(&with_trailing);
     try testing.expectError(error.NonEmptyFile, snapshot.write(io, file, gpa, &index));
+}
+
+test "previous version 1 snapshots are rejected without migration" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var file = try createSnapshot(temporary.dir, "snapshot");
+    defer file.close(io);
+
+    // This is the complete synthetic v1 fixture, including its IEEE CRC-32
+    // checksums. Rejection therefore exercises the version check, not damage.
+    const legacy = testingx.hex(
+        "53 59 4e 53 4e 50 30 31 01 00 00 00 56 00 00 00 " ++
+            "00 00 00 00 45 56 8f 16 ad 4f 1c b6 01 00 00 00 " ++
+            "01 00 00 03 18 17 16 15 14 13 12 11 28 27 26 25 " ++
+            "24 23 22 21 fe ff ff ff ff ff ff ff a4 01 00 00 " ++
+            "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e " ++
+            "0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e " ++
+            "1f 08 07 06 05 04 03 02 01 38 37 36 35 34 33 32 " ++
+            "31 61",
+    );
+    try replaceContents(file, legacy);
+    try testing.expectError(error.CorruptSnapshot, snapshot.endOffset(io, file));
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    try testing.expectError(
+        error.CorruptSnapshot,
+        snapshot.read(io, file, gpa, &recovered),
+    );
 }
 
 test "empty snapshot has a valid zero-length payload" {

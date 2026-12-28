@@ -1,7 +1,7 @@
 //! Streaming snapshots of the visible, sorted index state.
 //!
 //! A 28-byte header contains magic, a format version, the payload length, a
-//! header CRC-32, and a payload CRC-32. The header checksum covers every
+//! header CRC-32C, and a payload CRC-32C. The header checksum covers every
 //! preceding header byte, including the length, so `endOffset` can find the
 //! journal boundary without scanning the payload. The payload checksum covers
 //! every payload byte. All integers are little-endian. Trailing bytes are
@@ -17,16 +17,18 @@
 //!
 //! The writer requires a fresh empty file and does not sync it. Both sides use
 //! one bounded file buffer and fixed-size group storage; neither allocates in
-//! proportion to the snapshot. CRC-32 detects accidental damage, not malicious
-//! modification by an attacker able to recompute it.
+//! proportion to the snapshot. CRC-32C detects accidental damage, not
+//! malicious modification by an attacker able to recompute it.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const Crc32 = std.hash.Crc32;
 const Io = std.Io;
 const maxInt = std.math.maxInt;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+
+const stdx = @import("stdx");
+const crc32c = stdx.hash.crc32c;
 
 const Index = @import("Index.zig");
 const types = @import("types.zig");
@@ -35,7 +37,7 @@ const Revision = types.Revision;
 const Visit = types.Visit;
 
 const snapshot_magic = "SYNSNP01";
-const snapshot_version: u32 = 1;
+const snapshot_version: u32 = 2;
 const header_size: u32 = 28;
 const header_checksum_offset: u32 = 24;
 const payload_size_max: u64 = maxInt(u64) - @as(u64, header_size);
@@ -71,7 +73,7 @@ pub fn write(io: Io, file: Io.File, gpa: Allocator, index: *const Index) !u64 {
     try groups.finish();
     try file_writer.interface.flush();
 
-    const header = encodeHeader(payload.size, payload.checksum.final());
+    const header = encodeHeader(payload.size, payload.checksum);
     try file.writePositionalAll(io, &header, 0);
     return @as(u64, header_size) + payload.size;
 }
@@ -89,7 +91,7 @@ pub fn read(io: Io, file: Io.File, gpa: Allocator, out: *Index) !u64 {
 
     while (payload.remaining > 0) try readGroup(&payload, out);
 
-    if (payload.checksum.final() != header.payload_checksum) {
+    if (payload.checksum != header.payload_checksum) {
         return error.CorruptSnapshot;
     }
     return header.end();
@@ -105,17 +107,17 @@ const WriteError = Io.Writer.Error || error{SnapshotTooLarge};
 
 const PayloadWriter = struct {
     writer: *Io.Writer,
-    checksum: Crc32,
+    checksum: u32,
     size: u64,
 
     fn init(writer: *Io.Writer) PayloadWriter {
-        return .{ .writer = writer, .checksum = .init(), .size = 0 };
+        return .{ .writer = writer, .checksum = 0, .size = 0 };
     }
 
     fn writeAll(self: *PayloadWriter, bytes: []const u8) WriteError!void {
         if (bytes.len > payload_size_max - self.size) return error.SnapshotTooLarge;
         try self.writer.writeAll(bytes);
-        self.checksum.update(bytes);
+        self.checksum = crc32c.append(self.checksum, bytes);
         self.size += @intCast(bytes.len);
     }
 
@@ -248,11 +250,11 @@ fn writeRevision(payload: *PayloadWriter, revision: *const Revision) WriteError!
 
 const PayloadReader = struct {
     reader: *Io.Reader,
-    checksum: Crc32,
+    checksum: u32,
     remaining: u64,
 
     fn init(reader: *Io.Reader, size: u64) PayloadReader {
-        return .{ .reader = reader, .checksum = .init(), .remaining = size };
+        return .{ .reader = reader, .checksum = 0, .remaining = size };
     }
 
     fn readAll(self: *PayloadReader, bytes: []u8) !void {
@@ -262,7 +264,7 @@ const PayloadReader = struct {
             error.ReadFailed => error.ReadFailed,
         };
         self.remaining -= @intCast(bytes.len);
-        self.checksum.update(bytes);
+        self.checksum = crc32c.append(self.checksum, bytes);
     }
 
     fn readInt(self: *PayloadReader, comptime T: type) !T {
@@ -359,7 +361,7 @@ fn encodeHeader(payload_size: u64, payload_checksum: u32) [header_size]u8 {
     writer.writeInt(u32, snapshot_version, .little) catch unreachable;
     writer.writeInt(u64, payload_size, .little) catch unreachable;
     writer.writeInt(u32, payload_checksum, .little) catch unreachable;
-    writer.writeInt(u32, Crc32.hash(bytes[0..header_checksum_offset]), .little) catch unreachable;
+    writer.writeInt(u32, crc32c.hash(bytes[0..header_checksum_offset]), .little) catch unreachable;
     assert(writer.buffered().len == header_size);
     return bytes;
 }
@@ -375,7 +377,7 @@ fn readHeader(io: Io, file: Io.File) !Header {
         return error.CorruptSnapshot;
     }
     const stored_checksum = mem.readInt(u32, bytes[24..28], .little);
-    if (stored_checksum != Crc32.hash(bytes[0..header_checksum_offset])) {
+    if (stored_checksum != crc32c.hash(bytes[0..header_checksum_offset])) {
         return error.CorruptSnapshot;
     }
 
