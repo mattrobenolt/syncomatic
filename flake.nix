@@ -13,6 +13,7 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = with inputs.baskingspot.flakeModules; [
         base
+        shed
         (zig.fromBuildZon ./build.zig.zon)
       ];
 
@@ -55,6 +56,7 @@
           devShells.default = pkgs.mkShell {
             inputsFrom = with config.devShells; [
               base
+              shed
               zig
             ];
             packages =
