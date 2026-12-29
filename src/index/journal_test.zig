@@ -2,7 +2,9 @@
 
 const std = @import("std");
 const Crc32 = std.hash.Crc32;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
+const maxInt = std.math.maxInt;
 const mem = std.mem;
 const testing = std.testing;
 const io = testing.io;
@@ -11,7 +13,9 @@ const testingx = @import("testingx");
 
 const journal = @import("journal.zig");
 const types = @import("types.zig");
+const Advance = types.Advance;
 const Change = types.Change;
+const Entry = types.Entry;
 
 const fixture_hash = [32]u8{
     0,  1,  2,  3,  4,  5,  6,  7,
@@ -69,17 +73,26 @@ const replacement_batch = [_]Change{.{
 const fixture_log = [_][]const Change{&fixture_batch};
 const all_batches = [_][]const Change{ &fixture_batch, &second_batch, &third_batch };
 
+const fixture_advance: Advance = .{
+    .device = 2,
+    .index_id = 0x1112_1314_1516_1718,
+    .previous = 0,
+    .sequence = 0x0102_0304_0506_0708,
+};
+
+fn fixtureEntry(sequence: u64) Entry {
+    var entry = fixture_batch[0].value.?;
+    entry.sequence = sequence;
+    return entry;
+}
+
 const Replay = struct {
     expected: []const []const Change,
     index: u32 = 0,
 
     pub fn apply(self: *Replay, actual: []const Change) !void {
         if (self.index >= self.expected.len) return error.TestUnexpectedResult;
-        const expected = self.expected[self.index];
-        try testing.expectEqual(expected.len, actual.len);
-        for (expected, actual) |*expected_change, *actual_change| {
-            try expectChange(expected_change, actual_change);
-        }
+        try expectChanges(self.expected[self.index], actual);
         self.index += 1;
     }
 
@@ -88,6 +101,57 @@ const Replay = struct {
         try testing.expectEqual(expected_count, self.index);
     }
 };
+
+const ExpectedUpdate = struct {
+    advance: Advance,
+    changes: []const Change,
+};
+
+const ModernEvent = union(enum) {
+    plain: []const Change,
+    update: ExpectedUpdate,
+};
+
+const ModernReplay = struct {
+    expected: []const ModernEvent,
+    index: u32 = 0,
+
+    pub fn apply(self: *ModernReplay, actual: []const Change) !void {
+        if (self.index >= self.expected.len) return error.TestUnexpectedResult;
+        switch (self.expected[self.index]) {
+            .plain => |expected| try expectChanges(expected, actual),
+            else => return error.TestUnexpectedResult,
+        }
+        self.index += 1;
+    }
+
+    pub fn update(self: *ModernReplay, advance: Advance, actual: []const Change) !void {
+        if (self.index >= self.expected.len) return error.TestUnexpectedResult;
+        switch (self.expected[self.index]) {
+            .update => |expected| {
+                try testing.expectEqual(expected.advance.device, advance.device);
+                try testing.expectEqual(expected.advance.index_id, advance.index_id);
+                try testing.expectEqual(expected.advance.previous, advance.previous);
+                try testing.expectEqual(expected.advance.sequence, advance.sequence);
+                try expectChanges(expected.changes, actual);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        self.index += 1;
+    }
+
+    fn finish(self: *const ModernReplay) !void {
+        const expected_count: u32 = @intCast(self.expected.len);
+        try testing.expectEqual(expected_count, self.index);
+    }
+};
+
+fn expectChanges(expected: []const Change, actual: []const Change) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |*expected_change, *actual_change| {
+        try expectChange(expected_change, actual_change);
+    }
+}
 
 fn expectChange(expected: *const Change, actual: *const Change) !void {
     try testing.expectEqualStrings(expected.path, actual.path);
@@ -137,6 +201,23 @@ fn expectInvalidAppend(
     try testing.expectError(
         expected_error,
         journal.append(io, file, testing.allocator, changes),
+    );
+    try expectReplay(file, &fixture_log);
+}
+
+fn expectInvalidUpdate(
+    file: Io.File,
+    advance: Advance,
+    changes: []const Change,
+    expected_error: anyerror,
+) !void {
+    try testing.expectError(
+        expected_error,
+        journal.encodedUpdateSize(advance, changes),
+    );
+    try testing.expectError(
+        expected_error,
+        journal.appendUpdate(io, file, testing.allocator, advance, changes),
     );
     try expectReplay(file, &fixture_log);
 }
@@ -235,6 +316,61 @@ fn repairRecordChecksum(record: []u8) void {
     checksum.update(record[0..20]);
     checksum.update(record[20 .. record.len - 12]);
     mem.writeInt(u32, record[record.len - 4 ..][0..4], checksum.final(), .little);
+}
+
+const UpdateDamage = enum {
+    invalid_device,
+    zero_index_id,
+    previous_overflow,
+    sequence_overflow,
+    stale_previous,
+    wrong_row_device,
+    low_row_sequence,
+    wrong_final_sequence,
+};
+
+fn expectUpdateDamage(
+    dir: Io.Dir,
+    original: []const u8,
+    damage: UpdateDamage,
+) !void {
+    const damaged = try testing.allocator.dupe(u8, original);
+    defer testing.allocator.free(damaged);
+    const sequence_limit: u64 = maxInt(i64) + 1;
+    switch (damage) {
+        .invalid_device => damaged[20] = 3,
+        .zero_index_id => @memset(damaged[21..29], 0),
+        .previous_overflow => mem.writeInt(u64, damaged[29..][0..8], sequence_limit, .little),
+        .sequence_overflow => mem.writeInt(u64, damaged[37..][0..8], sequence_limit, .little),
+        .stale_previous => mem.writeInt(
+            u64,
+            damaged[29..][0..8],
+            fixture_advance.sequence,
+            .little,
+        ),
+        .wrong_row_device => damaged[49] = 1,
+        .low_row_sequence => mem.writeInt(u64, damaged[51..][0..8], 0, .little),
+        .wrong_final_sequence => mem.writeInt(
+            u64,
+            damaged[51..][0..8],
+            fixture_advance.sequence - 1,
+            .little,
+        ),
+    }
+    repairRecordChecksum(damaged);
+
+    var file = try createJournal(dir, "journal");
+    defer file.close(io);
+    try file.writePositionalAll(io, damaged, 0);
+    var replay: ModernReplay = .{ .expected = &.{} };
+    try testing.expectError(
+        error.CorruptJournal,
+        journal.recover(io, file, testing.allocator, &replay),
+    );
+    try testing.expectEqual(@as(u32, 0), replay.index);
+    const after = try readAll(file);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, damaged, after);
 }
 
 test "wire fixture and empty recovery" {
@@ -429,4 +565,318 @@ test "invalid batches leave the file unchanged" {
     const after = try readAll(file);
     defer testing.allocator.free(after);
     try testing.expectEqualSlices(u8, original, after);
+}
+
+test "update wire fixture and apply-only receiver failure" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+
+    try journal.appendUpdate(io, file, testing.allocator, fixture_advance, &fixture_batch);
+    const actual = try readAll(file);
+    defer testing.allocator.free(actual);
+    const expected = testingx.hex(
+        "53 59 4e 4a 4e 55 30 31 65 00 00 00 01 00 00 00 " ++
+            "f9 1b 84 59 02 18 17 16 15 14 13 12 11 00 00 00 " ++
+            "00 00 00 00 00 08 07 06 05 04 03 02 01 01 00 00 " ++
+            "00 02 01 08 07 06 05 04 03 02 01 18 17 16 15 14 " ++
+            "13 12 11 28 27 26 25 24 23 22 21 fe ff ff ff ff " ++
+            "ff ff ff a4 01 00 00 01 00 01 02 03 04 05 06 07 " ++
+            "08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 " ++
+            "18 19 1a 1b 1c 1d 1e 1f 61 53 59 4e 4a 43 4d 54 " ++
+            "31 21 d8 39 cb",
+    );
+    try testing.expectEqualSlices(u8, expected, actual);
+
+    const events = [_]ModernEvent{.{ .update = .{
+        .advance = fixture_advance,
+        .changes = &fixture_batch,
+    } }};
+    var modern: ModernReplay = .{ .expected = &events };
+    try journal.recover(io, file, testing.allocator, &modern);
+    try modern.finish();
+
+    var plain: Replay = .{ .expected = &.{} };
+    try testing.expectError(
+        error.UpdateUnsupported,
+        journal.recover(io, file, testing.allocator, &plain),
+    );
+    try testing.expectEqual(@as(u32, 0), plain.index);
+    try testing.expectEqual(@as(u64, @intCast(actual.len)), try file.length(io));
+}
+
+test "plain and update records replay together and from a suffix" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+
+    try journal.append(io, file, testing.allocator, &fixture_batch);
+    const update_offset = try file.length(io);
+    try journal.appendUpdate(io, file, testing.allocator, fixture_advance, &fixture_batch);
+    try journal.append(io, file, testing.allocator, &replacement_batch);
+    const events = [_]ModernEvent{
+        .{ .plain = &fixture_batch },
+        .{ .update = .{ .advance = fixture_advance, .changes = &fixture_batch } },
+        .{ .plain = &replacement_batch },
+    };
+    var all: ModernReplay = .{ .expected = &events };
+    try journal.recover(io, file, testing.allocator, &all);
+    try all.finish();
+
+    var suffix: ModernReplay = .{ .expected = events[1..] };
+    try journal.recoverFrom(io, file, testing.allocator, update_offset, &suffix);
+    try suffix.finish();
+}
+
+test "update truncation at every byte preserves only complete records" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var source = try createJournal(temporary.dir, "source");
+    defer source.close(io);
+    try journal.append(io, source, testing.allocator, &fixture_batch);
+    const prefix_size = try source.length(io);
+    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    const original = try readAll(source);
+    defer testing.allocator.free(original);
+    const events = [_]ModernEvent{
+        .{ .plain = &fixture_batch },
+        .{ .update = .{ .advance = fixture_advance, .changes = &fixture_batch } },
+    };
+
+    var cut: u64 = 0;
+    while (cut <= original.len) : (cut += 1) {
+        var file = try createJournal(temporary.dir, "journal");
+        defer file.close(io);
+        try file.writePositionalAll(io, original[0..cut], 0);
+        const complete: u32 = if (cut == original.len)
+            2
+        else if (cut >= prefix_size)
+            1
+        else
+            0;
+        var replay: ModernReplay = .{ .expected = events[0..complete] };
+        try journal.recover(io, file, testing.allocator, &replay);
+        try replay.finish();
+        const expected_size: u64 = if (complete == 2)
+            original.len
+        else if (complete == 1)
+            prefix_size
+        else
+            0;
+        try testing.expectEqual(expected_size, try file.length(io));
+    }
+}
+
+test "update single-bit corruption at every byte fails without truncation" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var source = try createJournal(temporary.dir, "source");
+    defer source.close(io);
+    try journal.append(io, source, testing.allocator, &fixture_batch);
+    const prefix_size = try source.length(io);
+    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    const original = try readAll(source);
+    defer testing.allocator.free(original);
+    const events = [_]ModernEvent{
+        .{ .plain = &fixture_batch },
+        .{ .update = .{ .advance = fixture_advance, .changes = &fixture_batch } },
+    };
+
+    for (0..original.len) |index| {
+        const damaged = try testing.allocator.dupe(u8, original);
+        defer testing.allocator.free(damaged);
+        damaged[index] ^= 1;
+        var file = try createJournal(temporary.dir, "journal");
+        defer file.close(io);
+        try file.writePositionalAll(io, damaged, 0);
+        var replay: ModernReplay = .{ .expected = &events };
+        try testing.expectError(
+            error.CorruptJournal,
+            journal.recover(io, file, testing.allocator, &replay),
+        );
+        const expected_index: u32 = if (index < prefix_size) 0 else 1;
+        try testing.expectEqual(expected_index, replay.index);
+        const after = try readAll(file);
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, damaged, after);
+    }
+}
+
+test "update semantic corruption is rejected with repaired checksums" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var source = try createJournal(temporary.dir, "source");
+    defer source.close(io);
+    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    const original = try readAll(source);
+    defer testing.allocator.free(original);
+
+    const damages = [_]UpdateDamage{
+        .invalid_device,
+        .zero_index_id,
+        .previous_overflow,
+        .sequence_overflow,
+        .stale_previous,
+        .wrong_row_device,
+        .low_row_sequence,
+        .wrong_final_sequence,
+    };
+    for (damages) |damage| try expectUpdateDamage(temporary.dir, original, damage);
+}
+
+test "invalid updates leave the journal unchanged" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+    try journal.append(io, file, testing.allocator, &fixture_batch);
+    const original = try readAll(file);
+    defer testing.allocator.free(original);
+
+    var invalid = fixture_advance;
+    invalid.index_id = 0;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.InvalidIndexId);
+    try expectInvalidUpdate(file, fixture_advance, &.{}, error.EmptyBatch);
+    invalid = fixture_advance;
+    invalid.device = 3;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.InvalidDevice);
+    invalid.device = 1;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.DeviceMismatch);
+    invalid = fixture_advance;
+    invalid.previous = fixture_advance.sequence;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.NonIncreasingSequence);
+    invalid = fixture_advance;
+    invalid.sequence += 1;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.SequenceMismatch);
+    invalid.sequence = maxInt(i64) + 1;
+    try expectInvalidUpdate(file, invalid, &fixture_batch, error.SequenceTooLarge);
+
+    const empty_path = [_]Change{.{
+        .path = "",
+        .device = 2,
+        .value = fixtureEntry(fixture_advance.sequence),
+    }};
+    try expectInvalidUpdate(file, fixture_advance, &empty_path, error.EmptyPath);
+    const after = try readAll(file);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, original, after);
+}
+
+test "tracked updates reject mixed and removal-only rows" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+    try journal.append(io, file, testing.allocator, &fixture_batch);
+
+    const absent = [_]Change{.{
+        .path = "absent",
+        .device = 2,
+        .value = null,
+    }};
+    var advance = fixture_advance;
+    advance.previous = 7;
+    advance.sequence = 7;
+    try expectInvalidUpdate(file, advance, &absent, error.MissingEntry);
+    advance.previous = 0;
+    advance.sequence = 0;
+    try expectInvalidUpdate(file, advance, &absent, error.MissingEntry);
+
+    const mixed = [_]Change{
+        .{ .path = "present", .device = 2, .value = fixtureEntry(1) },
+        absent[0],
+    };
+    advance.sequence = 1;
+    try expectInvalidUpdate(file, advance, &mixed, error.MissingEntry);
+}
+
+test "update recovery rejects a checksummed removal-only record" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+    const encoded = testingx.hex(
+        "53 59 4e 4a 4e 55 30 31 23 00 00 00 01 00 00 00 " ++
+            "93 d0 76 b6 02 01 00 00 00 00 00 00 00 07 00 00 " ++
+            "00 00 00 00 00 07 00 00 00 00 00 00 00 04 00 00 " ++
+            "00 02 00 67 6f 6e 65 53 59 4e 4a 43 4d 54 31 ad " ++
+            "6c 2f be",
+    );
+    try file.writePositionalAll(io, encoded, 0);
+
+    var replay: ModernReplay = .{ .expected = &.{} };
+    try testing.expectError(
+        error.CorruptJournal,
+        journal.recover(io, file, testing.allocator, &replay),
+    );
+    try testing.expectEqual(@as(u32, 0), replay.index);
+    const after = try readAll(file);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, encoded, after);
+}
+
+test "update payload limit includes the cursor prefix" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var file = try createJournal(temporary.dir, "journal");
+    defer file.close(io);
+
+    const changes = try arena.alloc(Change, 1024);
+    const path = try arena.alloc(u8, 4096);
+    @memset(path, 'p');
+    const present_change_overhead: u32 = 6 + 69;
+    const changes_size_target: u32 = 4 * 1024 * 1024 - 25;
+    var changes_size: u32 = 0;
+    var count: u32 = 0;
+    while (changes_size + present_change_overhead + 4096 <= changes_size_target) {
+        changes[count] = .{
+            .path = path,
+            .device = 2,
+            .value = fixtureEntry(count + 1),
+        };
+        count += 1;
+        changes_size += present_change_overhead + 4096;
+    }
+    const remaining = changes_size_target - changes_size;
+    try testing.expect(remaining >= present_change_overhead);
+    try testing.expect(count < changes.len);
+    const last_path_size = remaining - present_change_overhead;
+    try testing.expect(last_path_size <= path.len);
+    changes[count] = .{
+        .path = path[0..last_path_size],
+        .device = 2,
+        .value = fixtureEntry(count + 1),
+    };
+    count += 1;
+    const batch = changes[0..count];
+    var advance = fixture_advance;
+    advance.sequence = @intCast(count);
+    const encoded_size = try journal.encodedUpdateSize(advance, batch);
+    try testing.expectEqual(@as(u32, 4 * 1024 * 1024 + 32), encoded_size);
+    try journal.appendUpdate(io, file, testing.allocator, advance, batch);
+    try testing.expectEqual(@as(u64, encoded_size), try file.length(io));
+
+    const events = [_]ModernEvent{.{ .update = .{
+        .advance = advance,
+        .changes = batch,
+    } }};
+    var replay: ModernReplay = .{ .expected = &events };
+    try journal.recover(io, file, testing.allocator, &replay);
+    try replay.finish();
+
+    changes[count - 1].path = path[0 .. last_path_size + 1];
+    try testing.expectError(
+        error.BatchTooLarge,
+        journal.encodedUpdateSize(advance, batch),
+    );
+    try testing.expectError(
+        error.BatchTooLarge,
+        journal.appendUpdate(io, file, testing.allocator, advance, batch),
+    );
+    try testing.expectEqual(@as(u64, encoded_size), try file.length(io));
 }

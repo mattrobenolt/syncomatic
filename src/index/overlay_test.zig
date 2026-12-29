@@ -3,6 +3,7 @@
 const std = @import("std");
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 const Io = std.Io;
+const maxInt = std.math.maxInt;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
@@ -18,7 +19,10 @@ const Change = types.Change;
 const Entry = types.Entry;
 const Revision = types.Revision;
 
-const overlay_header_size: u32 = 41;
+const overlay_header_size: u32 = 89;
+const overlay_cursors_offset: u32 = 37;
+const overlay_header_checksum_offset: u32 = 85;
+const cursor_size: u32 = 16;
 const revision_size: u32 = 61;
 const long_path_size = 4096;
 const long_batch_size = 512;
@@ -113,6 +117,17 @@ fn expectBinding(expected: snapshot.Binding, actual: snapshot.Binding) !void {
     try testing.expectEqual(expected.checksum, actual.checksum);
 }
 
+fn expectCursors(expected: types.Cursors, actual: types.Cursors) !void {
+    for (expected, actual) |wanted, found| {
+        if (wanted == null or found == null) {
+            try testing.expectEqual(wanted == null, found == null);
+            continue;
+        }
+        try testing.expectEqual(wanted.?.index_id, found.?.index_id);
+        try testing.expectEqual(wanted.?.sequence, found.?.sequence);
+    }
+}
+
 fn writeBase(dir: Io.Dir, gpa: Allocator, index: *const Index, slot: u8) !BaseFile {
     const file = try createFile(dir, "base");
     errdefer file.close(io);
@@ -128,9 +143,20 @@ fn writeHead(
     index: *const Index,
     base: snapshot.Binding,
 ) !OverlayFile {
+    const cursors: types.Cursors = @splat(null);
+    return writeHeadWithCursors(dir, gpa, index, base, cursors);
+}
+
+fn writeHeadWithCursors(
+    dir: Io.Dir,
+    gpa: Allocator,
+    index: *const Index,
+    base: snapshot.Binding,
+    cursors: types.Cursors,
+) !OverlayFile {
     const file = try createFile(dir, "head");
     errdefer file.close(io);
-    const end = try snapshot.writeOverlay(io, file, gpa, index, base);
+    const end = try snapshot.writeOverlayWithCursors(io, file, gpa, index, base, cursors);
     return .{ .file = file, .end = end };
 }
 
@@ -146,7 +172,11 @@ fn writeCorruptionFixture(dir: Io.Dir, gpa: Allocator, arena: Allocator) !Encode
         .{ .path = "a", .device = 1, .value = makeEntry(3, 44, 3) },
         .{ .path = "b", .device = 0, .value = makeEntry(4, 45, 4) },
     });
-    const head = try writeHead(dir, gpa, &index, base.binding);
+    const head = try writeHeadWithCursors(dir, gpa, &index, base.binding, .{
+        .{ .index_id = 11, .sequence = 12 },
+        null,
+        .{ .index_id = 13, .sequence = 0 },
+    });
     errdefer head.file.close(io);
     return .{ .base = base, .head = head, .bytes = try readAll(head.file, arena) };
 }
@@ -154,8 +184,8 @@ fn writeCorruptionFixture(dir: Io.Dir, gpa: Allocator, arena: Allocator) !Encode
 fn repairChecksums(bytes: []u8) void {
     const payload_checksum = crc32c.hash(bytes[overlay_header_size..]);
     mem.writeInt(u32, bytes[33..37], payload_checksum, .little);
-    const header_checksum = crc32c.hash(bytes[0..37]);
-    mem.writeInt(u32, bytes[37..41], header_checksum, .little);
+    const header_checksum = crc32c.hash(bytes[0..overlay_header_checksum_offset]);
+    mem.writeInt(u32, bytes[overlay_header_checksum_offset..][0..4], header_checksum, .little);
 }
 
 fn expectReadError(file: Io.File, bytes: []const u8) !void {
@@ -185,6 +215,7 @@ test "empty overlay is self-delimiting and base binding requires exact length" {
     try testing.expectEqual(head.end, try head.file.length(io));
     const info = try snapshot.overlayInfo(io, head.file);
     try expectBinding(base.binding, info.base);
+    try expectCursors(@splat(null), info.cursors);
     try testing.expectEqual(head.end, info.end);
 
     var recovered: Index = .init(gpa);
@@ -201,6 +232,129 @@ test "empty overlay is self-delimiting and base binding requires exact length" {
     );
     try base.file.writePositionalAll(io, testingx.hex("00"), base.end);
     try testing.expectError(error.CorruptSnapshot, snapshot.binding(io, base.file, 0));
+}
+
+test "filtered snapshot excludes one device and paths left invisible" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var source: Index = .init(gpa);
+    defer source.deinit();
+
+    const old0 = makeEntry(1, 41, 1);
+    const old1 = makeEntry(2, 42, 2);
+    const old2 = makeEntry(3, 43, 3);
+    try source.append("a", .{ old0, old1, old2 });
+    try source.append("b", .{ null, old1, null });
+    try source.append("c", .{ old0, null, null });
+    const next0 = makeEntry(4, 44, 4);
+    const next2 = makeEntry(5, 45, 5);
+    try source.apply(&.{
+        .{ .path = "a", .device = 0, .value = next0 },
+        .{ .path = "a", .device = 1, .value = makeEntry(6, 46, 6) },
+        .{ .path = "a", .device = 2, .value = null },
+        .{ .path = "d", .device = 1, .value = makeEntry(7, 47, 7) },
+        .{ .path = "e", .device = 2, .value = next2 },
+    });
+
+    var expected: Index = .init(gpa);
+    defer expected.deinit();
+    try expected.append("a", .{ next0, null, null });
+    try expected.append("c", .{ old0, null, null });
+    try expected.append("e", .{ null, null, next2 });
+    const filtered_file = try createFile(temporary.dir, "filtered");
+    defer filtered_file.close(io);
+    const expected_file = try createFile(temporary.dir, "expected");
+    defer expected_file.close(io);
+    const filtered_end = try snapshot.writeExcept(io, filtered_file, gpa, &source, 1);
+    const expected_end = try snapshot.write(io, expected_file, gpa, &expected);
+    try testing.expectEqual(expected_end, filtered_end);
+    const filtered_bytes = try readAll(filtered_file, arena);
+    try testing.expectEqualSlices(u8, try readAll(expected_file, arena), filtered_bytes);
+    try testing.expectEqual(@as(u32, 3), mem.readInt(u32, filtered_bytes[8..12], .little));
+
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    try testing.expectEqual(filtered_end, try snapshot.read(io, filtered_file, gpa, &recovered));
+    try expectEntry(next0, recovered.get("a", 0));
+    try expectEntry(null, recovered.get("a", 1));
+    try expectEntry(null, recovered.get("a", 2));
+    try expectEntry(null, recovered.get("b", 0));
+    try expectEntry(old0, recovered.get("c", 0));
+    try expectEntry(null, recovered.get("d", 1));
+    try expectEntry(next2, recovered.get("e", 2));
+    try testing.expectError(
+        error.InvalidDevice,
+        snapshot.writeExcept(io, filtered_file, gpa, &source, 3),
+    );
+}
+
+test "overlay v2 round trips three fixed cursor slots" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const base = try writeBase(temporary.dir, gpa, &index, 0);
+    defer base.file.close(io);
+    const cursors: types.Cursors = .{
+        .{ .index_id = 0x0102_0304_0506_0708, .sequence = 0x2122_2324_2526_2728 },
+        null,
+        .{ .index_id = 0x3132_3334_3536_3738, .sequence = 0 },
+    };
+    const head = try writeHeadWithCursors(temporary.dir, gpa, &index, base.binding, cursors);
+    defer head.file.close(io);
+
+    const info = try snapshot.overlayInfo(io, head.file);
+    try expectBinding(base.binding, info.base);
+    try expectCursors(cursors, info.cursors);
+    try testing.expectEqual(@as(u64, overlay_header_size), info.end);
+    const encoded = try readAll(head.file, arena);
+    const expected = testingx.hex(
+        "08 07 06 05 04 03 02 01 28 27 26 25 24 23 22 21 " ++
+            "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 " ++
+            "38 37 36 35 34 33 32 31 00 00 00 00 00 00 00 00",
+    );
+    try testing.expectEqualSlices(
+        u8,
+        expected,
+        encoded[overlay_cursors_offset..overlay_header_checksum_offset],
+    );
+    var recovered: Index = .init(gpa);
+    defer recovered.deinit();
+    _ = try snapshot.read(io, base.file, gpa, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+}
+
+test "overlay cursor writer rejects invalid values before writing" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var index: Index = .init(gpa);
+    defer index.deinit();
+    const base = try writeBase(temporary.dir, gpa, &index, 0);
+    defer base.file.close(io);
+    const file = try createFile(temporary.dir, "invalid-cursors");
+    defer file.close(io);
+    const invalid = [_]types.Cursor{
+        .{ .index_id = 0, .sequence = 0 },
+        .{ .index_id = 0, .sequence = 1 },
+        .{ .index_id = 1, .sequence = @as(u64, maxInt(i64)) + 1 },
+    };
+    for (invalid) |cursor| {
+        const cursors: types.Cursors = .{ cursor, null, null };
+        try testing.expectError(
+            error.InvalidCursor,
+            snapshot.writeOverlayWithCursors(io, file, gpa, &index, base.binding, cursors),
+        );
+        try testing.expectEqual(@as(u64, 0), try file.length(io));
+    }
 }
 
 test "overlay encodes net overrides without materializing inherited devices" {
@@ -239,11 +393,18 @@ test "overlay encodes net overrides without materializing inherited devices" {
     const encoded = try readAll(head.file, arena);
 
     try testing.expectEqualSlices(u8, testingx.hex("53 59 4e 4f 56 4c 30 31"), encoded[0..8]);
+    try testing.expectEqual(@as(u32, 2), mem.readInt(u32, encoded[8..12], .little));
     try testing.expectEqual(@as(u8, 1), encoded[12]);
     try testing.expectEqual(base.binding.size, mem.readInt(u64, encoded[13..21], .little));
     try testing.expectEqual(base.binding.checksum, mem.readInt(u32, encoded[21..25], .little));
-    try testing.expectEqual(@as(u8, 1), encoded[45]);
-    try testing.expectEqualSlices(u8, &.{ 0, 3, 4 }, encoded[46..49]);
+    const empty_cursors: [overlay_header_checksum_offset - overlay_cursors_offset]u8 = @splat(0);
+    try testing.expectEqualSlices(
+        u8,
+        &empty_cursors,
+        encoded[overlay_cursors_offset..overlay_header_checksum_offset],
+    );
+    try testing.expectEqual(@as(u8, 1), encoded[93]);
+    try testing.expectEqualSlices(u8, &.{ 0, 3, 4 }, encoded[94..97]);
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
@@ -383,12 +544,12 @@ test "overlay semantic bounds are checked with repaired checksums" {
 
     const Mutation = struct { offset: u32, value: u8 };
     const mutations = [_]Mutation{
-        .{ .offset = 41, .value = 1 }, // Prefix before the first path.
-        .{ .offset = 43, .value = 0 }, // Empty suffix.
-        .{ .offset = 45, .value = 4 }, // Too many revisions.
-        .{ .offset = 46, .value = 5 }, // Invalid slot marker.
-        .{ .offset = 77, .value = 2 }, // Non-boolean deletion flag.
-        .{ .offset = 188, .value = 2 }, // Prefix beyond the previous path.
+        .{ .offset = 89, .value = 1 }, // Prefix before the first path.
+        .{ .offset = 91, .value = 0 }, // Empty suffix.
+        .{ .offset = 93, .value = 4 }, // Too many revisions.
+        .{ .offset = 94, .value = 5 }, // Invalid slot marker.
+        .{ .offset = 125, .value = 2 }, // Non-boolean deletion flag.
+        .{ .offset = 236, .value = 2 }, // Prefix beyond the previous path.
     };
     for (mutations) |mutation| {
         @memcpy(damaged, original);
@@ -398,17 +559,17 @@ test "overlay semantic bounds are checked with repaired checksums" {
     }
 
     @memcpy(damaged, original);
-    mem.writeInt(u16, damaged[43..45], 4097, .little);
+    mem.writeInt(u16, damaged[91..93], 4097, .little);
     repairChecksums(damaged);
     try expectReadError(fixture.head.file, damaged);
     @memcpy(damaged, original);
-    mem.writeInt(u16, damaged[190..192], 0xffff, .little);
+    mem.writeInt(u16, damaged[238..240], 0xffff, .little);
     repairChecksums(damaged);
     try expectReadError(fixture.head.file, damaged);
 
     @memcpy(damaged, original);
-    damaged[45] = 0;
-    @memcpy(damaged[46..49], &[_]u8{ 4, 4, 4 });
+    damaged[93] = 0;
+    @memcpy(damaged[94..97], &[_]u8{ 4, 4, 4 });
     repairChecksums(damaged);
     try expectReadError(fixture.head.file, damaged);
 
@@ -419,6 +580,43 @@ test "overlay semantic bounds are checked with repaired checksums" {
     mem.writeInt(u64, extended[25..33], payload_size, .little);
     repairChecksums(extended);
     try expectReadError(fixture.head.file, extended);
+}
+
+test "overlay cursor corruption is rejected with repaired checksums" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
+    defer fixture.close();
+    const original = fixture.bytes;
+    const damaged = try arena.dupe(u8, original);
+    const info = try snapshot.overlayInfo(io, fixture.head.file);
+    try expectCursors(.{
+        .{ .index_id = 11, .sequence = 12 },
+        null,
+        .{ .index_id = 13, .sequence = 0 },
+    }, info.cursors);
+
+    const Mutation = struct { offset: u32, value: u8 };
+    const mutations = [_]Mutation{
+        .{ .offset = overlay_cursors_offset, .value = 0 }, // Zero ID, nonzero sequence.
+        .{ .offset = overlay_cursors_offset + cursor_size + 8, .value = 1 }, // Absent slot.
+        .{
+            .offset = overlay_cursors_offset + 2 * cursor_size + 15,
+            .value = 0x80,
+        }, // Sequence beyond nonnegative i64.
+    };
+    for (mutations) |mutation| {
+        @memcpy(damaged, original);
+        damaged[mutation.offset] = mutation.value;
+        repairChecksums(damaged);
+        try replaceContents(fixture.head.file, damaged);
+        try testing.expectError(error.CorruptOverlay, snapshot.overlayInfo(io, fixture.head.file));
+        try expectReadError(fixture.head.file, damaged);
+    }
 }
 
 test "overlay rejects invalid headers, noncanonical revisions, and path disorder" {
@@ -435,7 +633,8 @@ test "overlay rejects invalid headers, noncanonical revisions, and path disorder
 
     const Mutation = struct { offset: u32, value: u8 };
     const header_mutations = [_]Mutation{
-        .{ .offset = 8, .value = 2 }, // Unsupported overlay version.
+        .{ .offset = 8, .value = 1 }, // Legacy version has no cursor slots.
+        .{ .offset = 8, .value = 3 }, // Unsupported overlay version.
         .{ .offset = 12, .value = 2 }, // Unknown base slot.
         .{ .offset = 13, .value = 0 }, // Impossible base length.
     };
@@ -458,7 +657,7 @@ test "overlay rejects invalid headers, noncanonical revisions, and path disorder
     try expectReadError(fixture.head.file, damaged);
 
     @memcpy(damaged, original);
-    damaged[47] = 0;
+    damaged[95] = 0;
     repairChecksums(damaged);
     try expectReadError(fixture.head.file, damaged);
 

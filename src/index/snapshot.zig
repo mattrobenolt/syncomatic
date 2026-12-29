@@ -18,13 +18,18 @@
 //! malformed values, and checksum damage as `error.CorruptSnapshot`. The
 //! caller discards the partially filled index after any read error.
 //!
-//! An overlay has a 41-byte header with its own magic and version, the base
-//! slot, exact base length and snapshot header CRC, payload length and CRC, and
-//! a header CRC. Its payload reuses the group codec, but slot 3 is a removal
-//! and slot 4 inherits the base device. Removal-only groups have zero
-//! revisions; an all-inherited group is noncanonical. Every sorted delta path
-//! is written, including paths with no visible devices. Overlay trailing bytes
-//! are the journal boundary, and readers discard partial updates after errors.
+//! An overlay has an 89-byte version-2 header with its own magic and version,
+//! the base slot, exact base length and snapshot header CRC, payload length and
+//! CRC, three fixed cursor slots, and a header CRC. Each cursor slot stores an
+//! index ID and sequence; (0, 0) means absent. A zero ID with a nonzero
+//! sequence, or a sequence beyond nonnegative i64, is corrupt. Version 1 is
+//! rejected as `error.CorruptOverlay` because it has no cursor slots.
+//!
+//! The overlay payload reuses the group codec, but slot 3 is a removal and slot
+//! 4 inherits the base device. Removal-only groups have zero revisions; an
+//! all-inherited group is noncanonical. Every sorted delta path is written,
+//! including paths with no visible devices. Overlay trailing bytes are the
+//! journal boundary, and readers discard partial updates after errors.
 //!
 //! The writer requires a fresh empty file and does not sync it. Both sides use
 //! one bounded file buffer and fixed-size group storage; neither allocates in
@@ -54,10 +59,13 @@ const header_size: u32 = 28;
 const header_checksum_offset: u32 = 24;
 const payload_size_max: u64 = maxInt(u64) - @as(u64, header_size);
 const overlay_magic = "SYNOVL01";
-const overlay_version: u32 = 1;
-const overlay_header_size: u32 = 41;
-const overlay_header_checksum_offset: u32 = 37;
+const overlay_version: u32 = 2;
+const overlay_header_size: u32 = 89;
+const overlay_cursors_offset: u32 = 37;
+const overlay_header_checksum_offset: u32 = 85;
 const overlay_payload_size_max: u64 = maxInt(u64) - @as(u64, overlay_header_size);
+const cursor_size: u32 = 2 * @sizeOf(u64);
+const cursor_sequence_max: u64 = @intCast(maxInt(i64));
 pub const overlay_encoded_size_max: u64 = 32 * 1024 * 1024;
 pub const overlay_path_bytes_max: u64 = 32 * 1024 * 1024;
 pub const overlay_path_count_max: u32 = 262_144;
@@ -87,11 +95,13 @@ pub const Binding = struct {
 
 pub const OverlayInfo = struct {
     base: Binding,
+    cursors: types.Cursors,
     end: u64,
 };
 
 const OverlayHeader = struct {
     base: Binding,
+    cursors: types.Cursors,
     payload_size: u64,
     payload_checksum: u32,
 
@@ -108,6 +118,29 @@ const PayloadKind = enum {
 /// Write a complete snapshot at offset zero and return its exclusive end.
 /// The file must be empty. Publication owns syncing and renaming the file.
 pub fn write(io: Io, file: Io.File, gpa: Allocator, index: *const Index) !u64 {
+    return writeSnapshot(io, file, gpa, index, null);
+}
+
+/// Write visible bulk state except for one caller-owned device slot.
+/// Paths left without any visible device are omitted.
+pub fn writeExcept(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    index: *const Index,
+    device: u8,
+) !u64 {
+    if (device >= device_count) return error.InvalidDevice;
+    return writeSnapshot(io, file, gpa, index, device);
+}
+
+fn writeSnapshot(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    index: *const Index,
+    excluded_device: ?u8,
+) !u64 {
     if (try file.length(io) != 0) return error.NonEmptyFile;
 
     const buffer = try gpa.alloc(u8, io_buffer_size);
@@ -118,7 +151,7 @@ pub fn write(io: Io, file: Io.File, gpa: Allocator, index: *const Index) !u64 {
     try file_writer.interface.writeAll(&placeholder);
 
     var payload: PayloadWriter = .init(&file_writer.interface, payload_size_max);
-    var groups: GroupWriter = .init(&payload, .snapshot);
+    var groups: GroupWriter = .init(&payload, .snapshot, excluded_device);
     index.scan("", groups.visitor());
     try groups.finish();
     try file_writer.interface.flush();
@@ -181,9 +214,24 @@ pub fn writeOverlay(
     index: *const Index,
     base: Binding,
 ) !u64 {
+    const cursors: types.Cursors = @splat(null);
+    return writeOverlayWithCursors(io, file, gpa, index, base, cursors);
+}
+
+/// Write a net delta together with all three durable device cursors.
+/// Non-null cursors require a nonzero index ID and a nonnegative-i64 sequence.
+pub fn writeOverlayWithCursors(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    index: *const Index,
+    base: Binding,
+    cursors: types.Cursors,
+) !u64 {
     if (try file.length(io) != 0) return error.NonEmptyFile;
     if (base.slot >= base_slot_count) return error.InvalidSlot;
     if (base.size < header_size) return error.InvalidBinding;
+    try validateCursors(&cursors);
 
     const buffer = try gpa.alloc(u8, io_buffer_size);
     defer gpa.free(buffer);
@@ -193,13 +241,13 @@ pub fn writeOverlay(
     try file_writer.interface.writeAll(&placeholder);
 
     var payload: PayloadWriter = .init(&file_writer.interface, overlay_payload_size_max);
-    var groups: GroupWriter = .init(&payload, .overlay);
+    var groups: GroupWriter = .init(&payload, .overlay, null);
     var iterator = index.deltaIterator();
     while (iterator.next()) |item| try groups.addDelta(item.path, &item);
     try groups.finish();
     try file_writer.interface.flush();
 
-    const header = encodeOverlayHeader(base, payload.size, payload.checksum);
+    const header = encodeOverlayHeader(base, &cursors, payload.size, payload.checksum);
     try file.writePositionalAll(io, &header, 0);
     return @as(u64, overlay_header_size) + payload.size;
 }
@@ -208,7 +256,7 @@ pub fn writeOverlay(
 /// Bytes after the returned offset belong to the unchanged journal.
 pub fn overlayInfo(io: Io, file: Io.File) !OverlayInfo {
     const header = try readOverlayHeader(io, file);
-    return .{ .base = header.base, .end = header.end() };
+    return .{ .base = header.base, .cursors = header.cursors, .end = header.end() };
 }
 
 /// Apply sorted overlay rows to an index whose base snapshot is already loaded.
@@ -324,14 +372,16 @@ const GroupWriter = struct {
     payload: *PayloadWriter,
     group: Group,
     kind: PayloadKind,
+    excluded_device: ?u8,
     phase: enum { empty, collecting },
     failure: ?WriteError,
 
-    fn init(payload: *PayloadWriter, kind: PayloadKind) GroupWriter {
+    fn init(payload: *PayloadWriter, kind: PayloadKind, excluded_device: ?u8) GroupWriter {
         return .{
             .payload = payload,
             .group = .empty,
             .kind = kind,
+            .excluded_device = excluded_device,
             .phase = .empty,
             .failure = null,
         };
@@ -344,6 +394,9 @@ const GroupWriter = struct {
     fn callback(context: *anyopaque, path: []const u8, device: u8, entry: *const Entry) void {
         const self: *GroupWriter = @ptrCast(@alignCast(context));
         if (self.failure != null) return;
+        if (self.excluded_device) |excluded| {
+            if (device == excluded) return;
+        }
         self.add(path, device, entry) catch |err| {
             self.failure = err;
         };
@@ -639,8 +692,26 @@ fn readHeader(io: Io, file: Io.File) !Header {
     };
 }
 
+fn validateCursors(cursors: *const types.Cursors) !void {
+    for (cursors.*) |value| {
+        const cursor = value orelse continue;
+        if (cursor.index_id == 0) return error.InvalidCursor;
+        if (cursor.sequence > cursor_sequence_max) return error.InvalidCursor;
+    }
+}
+
+fn decodeCursor(index_id: u64, sequence: u64) !?types.Cursor {
+    if (sequence > cursor_sequence_max) return error.CorruptOverlay;
+    if (index_id == 0) {
+        if (sequence != 0) return error.CorruptOverlay;
+        return null;
+    }
+    return .{ .index_id = index_id, .sequence = sequence };
+}
+
 fn encodeOverlayHeader(
     base: Binding,
+    cursors: *const types.Cursors,
     payload_size: u64,
     payload_checksum: u32,
 ) [overlay_header_size]u8 {
@@ -656,6 +727,11 @@ fn encodeOverlayHeader(
     writer.writeInt(u32, base.checksum, .little) catch unreachable;
     writer.writeInt(u64, payload_size, .little) catch unreachable;
     writer.writeInt(u32, payload_checksum, .little) catch unreachable;
+    for (cursors.*) |cursor| {
+        const value: types.Cursor = cursor orelse .{ .index_id = 0, .sequence = 0 };
+        writer.writeInt(u64, value.index_id, .little) catch unreachable;
+        writer.writeInt(u64, value.sequence, .little) catch unreachable;
+    }
     const header_checksum = crc32c.hash(bytes[0..overlay_header_checksum_offset]);
     writer.writeInt(u32, header_checksum, .little) catch unreachable;
     assert(writer.buffered().len == overlay_header_size);
@@ -668,7 +744,11 @@ fn readOverlayHeader(io: Io, file: Io.File) !OverlayHeader {
     if (count != overlay_header_size) return error.CorruptOverlay;
     if (!mem.eql(u8, bytes[0..overlay_magic.len], overlay_magic)) return error.CorruptOverlay;
     if (mem.readInt(u32, bytes[8..12], .little) != overlay_version) return error.CorruptOverlay;
-    const stored_checksum = mem.readInt(u32, bytes[37..41], .little);
+    const stored_checksum = mem.readInt(
+        u32,
+        bytes[overlay_header_checksum_offset..][0..4],
+        .little,
+    );
     if (stored_checksum != crc32c.hash(bytes[0..overlay_header_checksum_offset])) {
         return error.CorruptOverlay;
     }
@@ -680,12 +760,21 @@ fn readOverlayHeader(io: Io, file: Io.File) !OverlayHeader {
     };
     if (base.slot >= base_slot_count) return error.CorruptOverlay;
     if (base.size < header_size) return error.CorruptOverlay;
+    var cursors: types.Cursors = undefined;
+    for (&cursors, 0..) |*cursor, device| {
+        const device_offset: u32 = @intCast(device);
+        const offset = overlay_cursors_offset + device_offset * cursor_size;
+        const index_id = mem.readInt(u64, bytes[offset..][0..8], .little);
+        const sequence = mem.readInt(u64, bytes[offset + 8 ..][0..8], .little);
+        cursor.* = try decodeCursor(index_id, sequence);
+    }
     const payload_size = mem.readInt(u64, bytes[25..33], .little);
     const file_size = try file.length(io);
     if (file_size < overlay_header_size) return error.CorruptOverlay;
     if (payload_size > file_size - overlay_header_size) return error.CorruptOverlay;
     return .{
         .base = base,
+        .cursors = cursors,
         .payload_size = payload_size,
         .payload_checksum = mem.readInt(u32, bytes[33..37], .little),
     };

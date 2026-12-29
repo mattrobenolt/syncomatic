@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const options = .{ .target = target, .optimize = optimize };
     const protobuf = b.dependency("protobuf", options);
+    const protobuf_mod = protobuf.module("protobuf");
     const cli = b.dependency("cli", options).module("cli");
     const stdx = b.dependency("stdx", options).module("stdx");
     const index = b.createModule(.{
@@ -15,7 +16,7 @@ pub fn build(b: *std.Build) void {
     });
     const bep = b.createModule(.{
         .imports = &.{
-            .{ .name = "protobuf", .module = protobuf.module("protobuf") },
+            .{ .name = "protobuf", .module = protobuf_mod },
         },
         .root_source_file = b.path("src/bep/root.zig"),
         .target = target,
@@ -63,6 +64,12 @@ pub fn build(b: *std.Build) void {
     addStoreCheck(b, target, optimize, index, testingx_mod, runner, test_step);
     if (target.query.isNative()) {
         addIndex(b, optimize, testingx_mod, stdx, cli, runner, test_step);
+        addPeerCursor(b, optimize, &.{
+            .{ .name = "bep", .module = bep },
+            .{ .name = "index", .module = index },
+            .{ .name = "protobuf", .module = protobuf_mod },
+            .{ .name = "testingx", .module = testingx_mod },
+        }, runner, test_step);
     }
 }
 
@@ -155,6 +162,28 @@ fn addIndex(
     const install_write_bench = b.addInstallArtifact(write_bench, .{});
     b.step("write-bench", "Build the sustained-write benchmark")
         .dependOn(&install_write_bench.step);
+}
+
+fn addPeerCursor(
+    b: *std.Build,
+    optimize: std.builtin.Optimize,
+    imports: []const std.Build.Module.Import,
+    runner: std.Build.Step.Compile.TestRunner,
+    test_step: *std.Build.Step,
+) void {
+    const peer_cursor = b.addTest(.{
+        .name = "peer-cursor-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/peer_cursor_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+        .test_runner = runner,
+    });
+    const run_peer_cursor = b.addRunArtifact(peer_cursor);
+    run_peer_cursor.addPassthruArgs();
+    test_step.dependOn(&run_peer_cursor.step);
 }
 
 fn addSqliteModule(b: *std.Build, optimize: std.builtin.Optimize) *std.Build.Module {

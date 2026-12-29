@@ -52,4 +52,23 @@ test "public store create apply checkpoint close reopen and get" {
     const actual = reopened.view().get("smoke", 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(entry.sequence, actual.sequence);
     try testing.expect(entry.revision.eql(&actual.revision));
+
+    try reopened.replace(0, .{ .index_id = 9, .sequence = 7 }, &changes);
+    var updated = entry;
+    updated.sequence = 8;
+    updated.revision.version = 4;
+    try reopened.update(.{
+        .device = 0,
+        .index_id = 9,
+        .previous = 7,
+        .sequence = 8,
+    }, &.{.{
+        .path = "smoke",
+        .device = 0,
+        .value = updated,
+    }});
+    const advanced = reopened.view().get("smoke", 0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(updated.sequence, advanced.sequence);
+    try testing.expect(updated.revision.eql(&advanced.revision));
+    try testing.expectEqual(updated.sequence, reopened.cursor(0).?.sequence);
 }

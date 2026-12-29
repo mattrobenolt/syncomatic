@@ -60,7 +60,19 @@ done
 
 The tests do not simulate real power loss. Both macOS targets compile the store smoke test. A Mac still needs to exercise file and directory `F_FULLFSYNC` on APFS. Unsupported barriers fail closed.
 
-The current model represents three devices, a numeric version and one block hash. It does not yet store complete BEP vectors, block lists or peer cursors. A later schema must commit each peer cursor with its batch. No migration or disaster recovery utility exists. Do not use this format for the only copy of a live index.
+The current model represents three devices, a numeric version and one block hash. It does not yet store complete BEP vectors or block lists. No migration or disaster recovery utility exists. Do not use this format for the only copy of a live index.
+
+## Peer cursors, 2026-12-29
+
+`Store.replace` resets one device, even if its index ID stays the same. It streams a new base without that device. The first batch and its cursor enter the new head together. Only the head rename publishes the replacement. An empty replacement has sequence zero. Each replacement costs a full rebuild.
+
+`Store.update` requires the current index ID and exact previous sequence. Sequence gaps are valid. Rows must advance strictly and end at the claimed last sequence. A deletion is a present tombstone. A null row, duplicate batch or stale cursor fails before any write. Plain `Store.apply` cannot change a tracked device.
+
+One checksummed journal record contains the transition and its rows. The transition uses 25 bytes of the 4 MiB payload budget. Overlay version 2 stores all three cursors under the header checksum. It rejects version 1. `Store.cursor` returns no cursor for an untracked device or a poisoned handle.
+
+The caller must keep the folder and device slot assignments stable across restarts. The API requires nonzero index IDs and explicit sequence bounds. It does not negotiate legacy peers. Syncthing v2.2.0 logs some sequence anomalies instead of rejecting them. The stricter checks here protect the local resume position.
+
+`src/peer_cursor_test.zig` uses Go fixtures to replace through sequence 43, reopen, advance to 46, checkpoint and reject a duplicate. The test projects only selected fields. It is not a full wire adapter. `src/index/store_test.zig` injects failures around replacement and update, then resumes from the recovered cursor.
 
 ## What the index must remember
 

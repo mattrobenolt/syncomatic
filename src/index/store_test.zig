@@ -181,10 +181,12 @@ test "create, apply, checkpoint and open preserve the bulk index" {
     try expectEntry(store.view(), "b", 1, base_b);
     try expectEntry(store.view(), "c", 2, makeEntry(4, 40, true));
 
+    const minor_checkpoints = store.stats.checkpoints;
+    const minor_rebases = store.stats.rebases;
     const overlay_before = store.stats.overlay_bytes;
     try store.checkpoint();
-    try testing.expectEqual(@as(u64, 1), store.stats.checkpoints);
-    try testing.expectEqual(@as(u64, 0), store.stats.rebases);
+    try testing.expectEqual(minor_checkpoints + 1, store.stats.checkpoints);
+    try testing.expectEqual(minor_rebases, store.stats.rebases);
     try testing.expect(store.stats.overlay_bytes > overlay_before);
     const clean_stats = store.stats;
     try store.checkpoint();
@@ -779,27 +781,8 @@ fn expectAfterFaultCut(operation: Operation, point: FaultPoint) !bool {
 }
 
 test "every file sync, directory sync and rename cut recovers bounds" {
-    const kinds = [_]FaultKind{ .file_sync, .directory_sync, .rename };
-    const timings = [_]FaultTiming{ .before, .after };
-    const operations = [_]Operation{ .checkpoint, .rebase };
-    for (operations) |operation| {
-        for (kinds) |kind| {
-            for (timings) |timing| {
-                var occurrence: u32 = 1;
-                var saw_trigger = false;
-                while (occurrence <= 8) : (occurrence += 1) {
-                    const triggered = try expectAfterFaultCut(operation, .{
-                        .kind = kind,
-                        .occurrence = occurrence,
-                        .timing = timing,
-                    });
-                    if (!triggered) break;
-                    saw_trigger = true;
-                }
-                try testing.expect(saw_trigger);
-            }
-        }
-    }
+    try sweepFaults(8, expectCheckpointFault);
+    try sweepFaults(8, expectRebaseFault);
 }
 
 fn verifyCommittedCreate(dir: Io.Dir, gpa: Allocator, seed: Entry) !void {
@@ -880,24 +863,7 @@ fn expectAfterCreateFault(point: FaultPoint) !bool {
 }
 
 test "every initial create sync and rename cut permits open or retry" {
-    const kinds = [_]FaultKind{ .file_sync, .directory_sync, .rename };
-    const timings = [_]FaultTiming{ .before, .after };
-    for (kinds) |kind| {
-        for (timings) |timing| {
-            var occurrence: u32 = 1;
-            var saw_trigger = false;
-            while (occurrence <= 12) : (occurrence += 1) {
-                const triggered = try expectAfterCreateFault(.{
-                    .kind = kind,
-                    .occurrence = occurrence,
-                    .timing = timing,
-                });
-                if (!triggered) break;
-                saw_trigger = true;
-            }
-            try testing.expect(saw_trigger);
-        }
-    }
+    try sweepFaults(12, expectAfterCreateFault);
 }
 
 test "ambiguous apply sync cut poisons later writes" {
@@ -1054,4 +1020,894 @@ test "multi-cycle rebase matches sqlite across restarts" {
     var again: Store = try .open(io, temporary.dir, gpa);
     defer again.deinit();
     try expectSqliteMatch(again.view(), &sqlite, &paths);
+}
+
+const Cursor = types.Cursor;
+const Cursors = types.Cursors;
+const Advance = types.Advance;
+const sequence_limit: u64 = @as(u64, @intCast(std.math.maxInt(i64))) + 1;
+
+fn presentChange(path: []const u8, device: u8, version: u64, sequence: u64) Change {
+    return .{ .path = path, .device = device, .value = makeEntry(version, sequence, false) };
+}
+
+fn tombstoneChange(path: []const u8, device: u8, version: u64, sequence: u64) Change {
+    return .{ .path = path, .device = device, .value = makeEntry(version, sequence, true) };
+}
+
+fn expectCursorValue(expected: ?Cursor, actual: ?Cursor) !void {
+    if (expected == null or actual == null) {
+        try testing.expectEqual(expected == null, actual == null);
+        return;
+    }
+    try testing.expectEqual(expected.?.index_id, actual.?.index_id);
+    try testing.expectEqual(expected.?.sequence, actual.?.sequence);
+}
+
+fn expectCursor(store: *const Store, device: u8, expected: ?Cursor) !void {
+    try expectCursorValue(expected, store.cursor(device));
+}
+
+fn expectCursorsEqual(expected: Cursors, actual: Cursors) !void {
+    for (expected, actual) |expected_slot, actual_slot| {
+        try expectCursorValue(expected_slot, actual_slot);
+    }
+}
+
+fn expectStoreCursors(store: *const Store, expected: Cursors) !void {
+    for (expected, 0..) |expected_slot, device| {
+        try expectCursor(store, @intCast(device), expected_slot);
+    }
+}
+
+fn expectStatsEqual(expected: Store.Stats, actual: Store.Stats) !void {
+    try testing.expectEqual(expected.journal_bytes, actual.journal_bytes);
+    try testing.expectEqual(expected.overlay_bytes, actual.overlay_bytes);
+    try testing.expectEqual(expected.base_bytes, actual.base_bytes);
+    try testing.expectEqual(expected.checkpoints, actual.checkpoints);
+    try testing.expectEqual(expected.rebases, actual.rebases);
+}
+
+fn expectCurrentEntries(store: *const Store) !void {
+    const base_entry = makeEntry(1, 1, false);
+    try expectEntry(store.view(), "base", 0, null);
+    try expectEntry(store.view(), "base", 1, base_entry);
+    try expectEntry(store.view(), "base", 2, null);
+    try expectEntry(store.view(), "dev0/a", 0, makeEntry(6, 15, false));
+    try expectEntry(store.view(), "dev0/b", 0, makeEntry(18, 18, true));
+    try expectEntry(store.view(), "dev0/c", 0, makeEntry(9, 25, false));
+    try expectEntry(store.view(), "dev2/a", 2, makeEntry(4, 5, false));
+    try expectEntry(store.view(), "dev2/b", 2, makeEntry(8, 9, false));
+    try expectEntry(store.view(), "plain/one", 1, makeEntry(5, 5, false));
+    try expectEntry(store.view(), "dev0/a", 1, null);
+    try expectEntry(store.view(), "dev2/a", 0, null);
+}
+
+test "replace switches IDs, clears old views, and isolates other devices" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const old0 = makeEntry(1, 1, false);
+    const keep1 = makeEntry(2, 2, false);
+    const keep2 = makeEntry(3, 3, true);
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("old/seed", .{ old0, keep1, keep2 });
+    try initial.append("other/seed", .{ null, keep1, null });
+
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    try expectStoreCursors(&store, @splat(null));
+    try expectEntry(store.view(), "old/seed", 0, old0);
+    try expectEntry(store.view(), "old/seed", 1, keep1);
+    try expectEntry(store.view(), "old/seed", 2, keep2);
+
+    const first_id: u64 = 0x1001;
+    const first_cursor: Cursor = .{ .index_id = first_id, .sequence = 20 };
+    const first_view = [_]Change{
+        presentChange("v1/a", 0, 10, 5),
+        tombstoneChange("v1/b", 0, 11, 20),
+    };
+    try store.replace(0, first_cursor, &first_view);
+    try expectCursor(&store, 0, first_cursor);
+    try expectCursor(&store, 1, null);
+    try expectCursor(&store, 2, null);
+    try expectEntry(store.view(), "old/seed", 0, null);
+    try expectEntry(store.view(), "old/seed", 1, keep1);
+    try expectEntry(store.view(), "old/seed", 2, keep2);
+    try expectEntry(store.view(), "other/seed", 1, keep1);
+    try expectEntry(store.view(), "v1/a", 0, makeEntry(10, 5, false));
+    try expectEntry(store.view(), "v1/b", 0, makeEntry(11, 20, true));
+    try expectEntry(store.view(), "v1/a", 1, null);
+    try expectEntry(store.view(), "v1/a", 2, null);
+
+    const same_cursor: Cursor = .{ .index_id = first_id, .sequence = 30 };
+    const same_view = [_]Change{presentChange("v2/a", 0, 20, 30)};
+    try store.replace(0, same_cursor, &same_view);
+    try expectCursor(&store, 0, same_cursor);
+    try expectEntry(store.view(), "v1/a", 0, null);
+    try expectEntry(store.view(), "v1/b", 0, null);
+    try expectEntry(store.view(), "v2/a", 0, makeEntry(20, 30, false));
+    try expectEntry(store.view(), "old/seed", 1, keep1);
+    try expectEntry(store.view(), "other/seed", 1, keep1);
+    try expectEntry(store.view(), "old/seed", 2, keep2);
+
+    const switched_cursor: Cursor = .{ .index_id = 0x2002, .sequence = 7 };
+    const switched_view = [_]Change{presentChange("v3/a", 0, 30, 7)};
+    try store.replace(0, switched_cursor, &switched_view);
+    try expectCursor(&store, 0, switched_cursor);
+    try expectEntry(store.view(), "v2/a", 0, null);
+    try expectEntry(store.view(), "v3/a", 0, makeEntry(30, 7, false));
+    try expectEntry(store.view(), "old/seed", 1, keep1);
+    try expectEntry(store.view(), "other/seed", 1, keep1);
+    try expectEntry(store.view(), "old/seed", 2, keep2);
+    try expectEntry(store.view(), "v3/a", 1, null);
+    try expectEntry(store.view(), "v3/a", 2, null);
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    defer reopened.deinit();
+    try expectStoreCursors(&reopened, .{ switched_cursor, null, null });
+    try expectEntry(reopened.view(), "v2/a", 0, null);
+    try expectEntry(reopened.view(), "v3/a", 0, makeEntry(30, 7, false));
+    try expectEntry(reopened.view(), "old/seed", 1, keep1);
+    try expectEntry(reopened.view(), "other/seed", 1, keep1);
+    try expectEntry(reopened.view(), "old/seed", 2, keep2);
+}
+
+test "replace rejects invalid batches and accepts empty zero-sequence replacement" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const base_entry = makeEntry(1, 1, false);
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("base", .{ base_entry, base_entry, base_entry });
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+
+    const tracked_cursor: Cursor = .{ .index_id = 10, .sequence = 8 };
+    const tracked_entry = makeEntry(2, 8, false);
+    const tracked_view = [_]Change{.{
+        .path = "keep/a",
+        .device = 0,
+        .value = tracked_entry,
+    }};
+    try store.replace(0, tracked_cursor, &tracked_view);
+    try expectCursor(&store, 0, tracked_cursor);
+    try expectCursor(&store, 1, null);
+    try expectCursor(&store, 2, null);
+    const before_stats = store.stats;
+
+    const valid_changes = [_]Change{presentChange("bad/a", 0, 9, 12)};
+    const zero_id_changes = [_]Change{presentChange("bad/a", 0, 9, 8)};
+    const final_mismatch = [_]Change{
+        presentChange("bad/a", 0, 9, 10),
+        presentChange("bad/b", 0, 10, 11),
+    };
+    const wrong_device_changes = [_]Change{presentChange("bad/a", 1, 9, 12)};
+    const duplicate_changes = [_]Change{
+        presentChange("bad/a", 0, 9, 12),
+        presentChange("bad/b", 0, 10, 12),
+    };
+    const descending_changes = [_]Change{
+        presentChange("bad/a", 0, 9, 12),
+        presentChange("bad/b", 0, 10, 11),
+    };
+    const too_big_changes = [_]Change{.{
+        .path = "bad/a",
+        .device = 0,
+        .value = makeEntry(9, sequence_limit, false),
+    }};
+    const zero_seq_changes = [_]Change{.{
+        .path = "bad/a",
+        .device = 0,
+        .value = makeEntry(9, 0, false),
+    }};
+    const null_replacement_changes = [_]Change{.{
+        .path = "bad/a",
+        .device = 0,
+        .value = null,
+    }};
+
+    const ReplaceCase = struct {
+        device: u8,
+        next: Cursor,
+        changes: []const Change,
+    };
+    const invalid_cases = [_]ReplaceCase{
+        .{
+            .device = 3,
+            .next = .{ .index_id = 10, .sequence = 8 },
+            .changes = &zero_id_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 0, .sequence = 8 },
+            .changes = &zero_id_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = sequence_limit },
+            .changes = &too_big_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 5 },
+            .changes = &.{},
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 12 },
+            .changes = &final_mismatch,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 12 },
+            .changes = &wrong_device_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 12 },
+            .changes = &duplicate_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 12 },
+            .changes = &descending_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 8 },
+            .changes = &valid_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 0 },
+            .changes = &zero_seq_changes,
+        },
+        .{
+            .device = 0,
+            .next = .{ .index_id = 10, .sequence = 0 },
+            .changes = &null_replacement_changes,
+        },
+    };
+    for (invalid_cases) |case| {
+        try expectFailure(store.replace(case.device, case.next, case.changes));
+        try expectCursor(&store, 0, tracked_cursor);
+        try expectCursor(&store, 1, null);
+        try expectCursor(&store, 2, null);
+        try expectEntry(store.view(), "keep/a", 0, tracked_entry);
+        try expectEntry(store.view(), "base", 0, null);
+        try expectEntry(store.view(), "base", 1, base_entry);
+        try expectEntry(store.view(), "base", 2, base_entry);
+        try expectStatsEqual(before_stats, store.stats);
+    }
+
+    const empty_cursor: Cursor = .{ .index_id = 0x20, .sequence = 0 };
+    try store.replace(2, empty_cursor, &.{});
+    try expectCursor(&store, 2, empty_cursor);
+    try expectCursor(&store, 0, tracked_cursor);
+    try expectCursor(&store, 1, null);
+    try expectEntry(store.view(), "base", 2, null);
+    try expectEntry(store.view(), "base", 1, base_entry);
+    try expectEntry(store.view(), "keep/a", 0, tracked_entry);
+
+    const after_empty_cursor: Cursor = .{ .index_id = 0x20, .sequence = 6 };
+    const after_empty_changes = [_]Change{presentChange("after/empty", 2, 8, 6)};
+    const after_empty_advance: Advance = .{
+        .device = 2,
+        .index_id = 0x20,
+        .previous = 0,
+        .sequence = 6,
+    };
+    try store.update(after_empty_advance, &after_empty_changes);
+    try expectCursor(&store, 2, after_empty_cursor);
+    try expectEntry(store.view(), "after/empty", 2, makeEntry(8, 6, false));
+    try expectEntry(store.view(), "keep/a", 0, tracked_entry);
+    const stable_stats = store.stats;
+
+    const valid_update_changes = [_]Change{presentChange("keep/a", 0, 3, 12)};
+    const untracked_changes = [_]Change{presentChange("new/one", 1, 4, 5)};
+    const wrong_update_changes = [_]Change{presentChange("keep/a", 1, 4, 12)};
+    const null_update_changes = [_]Change{.{
+        .path = "keep/a",
+        .device = 0,
+        .value = null,
+    }};
+    const UpdateCase = struct {
+        advance: Advance,
+        changes: []const Change,
+    };
+    const invalid_updates = [_]UpdateCase{
+        .{
+            .advance = .{ .device = 0, .index_id = 999, .previous = 8, .sequence = 12 },
+            .changes = &valid_update_changes,
+        },
+        .{
+            .advance = .{ .device = 0, .index_id = 10, .previous = 7, .sequence = 12 },
+            .changes = &valid_update_changes,
+        },
+        .{
+            .advance = .{ .device = 1, .index_id = 5, .previous = 0, .sequence = 5 },
+            .changes = &untracked_changes,
+        },
+        .{
+            .advance = .{ .device = 0, .index_id = 10, .previous = 8, .sequence = 8 },
+            .changes = &.{},
+        },
+        .{
+            .advance = .{ .device = 0, .index_id = 10, .previous = 8, .sequence = 12 },
+            .changes = &wrong_update_changes,
+        },
+        .{
+            .advance = .{ .device = 0, .index_id = 10, .previous = 8, .sequence = 8 },
+            .changes = &null_update_changes,
+        },
+    };
+    for (invalid_updates) |case| {
+        try expectFailure(store.update(case.advance, case.changes));
+        try expectCursor(&store, 0, tracked_cursor);
+        try expectCursor(&store, 1, null);
+        try expectCursor(&store, 2, after_empty_cursor);
+        try expectEntry(store.view(), "keep/a", 0, tracked_entry);
+        try expectEntry(store.view(), "new/one", 1, null);
+        try expectEntry(store.view(), "after/empty", 2, makeEntry(8, 6, false));
+        try expectStatsEqual(stable_stats, store.stats);
+    }
+
+    const updated_cursor: Cursor = .{ .index_id = 0x20, .sequence = 7 };
+    const updated_changes = [_]Change{presentChange("after/empty", 2, 9, 7)};
+    const updated_advance: Advance = .{
+        .device = 2,
+        .index_id = 0x20,
+        .previous = 6,
+        .sequence = 7,
+    };
+    try store.update(updated_advance, &updated_changes);
+    try expectCursor(&store, 2, updated_cursor);
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    defer reopened.deinit();
+    try expectStoreCursors(&reopened, .{ tracked_cursor, null, updated_cursor });
+    try expectEntry(reopened.view(), "keep/a", 0, tracked_entry);
+    try expectEntry(reopened.view(), "after/empty", 2, makeEntry(9, 7, false));
+    try expectEntry(reopened.view(), "base", 1, base_entry);
+}
+
+test "plain apply rejects tracked devices atomically" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const base_entry = makeEntry(1, 1, false);
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("base", .{ base_entry, base_entry, base_entry });
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    defer store.deinit();
+
+    const tracked_cursor: Cursor = .{ .index_id = 0x55, .sequence = 4 };
+    const tracked_entry = makeEntry(2, 4, false);
+    try store.replace(0, tracked_cursor, &.{
+        .{ .path = "tracked", .device = 0, .value = tracked_entry },
+    });
+    const clean_stats = store.stats;
+
+    const mixed = [_]Change{
+        presentChange("mixed/untracked", 1, 10, 10),
+        presentChange("mixed/tracked", 0, 11, 11),
+    };
+    try expectFailure(store.apply(&mixed));
+    try expectCursor(&store, 0, tracked_cursor);
+    try expectCursor(&store, 1, null);
+    try expectCursor(&store, 2, null);
+    try expectEntry(store.view(), "mixed/untracked", 1, null);
+    try expectEntry(store.view(), "mixed/tracked", 0, null);
+    try expectEntry(store.view(), "tracked", 0, tracked_entry);
+    try expectEntry(store.view(), "base", 1, base_entry);
+    try expectEntry(store.view(), "base", 2, base_entry);
+    try expectStatsEqual(clean_stats, store.stats);
+
+    const tracked_only = [_]Change{presentChange("tracked/only", 0, 12, 12)};
+    try expectFailure(store.apply(&tracked_only));
+    try expectEntry(store.view(), "tracked/only", 0, null);
+    try expectCursor(&store, 0, tracked_cursor);
+    try expectStatsEqual(clean_stats, store.stats);
+
+    const plain_ok = [_]Change{presentChange("ok/plain", 1, 13, 13)};
+    try store.apply(&plain_ok);
+    try expectEntry(store.view(), "ok/plain", 1, makeEntry(13, 13, false));
+    try expectEntry(store.view(), "base", 1, base_entry);
+    try expectCursor(&store, 0, tracked_cursor);
+    try expectCursor(&store, 1, null);
+
+    const update_advance: Advance = .{
+        .device = 0,
+        .index_id = 0x55,
+        .previous = 4,
+        .sequence = 5,
+    };
+    const update_changes = [_]Change{presentChange("tracked", 0, 3, 5)};
+    try store.update(update_advance, &update_changes);
+    try expectCursor(&store, 0, .{ .index_id = 0x55, .sequence = 5 });
+    try expectEntry(store.view(), "tracked", 0, makeEntry(3, 5, false));
+    try expectEntry(store.view(), "ok/plain", 1, makeEntry(13, 13, false));
+}
+
+test "updates persist through minor checkpoint, forced rebase and reopen" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const base_entry = makeEntry(1, 1, false);
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("base", .{ base_entry, base_entry, base_entry });
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+
+    const cursor0: Cursor = .{ .index_id = 0x101, .sequence = 10 };
+    const view0 = [_]Change{
+        presentChange("dev0/a", 0, 2, 4),
+        tombstoneChange("dev0/b", 0, 3, 10),
+    };
+    try store.replace(0, cursor0, &view0);
+    const cursor2: Cursor = .{ .index_id = 0x202, .sequence = 5 };
+    const view2 = [_]Change{presentChange("dev2/a", 2, 4, 5)};
+    try store.replace(2, cursor2, &view2);
+    try store.apply(&.{presentChange("plain/one", 1, 5, 5)});
+
+    const update0: Advance = .{
+        .device = 0,
+        .index_id = 0x101,
+        .previous = 10,
+        .sequence = 20,
+    };
+    const update0_changes = [_]Change{
+        presentChange("dev0/a", 0, 6, 15),
+        .{ .path = "dev0/b", .device = 0, .value = makeEntry(18, 18, true) },
+        presentChange("dev0/c", 0, 7, 20),
+    };
+    try store.update(update0, &update0_changes);
+    const update2: Advance = .{
+        .device = 2,
+        .index_id = 0x202,
+        .previous = 5,
+        .sequence = 9,
+    };
+    const update2_changes = [_]Change{presentChange("dev2/b", 2, 8, 9)};
+    try store.update(update2, &update2_changes);
+
+    const expected_cursors_after_minor: Cursors = .{
+        .{ .index_id = 0x101, .sequence = 20 },
+        null,
+        .{ .index_id = 0x202, .sequence = 9 },
+    };
+    try expectStoreCursors(&store, expected_cursors_after_minor);
+    // The update0/c entry is still at sequence 20 until the later update.
+    try expectEntry(store.view(), "dev0/a", 0, makeEntry(6, 15, false));
+    try expectEntry(store.view(), "dev0/b", 0, makeEntry(18, 18, true));
+    try expectEntry(store.view(), "dev0/c", 0, makeEntry(7, 20, false));
+    try expectEntry(store.view(), "dev2/a", 2, makeEntry(4, 5, false));
+    try expectEntry(store.view(), "dev2/b", 2, makeEntry(8, 9, false));
+    try expectEntry(store.view(), "plain/one", 1, makeEntry(5, 5, false));
+
+    const minor_checkpoints = store.stats.checkpoints;
+    const minor_rebases = store.stats.rebases;
+    const overlay_before = store.stats.overlay_bytes;
+    try store.checkpoint();
+    try testing.expectEqual(minor_checkpoints + 1, store.stats.checkpoints);
+    try testing.expectEqual(minor_rebases, store.stats.rebases);
+    try testing.expect(store.stats.overlay_bytes > overlay_before);
+    try expectStoreCursors(&store, expected_cursors_after_minor);
+    const minor_info = try headInfo(temporary.dir);
+    try expectCursorsEqual(expected_cursors_after_minor, minor_info.cursors);
+    {
+        const head = try temporary.dir.openFile(io, Store.head_filename, .{
+            .mode = .read_only,
+            .allow_directory = false,
+            .path_only = false,
+        });
+        defer head.close(io);
+        try testing.expectEqual(minor_info.end, try head.length(io));
+    }
+
+    const update0b: Advance = .{
+        .device = 0,
+        .index_id = 0x101,
+        .previous = 20,
+        .sequence = 25,
+    };
+    const update0b_changes = [_]Change{presentChange("dev0/c", 0, 9, 25)};
+    try store.update(update0b, &update0b_changes);
+    const slot_before = (try headInfo(temporary.dir)).base.slot;
+    const rebase_checkpoints = store.stats.checkpoints;
+    const rebase_count = store.stats.rebases;
+    store.limits = .{ .paths = 1, .bytes = 1024 };
+    try store.checkpoint();
+    try testing.expectEqual(rebase_checkpoints + 1, store.stats.checkpoints);
+    try testing.expectEqual(rebase_count + 1, store.stats.rebases);
+    try testing.expectEqual(@as(usize, 0), store.view().deltaCount());
+    const rebased_info = try headInfo(temporary.dir);
+    try testing.expect(rebased_info.base.slot != slot_before);
+    try testing.expect(try exists(temporary.dir, Store.base_filenames[rebased_info.base.slot]));
+    try testing.expect(!try exists(temporary.dir, Store.base_filenames[slot_before]));
+    const expected_cursors_after_rebase: Cursors = .{
+        .{ .index_id = 0x101, .sequence = 25 },
+        null,
+        .{ .index_id = 0x202, .sequence = 9 },
+    };
+    try expectStoreCursors(&store, expected_cursors_after_rebase);
+    try expectCursorsEqual(expected_cursors_after_rebase, rebased_info.cursors);
+    try expectCurrentEntries(&store);
+
+    const update0c: Advance = .{
+        .device = 0,
+        .index_id = 0x101,
+        .previous = 25,
+        .sequence = 30,
+    };
+    const update0c_changes = [_]Change{presentChange("dev0/d", 0, 10, 30)};
+    try store.update(update0c, &update0c_changes);
+    try store.apply(&.{presentChange("plain/two", 1, 6, 6)});
+    try expectFailure(store.apply(&.{presentChange("nope", 0, 11, 31)}));
+    try expectEntry(store.view(), "nope", 0, null);
+    try expectCursor(&store, 0, .{ .index_id = 0x101, .sequence = 30 });
+    try expectEntry(store.view(), "dev0/d", 0, makeEntry(10, 30, false));
+    try expectEntry(store.view(), "plain/two", 1, makeEntry(6, 6, false));
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    const expected_cursors_final: Cursors = .{
+        .{ .index_id = 0x101, .sequence = 30 },
+        null,
+        .{ .index_id = 0x202, .sequence = 9 },
+    };
+    try expectStoreCursors(&reopened, expected_cursors_final);
+    try expectCurrentEntries(&reopened);
+    try expectEntry(reopened.view(), "dev0/d", 0, makeEntry(10, 30, false));
+    try expectEntry(reopened.view(), "plain/two", 1, makeEntry(6, 6, false));
+    const update2b: Advance = .{
+        .device = 2,
+        .index_id = 0x202,
+        .previous = 9,
+        .sequence = 12,
+    };
+    const update2b_changes = [_]Change{presentChange("dev2/c", 2, 11, 12)};
+    try reopened.update(update2b, &update2b_changes);
+    reopened.deinit();
+
+    var again: Store = try .open(io, temporary.dir, gpa);
+    defer again.deinit();
+    try expectStoreCursors(&again, .{
+        .{ .index_id = 0x101, .sequence = 30 },
+        null,
+        .{ .index_id = 0x202, .sequence = 12 },
+    });
+    try expectEntry(again.view(), "dev2/c", 2, makeEntry(11, 12, false));
+    try expectEntry(again.view(), "dev0/d", 0, makeEntry(10, 30, false));
+    try expectEntry(again.view(), "plain/two", 1, makeEntry(6, 6, false));
+}
+
+test "journal replay restores mixed updates and untracked plain batches" {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+
+    const cursor0: Cursor = .{ .index_id = 0x30, .sequence = 2 };
+    const cursor1: Cursor = .{ .index_id = 0x40, .sequence = 1 };
+    try store.replace(0, cursor0, &.{presentChange("a", 0, 1, 2)});
+    try store.replace(1, cursor1, &.{presentChange("b", 1, 1, 1)});
+    try store.apply(&.{presentChange("plain/a", 2, 1, 1)});
+
+    const advance0a: Advance = .{
+        .device = 0,
+        .index_id = 0x30,
+        .previous = 2,
+        .sequence = 5,
+    };
+    try store.update(advance0a, &.{presentChange("a", 0, 2, 5)});
+    try store.apply(&.{presentChange("plain/b", 2, 2, 2)});
+    const advance1: Advance = .{
+        .device = 1,
+        .index_id = 0x40,
+        .previous = 1,
+        .sequence = 4,
+    };
+    try store.update(advance1, &.{
+        presentChange("b", 1, 3, 3),
+        presentChange("c", 1, 4, 4),
+    });
+    const advance0b: Advance = .{
+        .device = 0,
+        .index_id = 0x30,
+        .previous = 5,
+        .sequence = 6,
+    };
+    try store.update(advance0b, &.{presentChange("d", 0, 5, 6)});
+    try expectStoreCursors(&store, .{
+        .{ .index_id = 0x30, .sequence = 6 },
+        .{ .index_id = 0x40, .sequence = 4 },
+        null,
+    });
+    store.deinit();
+
+    const expected_cursors: Cursors = .{
+        .{ .index_id = 0x30, .sequence = 6 },
+        .{ .index_id = 0x40, .sequence = 4 },
+        null,
+    };
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    try expectStoreCursors(&reopened, expected_cursors);
+    try expectEntry(reopened.view(), "a", 0, makeEntry(2, 5, false));
+    try expectEntry(reopened.view(), "d", 0, makeEntry(5, 6, false));
+    try expectEntry(reopened.view(), "b", 1, makeEntry(3, 3, false));
+    try expectEntry(reopened.view(), "c", 1, makeEntry(4, 4, false));
+    try expectEntry(reopened.view(), "plain/a", 2, makeEntry(1, 1, false));
+    try expectEntry(reopened.view(), "plain/b", 2, makeEntry(2, 2, false));
+    reopened.deinit();
+
+    var again: Store = try .open(io, temporary.dir, gpa);
+    defer again.deinit();
+    try expectStoreCursors(&again, expected_cursors);
+    try expectEntry(again.view(), "a", 0, makeEntry(2, 5, false));
+    try expectEntry(again.view(), "d", 0, makeEntry(5, 6, false));
+    try expectEntry(again.view(), "plain/b", 2, makeEntry(2, 2, false));
+    try expectEntry(again.view(), "b", 1, makeEntry(3, 3, false));
+}
+
+fn expectCheckpointFault(point: FaultPoint) !bool {
+    return expectAfterFaultCut(.checkpoint, point);
+}
+
+fn expectRebaseFault(point: FaultPoint) !bool {
+    return expectAfterFaultCut(.rebase, point);
+}
+
+fn sweepFaults(comptime max_occurrence: u32, comptime run: anytype) !void {
+    const kinds = [_]FaultKind{ .file_sync, .directory_sync, .rename };
+    const timings = [_]FaultTiming{ .before, .after };
+    for (kinds) |kind| {
+        for (timings) |timing| {
+            var occurrence: u32 = 1;
+            var saw_trigger = false;
+            while (occurrence <= max_occurrence) : (occurrence += 1) {
+                const triggered = try run(.{
+                    .kind = kind,
+                    .occurrence = occurrence,
+                    .timing = timing,
+                });
+                if (!triggered) break;
+                saw_trigger = true;
+            }
+            try testing.expect(saw_trigger);
+        }
+    }
+}
+
+fn expectAfterReplaceFault(point: FaultPoint) !bool {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const old_a = makeEntry(4, 4, false);
+    const old_b = makeEntry(5, 5, true);
+    const base_keep1 = makeEntry(2, 2, false);
+    const base_keep2 = makeEntry(3, 3, false);
+    const plain_other = makeEntry(20, 20, false);
+    const plain_two = makeEntry(21, 21, false);
+    const new_a = makeEntry(10, 4, false);
+    const new_b = makeEntry(11, 9, false);
+    const old_cursor: Cursor = .{ .index_id = 0x1111, .sequence = 5 };
+    const new_cursor: Cursor = .{ .index_id = 0x2222, .sequence = 9 };
+
+    var fault: FaultIo = undefined;
+    fault.init(io, point);
+    const fault_io = fault.activate();
+    defer fault.deactivate();
+
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("base/x", .{ makeEntry(1, 1, false), base_keep1, null });
+    try initial.append("base/y", .{ null, null, base_keep2 });
+    var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+    const old_view = [_]Change{
+        .{ .path = "old/a", .device = 0, .value = old_a },
+        .{ .path = "old/b", .device = 0, .value = old_b },
+    };
+    try store.replace(0, old_cursor, &old_view);
+    const other_changes = [_]Change{
+        .{ .path = "plain/other", .device = 1, .value = plain_other },
+        .{ .path = "plain/two", .device = 2, .value = plain_two },
+    };
+    try store.apply(&other_changes);
+
+    fault.arm();
+    const new_view = [_]Change{
+        .{ .path = "new/a", .device = 0, .value = new_a },
+        .{ .path = "new/b", .device = 0, .value = new_b },
+    };
+    const result = store.replace(0, new_cursor, &new_view);
+    if (fault.triggered) {
+        if (result) |_| return error.TestUnexpectedResult else |_| {}
+        try expectFailure(store.checkpoint());
+    } else {
+        try result;
+    }
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    const recovered = reopened.cursor(0) orelse return error.TestUnexpectedResult;
+    const new_generation = recovered.index_id == new_cursor.index_id and
+        recovered.sequence == new_cursor.sequence;
+    if (new_generation) {
+        try expectCursor(&reopened, 0, new_cursor);
+        try expectEntry(reopened.view(), "new/a", 0, new_a);
+        try expectEntry(reopened.view(), "new/b", 0, new_b);
+        try expectEntry(reopened.view(), "old/a", 0, null);
+        try expectEntry(reopened.view(), "old/b", 0, null);
+    } else {
+        try expectCursor(&reopened, 0, old_cursor);
+        try expectEntry(reopened.view(), "old/a", 0, old_a);
+        try expectEntry(reopened.view(), "old/b", 0, old_b);
+        try expectEntry(reopened.view(), "new/a", 0, null);
+        try expectEntry(reopened.view(), "new/b", 0, null);
+    }
+    try expectCursor(&reopened, 1, null);
+    try expectCursor(&reopened, 2, null);
+    try expectEntry(reopened.view(), "base/x", 1, base_keep1);
+    try expectEntry(reopened.view(), "base/y", 2, base_keep2);
+    try expectEntry(reopened.view(), "plain/other", 1, plain_other);
+    try expectEntry(reopened.view(), "plain/two", 2, plain_two);
+
+    const next_sequence = recovered.sequence + 1;
+    const resume_entry = makeEntry(30, next_sequence, false);
+    const resume_changes = [_]Change{.{
+        .path = "after/resume",
+        .device = 0,
+        .value = resume_entry,
+    }};
+    const resume_advance: Advance = .{
+        .device = 0,
+        .index_id = recovered.index_id,
+        .previous = recovered.sequence,
+        .sequence = next_sequence,
+    };
+    try reopened.update(resume_advance, &resume_changes);
+    try expectCursor(&reopened, 0, .{
+        .index_id = recovered.index_id,
+        .sequence = next_sequence,
+    });
+    try expectEntry(reopened.view(), "after/resume", 0, resume_entry);
+    reopened.deinit();
+
+    var again: Store = try .open(io, temporary.dir, gpa);
+    defer again.deinit();
+    try expectCursor(&again, 0, .{
+        .index_id = recovered.index_id,
+        .sequence = next_sequence,
+    });
+    try expectEntry(again.view(), "after/resume", 0, resume_entry);
+    try expectEntry(again.view(), "base/x", 1, base_keep1);
+    try expectEntry(again.view(), "base/y", 2, base_keep2);
+    try expectEntry(again.view(), "plain/other", 1, plain_other);
+    try expectEntry(again.view(), "plain/two", 2, plain_two);
+    if (new_generation) {
+        try expectEntry(again.view(), "new/a", 0, new_a);
+        try expectEntry(again.view(), "new/b", 0, new_b);
+    } else {
+        try expectEntry(again.view(), "old/a", 0, old_a);
+        try expectEntry(again.view(), "old/b", 0, old_b);
+    }
+    return fault.triggered;
+}
+
+test "every replace sync and rename cut recovers a consistent generation" {
+    try sweepFaults(16, expectAfterReplaceFault);
+}
+
+fn expectUpdateSyncCut(timing: FaultTiming) !void {
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const gpa = testing.allocator;
+    const old_cursor: Cursor = .{ .index_id = 0xabc, .sequence = 5 };
+    const new_cursor: Cursor = .{ .index_id = 0xabc, .sequence = 9 };
+    const old_entry = makeEntry(1, 5, false);
+    const seed_entry = makeEntry(2, 2, false);
+    const plain_entry = makeEntry(5, 5, false);
+    const new_a = makeEntry(3, 8, false);
+    const new_b = makeEntry(4, 9, true);
+
+    var fault: FaultIo = undefined;
+    fault.init(io, .{ .kind = .file_sync, .occurrence = 1, .timing = timing });
+    const fault_io = fault.activate();
+    defer fault.deactivate();
+
+    var initial: Index = .init(gpa);
+    defer initial.deinit();
+    try initial.append("seed", .{ null, seed_entry, null });
+    var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+    try store.replace(0, old_cursor, &.{
+        .{ .path = "old", .device = 0, .value = old_entry },
+    });
+    try store.apply(&.{
+        .{ .path = "plain/keep", .device = 1, .value = plain_entry },
+    });
+
+    fault.arm();
+    const advance: Advance = .{
+        .device = 0,
+        .index_id = old_cursor.index_id,
+        .previous = old_cursor.sequence,
+        .sequence = new_cursor.sequence,
+    };
+    const batch = [_]Change{
+        .{ .path = "old", .device = 0, .value = new_a },
+        .{ .path = "added", .device = 0, .value = new_b },
+    };
+    const result = store.update(advance, &batch);
+    try testing.expect(fault.triggered);
+    if (result) |_| return error.TestUnexpectedResult else |_| {}
+    try expectFailure(store.checkpoint());
+    store.deinit();
+
+    var reopened: Store = try .open(io, temporary.dir, gpa);
+    const recovered = reopened.cursor(0) orelse return error.TestUnexpectedResult;
+    const advanced = recovered.index_id == new_cursor.index_id and
+        recovered.sequence == new_cursor.sequence;
+    if (advanced) {
+        try expectCursor(&reopened, 0, new_cursor);
+        try expectEntry(reopened.view(), "old", 0, new_a);
+        try expectEntry(reopened.view(), "added", 0, new_b);
+    } else {
+        try expectCursor(&reopened, 0, old_cursor);
+        try expectEntry(reopened.view(), "old", 0, old_entry);
+        try expectEntry(reopened.view(), "added", 0, null);
+    }
+    try expectCursor(&reopened, 1, null);
+    try expectCursor(&reopened, 2, null);
+    try expectEntry(reopened.view(), "seed", 1, seed_entry);
+    try expectEntry(reopened.view(), "plain/keep", 1, plain_entry);
+
+    const next_sequence = recovered.sequence + 1;
+    const resume_entry = makeEntry(9, next_sequence, false);
+    const resume_changes = [_]Change{.{
+        .path = "resume",
+        .device = 0,
+        .value = resume_entry,
+    }};
+    const resume_advance: Advance = .{
+        .device = 0,
+        .index_id = recovered.index_id,
+        .previous = recovered.sequence,
+        .sequence = next_sequence,
+    };
+    try reopened.update(resume_advance, &resume_changes);
+    try expectCursor(&reopened, 0, .{
+        .index_id = recovered.index_id,
+        .sequence = next_sequence,
+    });
+    try expectEntry(reopened.view(), "resume", 0, resume_entry);
+    reopened.deinit();
+
+    var again: Store = try .open(io, temporary.dir, gpa);
+    defer again.deinit();
+    try expectCursor(&again, 0, .{
+        .index_id = recovered.index_id,
+        .sequence = next_sequence,
+    });
+    try expectEntry(again.view(), "resume", 0, resume_entry);
+    try expectEntry(again.view(), "seed", 1, seed_entry);
+    try expectEntry(again.view(), "plain/keep", 1, plain_entry);
+    if (advanced) {
+        try expectEntry(again.view(), "old", 0, new_a);
+        try expectEntry(again.view(), "added", 0, new_b);
+    } else {
+        try expectEntry(again.view(), "old", 0, old_entry);
+        try expectEntry(again.view(), "added", 0, null);
+    }
+}
+
+test "update sync cut poisons and recovers cursor and view atomically" {
+    try expectUpdateSyncCut(.before);
+    try expectUpdateSyncCut(.after);
 }

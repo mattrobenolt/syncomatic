@@ -3,11 +3,13 @@
 //! A record has a 20-byte header, a bounded payload, and a 12-byte commit
 //! trailer. All integers are little-endian. A batch has 1...1024 changes,
 //! paths have 1...4096 bytes, devices are 0...2, and payloads are at most 4
-//! MiB. The header checksum covers its magic, payload length, and change count;
-//! the commit checksum covers the whole header and payload. Consequently a
-//! damaged length is corruption, not an incomplete tail. Paths and entries in
-//! recovered changes borrow storage that is valid only until `receiver.apply`
-//! returns.
+//! MiB. Update records use distinct magic and add a 25-byte cursor transition
+//! inside that same payload bound. The header checksum covers its magic,
+//! payload length, and change count; the commit checksum covers the whole
+//! header and payload. Consequently a damaged length is corruption, not an
+//! incomplete tail. Paths and entries in recovered changes borrow storage that
+//! is valid only until `receiver.apply` or `receiver.update` returns. Recovery
+//! rejects an update record when the receiver has no `update` method.
 //!
 //! `append` does not scan or repair the existing log. It requires exclusive
 //! access to a fresh empty file or a clean boundary established by a successful
@@ -44,10 +46,12 @@ const Allocator = mem.Allocator;
 
 const durability = @import("durability.zig");
 const types = @import("types.zig");
+const Advance = types.Advance;
 const Change = types.Change;
 const Entry = types.Entry;
 
 const record_magic = "SYNJNL01";
+const update_magic = "SYNJNU01";
 const commit_magic = "SYNJCMT1";
 const header_size: u32 = 20;
 const header_checksum_offset: u32 = 16;
@@ -59,10 +63,17 @@ const path_size_max: u32 = 4096;
 const device_max: u8 = 2;
 const change_overhead: u32 = 6;
 const entry_size: u32 = 69;
+const advance_size: u32 = 25;
+
+const RecordKind = enum {
+    plain,
+    update,
+};
 
 const Header = struct {
     payload_size: u32,
     change_count: u32,
+    kind: RecordKind,
 };
 
 const RecordStatus = enum {
@@ -77,6 +88,16 @@ pub fn encodedSize(changes: []const Change) !u32 {
     return record_overhead + try encodedPayloadSize(changes);
 }
 
+/// Return the exact size of an atomic cursor update and its row changes.
+/// The cursor prefix consumes part of the unchanged 4 MiB payload limit.
+pub fn encodedUpdateSize(advance: Advance, changes: []const Change) !u32 {
+    try validateUpdate(advance, changes);
+    const changes_size = try encodedPayloadSize(changes);
+    const payload_size = @as(u64, advance_size) + changes_size;
+    if (payload_size > payload_size_max) return error.BatchTooLarge;
+    return record_overhead + advance_size + changes_size;
+}
+
 /// Append one atomic batch at `File.length` and synchronize it before success.
 ///
 /// The caller must establish a clean boundary as described above; this function
@@ -89,17 +110,31 @@ pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !v
     const record = try gpa.alloc(u8, record_size);
     defer gpa.free(record);
     encodeRecord(record, changes, payload_size);
+    try appendEncoded(io, file, record);
+}
 
-    const end = try file.length(io);
-    try file.writePositionalAll(io, record, end);
-    try durability.sync(io, file);
+/// Append one cursor transition and its rows as a single atomic record.
+/// Validation finishes before the file is modified; durability matches `append`.
+pub fn appendUpdate(
+    io: Io,
+    file: Io.File,
+    gpa: Allocator,
+    advance: Advance,
+    changes: []const Change,
+) !void {
+    const record_size = try encodedUpdateSize(advance, changes);
+    const payload_size = record_size - record_overhead;
+    const record = try gpa.alloc(u8, record_size);
+    defer gpa.free(record);
+    encodeUpdateRecord(record, advance, changes, payload_size);
+    try appendEncoded(io, file, record);
 }
 
 /// Replay complete batches and remove an incomplete final record.
 ///
 /// The file must be opened read/write. The initial sync surfaces deferred
 /// writeback failure before any replay; such failure is fatal for the file.
-/// `receiver.apply(changes)` must copy data it needs after the callback returns.
+/// `receiver.apply` and `receiver.update` must copy data needed after return.
 pub fn recover(io: Io, file: Io.File, gpa: Allocator, receiver: anytype) !void {
     try recoverFrom(io, file, gpa, 0, receiver);
 }
@@ -116,6 +151,18 @@ pub fn recoverFrom(
 ) !void {
     try durability.sync(io, file);
     try scan(io, file, gpa, offset, receiver);
+}
+
+fn appendEncoded(io: Io, file: Io.File, record: []const u8) !void {
+    const end = try file.length(io);
+    try file.writePositionalAll(io, record, end);
+    try durability.sync(io, file);
+}
+
+fn validateUpdate(advance: Advance, changes: []const Change) !void {
+    if (advance.index_id == 0) return error.InvalidIndexId;
+    if (changes.len == 0) return error.EmptyBatch;
+    try types.validateBatch(advance.device, advance.previous, advance.sequence, changes);
 }
 
 fn encodedPayloadSize(changes: []const Change) !u32 {
@@ -136,18 +183,43 @@ fn encodedPayloadSize(changes: []const Change) !u32 {
 }
 
 fn encodeRecord(record: []u8, changes: []const Change, payload_size: u32) void {
+    var writer = encodeHeader(record, record_magic, changes, payload_size);
+    for (changes) |change| encodeChange(&writer, change);
+    encodeTrailer(&writer, record, payload_size);
+}
+
+fn encodeUpdateRecord(
+    record: []u8,
+    advance: Advance,
+    changes: []const Change,
+    payload_size: u32,
+) void {
+    var writer = encodeHeader(record, update_magic, changes, payload_size);
+    encodeAdvance(&writer, advance);
+    for (changes) |change| encodeChange(&writer, change);
+    encodeTrailer(&writer, record, payload_size);
+}
+
+fn encodeHeader(
+    record: []u8,
+    magic: *const [8]u8,
+    changes: []const Change,
+    payload_size: u32,
+) Io.Writer {
     assert(record.len == record_overhead + payload_size);
     assert(changes.len > 0);
     assert(changes.len <= changes_max);
 
     var writer: Io.Writer = .fixed(record);
-    writer.writeAll(record_magic) catch unreachable;
+    writer.writeAll(magic) catch unreachable;
     writer.writeInt(u32, payload_size, .little) catch unreachable;
     writer.writeInt(u32, @intCast(changes.len), .little) catch unreachable;
     const header_checksum = Crc32.hash(record[0..header_checksum_offset]);
     writer.writeInt(u32, header_checksum, .little) catch unreachable;
-    for (changes) |change| encodeChange(&writer, change);
+    return writer;
+}
 
+fn encodeTrailer(writer: *Io.Writer, record: []const u8, payload_size: u32) void {
     writer.writeAll(commit_magic) catch unreachable;
     const checksum = recordChecksum(
         record[0..header_size],
@@ -155,6 +227,13 @@ fn encodeRecord(record: []u8, changes: []const Change, payload_size: u32) void {
     );
     writer.writeInt(u32, checksum, .little) catch unreachable;
     assert(writer.buffered().len == record.len);
+}
+
+fn encodeAdvance(writer: *Io.Writer, advance: Advance) void {
+    writer.writeByte(advance.device) catch unreachable;
+    writer.writeInt(u64, advance.index_id, .little) catch unreachable;
+    writer.writeInt(u64, advance.previous, .little) catch unreachable;
+    writer.writeInt(u64, advance.sequence, .little) catch unreachable;
 }
 
 fn encodeChange(writer: *Io.Writer, change: Change) void {
@@ -239,15 +318,27 @@ fn scanRecord(
 
     const changes = try gpa.alloc(Change, header.change_count);
     defer gpa.free(changes);
-    try decodePayload(tail[0..header.payload_size], changes);
-    try receiver.apply(changes);
+    const payload = tail[0..header.payload_size];
+    switch (header.kind) {
+        .plain => {
+            try decodePayload(payload, changes);
+            try receiver.apply(changes);
+        },
+        .update => {
+            const advance = try decodeUpdatePayload(payload, changes);
+            try receiveUpdate(receiver, advance, changes);
+        },
+    }
     return .complete;
 }
 
 fn decodeHeader(bytes: *const [header_size]u8) !Header {
-    if (!mem.eql(u8, bytes[0..record_magic.len], record_magic)) {
+    const kind: RecordKind = if (mem.eql(u8, bytes[0..record_magic.len], record_magic))
+        .plain
+    else if (mem.eql(u8, bytes[0..update_magic.len], update_magic))
+        .update
+    else
         return error.CorruptJournal;
-    }
     const stored_checksum = mem.readInt(u32, bytes[16..20], .little);
     if (stored_checksum != Crc32.hash(bytes[0..header_checksum_offset])) {
         return error.CorruptJournal;
@@ -258,10 +349,16 @@ fn decodeHeader(bytes: *const [header_size]u8) !Header {
     if (payload_size > payload_size_max) return error.CorruptJournal;
     if (change_count == 0) return error.CorruptJournal;
     if (change_count > changes_max) return error.CorruptJournal;
-    if (payload_size < change_count * change_overhead) {
+    const prefix_size: u32 = if (kind == .update) advance_size else 0;
+    if (payload_size < prefix_size) return error.CorruptJournal;
+    if (payload_size - prefix_size < change_count * change_overhead) {
         return error.CorruptJournal;
     }
-    return .{ .payload_size = payload_size, .change_count = change_count };
+    return .{
+        .payload_size = payload_size,
+        .change_count = change_count,
+        .kind = kind,
+    };
 }
 
 fn decodeTrailer(
@@ -284,6 +381,41 @@ fn recordChecksum(header: []const u8, payload: []const u8) u32 {
     checksum.update(header);
     checksum.update(payload);
     return checksum.final();
+}
+
+fn decodeUpdatePayload(payload: []const u8, changes: []Change) !Advance {
+    if (payload.len < advance_size) return error.CorruptJournal;
+    var reader: Io.Reader = .fixed(payload[0..advance_size]);
+    const advance = try decodeAdvance(&reader);
+    try decodePayload(payload[advance_size..], changes);
+    validateUpdate(advance, changes) catch return error.CorruptJournal;
+    return advance;
+}
+
+fn decodeAdvance(reader: *Io.Reader) !Advance {
+    const device = reader.takeByte() catch return error.CorruptJournal;
+    const index_id = reader.takeInt(u64, .little) catch return error.CorruptJournal;
+    const previous = reader.takeInt(u64, .little) catch return error.CorruptJournal;
+    const sequence = reader.takeInt(u64, .little) catch return error.CorruptJournal;
+    return .{
+        .device = device,
+        .index_id = index_id,
+        .previous = previous,
+        .sequence = sequence,
+    };
+}
+
+fn receiveUpdate(receiver: anytype, advance: Advance, changes: []const Change) !void {
+    const Receiver = @TypeOf(receiver);
+    const Owner = switch (@typeInfo(Receiver)) {
+        .pointer => |pointer| pointer.child,
+        else => Receiver,
+    };
+    if (@hasDecl(Owner, "update")) {
+        try receiver.update(advance, changes);
+    } else {
+        return error.UpdateUnsupported;
+    }
 }
 
 fn decodePayload(payload: []const u8, changes: []Change) !void {

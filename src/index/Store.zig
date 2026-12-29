@@ -95,6 +95,36 @@ const PendingFile = struct {
 const Recovery = struct {
     base: snapshot.Binding,
     journal_size: u64,
+    cursors: types.Cursors,
+};
+
+const Replacement = struct {
+    device: u8,
+    next: types.Cursor,
+    changes: []const Change,
+};
+
+const RecoveryReceiver = struct {
+    index: *Index,
+    cursors: *types.Cursors,
+
+    pub fn apply(self: *RecoveryReceiver, changes: []const Change) !void {
+        try validatePlain(self.cursors.*, changes);
+        try self.index.apply(changes);
+    }
+
+    pub fn update(
+        self: *RecoveryReceiver,
+        advance: types.Advance,
+        changes: []const Change,
+    ) !void {
+        try advance.validate(self.cursors.*, changes);
+        try self.index.apply(changes);
+        self.cursors[advance.device] = .{
+            .index_id = advance.index_id,
+            .sequence = advance.sequence,
+        };
+    }
 };
 
 io: Io,
@@ -105,6 +135,7 @@ head: Io.File,
 lock_file: Io.File,
 base: snapshot.Binding,
 journal_size: u64,
+cursors: types.Cursors,
 phase: Phase,
 limits: Limits,
 stats: Stats,
@@ -123,9 +154,9 @@ pub fn create(io: Io, dir: Io.Dir, gpa: Allocator, initial: *Index) !Store {
     try deleteReserved(io, dir, head_temporary_filename);
 
     var base: snapshot.Binding = undefined;
-    var pending_base = try writeBase(io, dir, gpa, initial, 0, &base);
+    var pending_base = try writeBase(io, dir, gpa, initial, 0, &base, null);
     defer pending_base.close(io);
-    var pending_head = try writeHead(io, dir, gpa, initial, base);
+    var pending_head = try writeHead(io, dir, gpa, initial, base, @splat(null));
     defer pending_head.close(io);
 
     try dir.rename(base_temporary_filename, dir, base_filenames[0], io);
@@ -147,6 +178,7 @@ pub fn create(io: Io, dir: Io.Dir, gpa: Allocator, initial: *Index) !Store {
         .lock_file = lock_file,
         .base = base,
         .journal_size = 0,
+        .cursors = @splat(null),
         .phase = .ready,
         .limits = .defaults,
         .stats = stats,
@@ -181,6 +213,7 @@ pub fn open(io: Io, dir: Io.Dir, gpa: Allocator) !Store {
         .lock_file = lock_file,
         .base = recovered.base,
         .journal_size = recovered.journal_size,
+        .cursors = recovered.cursors,
         .phase = .ready,
         .limits = .defaults,
         .stats = .zero,
@@ -197,14 +230,40 @@ pub fn deinit(self: *Store) void {
 /// Append one durable batch, rotating before the journal bound is exceeded.
 pub fn apply(self: *Store, changes: []const Change) !void {
     try self.ensureReady();
-    const encoded_size = try journal.encodedSize(changes);
-    const record_size: u64 = encoded_size;
-    if (self.journal_size > journal_size_max) return error.CheckpointRequired;
-    if (record_size > journal_size_max - self.journal_size) {
-        try self.checkpoint();
-    }
-    assert(record_size <= journal_size_max - self.journal_size);
-    try self.append(changes, record_size);
+    try validatePlain(self.cursors, changes);
+    try self.append(null, changes);
+}
+
+/// Append a durable incremental batch and its cursor in one journal record.
+pub fn update(self: *Store, advance: types.Advance, changes: []const Change) !void {
+    try self.ensureReady();
+    try advance.validate(self.cursors, changes);
+    try self.append(advance, changes);
+}
+
+/// Replace one device's complete view and publish its first batch and cursor
+/// through the same single-head-rename rebase used by checkpointing.
+pub fn replace(
+    self: *Store,
+    device: u8,
+    next: types.Cursor,
+    changes: []const Change,
+) !void {
+    try self.ensureReady();
+    if (device >= self.cursors.len) return error.InvalidDevice;
+
+    if (next.index_id == 0) return error.InvalidIndexId;
+    try types.validateBatch(device, 0, next.sequence, changes);
+    if (changes.len != 0) _ = try journal.encodedSize(changes);
+
+    errdefer self.phase = .poisoned;
+    try self.rebase(.{ .device = device, .next = next, .changes = changes });
+}
+
+/// Return the durable cursor associated with a stable caller-owned device slot.
+pub fn cursor(self: *const Store, device: u8) ?types.Cursor {
+    if (self.phase == .poisoned or device >= self.cursors.len) return null;
+    return self.cursors[device];
 }
 
 /// Rotate the overlay, or rebase when either configured limit is exceeded.
@@ -217,19 +276,26 @@ pub fn checkpoint(self: *Store) !void {
     const path_limit = @min(self.limits.paths, Limits.defaults.paths);
     const byte_limit = @min(self.limits.bytes, Limits.defaults.bytes);
     if (self.index.deltaCount() > path_limit) {
-        try self.rebase();
+        try self.rebase(null);
         return;
     }
     if (deltaPathBytes(&self.index) > snapshot.overlay_path_bytes_max) {
-        try self.rebase();
+        try self.rebase(null);
         return;
     }
-    var pending = try writeHead(self.io, self.dir, self.gpa, &self.index, self.base);
+    var pending = try writeHead(
+        self.io,
+        self.dir,
+        self.gpa,
+        &self.index,
+        self.base,
+        self.cursors,
+    );
     defer pending.close(self.io);
     self.stats.overlay_bytes +|= pending.size;
     if (pending.size > byte_limit) {
         pending.close(self.io);
-        try self.rebase();
+        try self.rebase(null);
         return;
     }
 
@@ -267,19 +333,48 @@ fn deltaPathBytes(index: *const Index) u64 {
     return total;
 }
 
-fn append(self: *Store, changes: []const Change, record_size: u64) !void {
+fn append(self: *Store, advance: ?types.Advance, changes: []const Change) !void {
+    const record_size: u64 = if (advance) |value|
+        try journal.encodedUpdateSize(value, changes)
+    else
+        try journal.encodedSize(changes);
+    if (self.journal_size > journal_size_max) return error.CheckpointRequired;
+    if (record_size > journal_size_max - self.journal_size) {
+        try self.checkpoint();
+    }
+    assert(record_size <= journal_size_max - self.journal_size);
+
     errdefer self.phase = .poisoned;
-    try journal.append(self.io, self.head, self.gpa, changes);
+    if (advance) |value| {
+        try journal.appendUpdate(self.io, self.head, self.gpa, value, changes);
+    } else {
+        try journal.append(self.io, self.head, self.gpa, changes);
+    }
     self.stats.journal_bytes +|= record_size;
     self.journal_size += record_size;
     try self.index.apply(changes);
+    if (advance) |value| {
+        self.cursors[value.device] = .{
+            .index_id = value.index_id,
+            .sequence = value.sequence,
+        };
+    }
 }
 
-fn rebase(self: *Store) !void {
+fn rebase(self: *Store, replacement: ?Replacement) !void {
     const old_slot = self.base.slot;
     const new_slot: u8 = old_slot ^ 1;
+    const excluded_device: ?u8 = if (replacement) |value| value.device else null;
     var binding: snapshot.Binding = undefined;
-    var pending_base = try writeBase(self.io, self.dir, self.gpa, &self.index, new_slot, &binding);
+    var pending_base = try writeBase(
+        self.io,
+        self.dir,
+        self.gpa,
+        &self.index,
+        new_slot,
+        &binding,
+        excluded_device,
+    );
     defer pending_base.close(self.io);
     self.stats.base_bytes +|= pending_base.size;
     try self.dir.rename(base_temporary_filename, self.dir, base_filenames[new_slot], self.io);
@@ -289,14 +384,27 @@ fn rebase(self: *Store) !void {
     _ = try snapshot.read(self.io, pending_base.handle.?, self.gpa, &self.index);
     pending_base.close(self.io);
 
-    var pending_head = try writeHead(self.io, self.dir, self.gpa, &self.index, binding);
+    if (replacement) |value| {
+        try self.index.apply(value.changes);
+        self.cursors[value.device] = value.next;
+    }
+    var pending_head = try writeHead(
+        self.io,
+        self.dir,
+        self.gpa,
+        &self.index,
+        binding,
+        self.cursors,
+    );
     defer pending_head.close(self.io);
     self.stats.overlay_bytes +|= pending_head.size;
     try self.commitHead(&pending_head, binding);
     try deleteReserved(self.io, self.dir, base_filenames[old_slot]);
     try checkpoint_file.syncDirectory(self.io, self.dir);
-    self.stats.checkpoints +|= 1;
-    self.stats.rebases +|= 1;
+    if (replacement == null) {
+        self.stats.checkpoints +|= 1;
+        self.stats.rebases +|= 1;
+    }
 }
 
 fn commitHead(self: *Store, pending: *PendingFile, base: ?snapshot.Binding) !void {
@@ -331,12 +439,15 @@ fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !R
     const overlay_end = try snapshot.readOverlay(io, head, gpa, index);
     if (overlay_end != info.end) return error.CorruptOverlay;
 
-    try journal.recoverFrom(io, head, gpa, overlay_end, index);
+    var cursors = info.cursors;
+    var receiver: RecoveryReceiver = .{ .index = index, .cursors = &cursors };
+    try journal.recoverFrom(io, head, gpa, overlay_end, &receiver);
     const recovered_size = try head.length(io);
     assert(recovered_size >= overlay_end);
     return .{
         .base = binding,
         .journal_size = recovered_size - overlay_end,
+        .cursors = cursors,
     };
 }
 
@@ -347,10 +458,14 @@ fn writeBase(
     index: *const Index,
     slot: u8,
     binding: *snapshot.Binding,
+    excluded_device: ?u8,
 ) !PendingFile {
     const file = try createFresh(io, dir, base_temporary_filename);
     errdefer file.close(io);
-    const size = try snapshot.write(io, file, gpa, index);
+    const size = if (excluded_device) |device|
+        try snapshot.writeExcept(io, file, gpa, index, device)
+    else
+        try snapshot.write(io, file, gpa, index);
     try durability.sync(io, file);
     binding.* = try snapshot.binding(io, file, slot);
     assert(binding.size == size);
@@ -363,10 +478,11 @@ fn writeHead(
     gpa: Allocator,
     index: *const Index,
     base: snapshot.Binding,
+    cursors: types.Cursors,
 ) !PendingFile {
     const file = try createFresh(io, dir, head_temporary_filename);
     errdefer file.close(io);
-    const size = try snapshot.writeOverlay(io, file, gpa, index, base);
+    const size = try snapshot.writeOverlayWithCursors(io, file, gpa, index, base, cursors);
     try durability.sync(io, file);
     return .{ .handle = file, .size = size };
 }
@@ -472,6 +588,13 @@ fn deleteReserved(io: Io, dir: Io.Dir, filename: []const u8) !void {
 
 fn bindingsEqual(a: snapshot.Binding, b: snapshot.Binding) bool {
     return a.slot == b.slot and a.size == b.size and a.checksum == b.checksum;
+}
+
+fn validatePlain(cursors: types.Cursors, changes: []const Change) !void {
+    for (changes) |change| {
+        if (change.device >= cursors.len) return error.InvalidDevice;
+        if (cursors[change.device] != null) return error.TrackedDevice;
+    }
 }
 
 fn ensureReady(self: *const Store) !void {
