@@ -63,7 +63,19 @@ pub fn build(b: *std.Build) void {
 
     addStoreCheck(b, target, optimize, index, testingx_mod, runner, test_step);
     if (target.query.isNative()) {
-        addPull(b, target, optimize, bep, protobuf_mod, cli, stdx, testingx_mod, runner, test_step);
+        addPull(
+            b,
+            target,
+            optimize,
+            bep,
+            index,
+            protobuf_mod,
+            cli,
+            stdx,
+            testingx_mod,
+            runner,
+            test_step,
+        );
         addIndex(b, optimize, testingx_mod, stdx, cli, runner, test_step);
         addPeerCursor(b, optimize, &.{
             .{ .name = "bep", .module = bep },
@@ -79,6 +91,7 @@ fn addPull(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     bep: *std.Build.Module,
+    index: *std.Build.Module,
     protobuf: *std.Build.Module,
     cli: *std.Build.Module,
     stdx: *std.Build.Module,
@@ -95,6 +108,7 @@ fn addPull(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "bep", .module = bep },
+            .{ .name = "index", .module = index },
             .{ .name = "protobuf", .module = protobuf },
             .{ .name = "cli", .module = cli },
             .{ .name = "stdx", .module = stdx },

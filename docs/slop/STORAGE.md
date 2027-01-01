@@ -74,6 +74,12 @@ The caller must keep the folder and device slot assignments stable across restar
 
 `src/peer_cursor_test.zig` uses Go fixtures to replace through sequence 43, reopen, advance to 46, checkpoint and reject a duplicate. The test projects only selected fields. It is not a full wire adapter. `src/index/store_test.zig` injects failures around replacement and update, then resumes from the recovered cursor.
 
+## Pull sandbox use
+
+The experimental `--sync` and `--listen` modes in `syncomatic-pull` are narrow consumers of the store. Device slot 0 holds local rows and slot 2 holds one pending mutation intent. Slot 1 is unused. They do not use peer cursors and are not a general multi-device schema. Complete `FileInfo` protobuf records live in immutable SHA-256-named objects under `STATE_DIR/objects`. `STATE_DIR/index` holds the grouped index. `history.identity` binds the local and peer device IDs, folder, share inode and resolved path. `history.initializing` recovers an interrupted first open. There is no object garbage collection. `STATE_DIR` must be private and initially empty.
+
+Rename evidence is implemented. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. This covers process crashes, not power loss. Keep `STATE_DIR` disposable.
+
 ## What the index must remember
 
 The filesystem holds file contents. Syncomatic needs a durable record of what each replica knew, even after the last copy of a file disappears.

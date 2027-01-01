@@ -1,6 +1,6 @@
 # Sync-O-Matic
 
-Syncomatic is a Zig implementation of Syncthing’s Block Exchange Protocol for Linux and macOS. Stock Syncthing is the reference peer. The main `syncomatic` executable still prints help. A separate `syncomatic-pull` executable implements the one-file pull proof.
+Syncomatic is a Zig implementation of Syncthing’s Block Exchange Protocol for Linux and macOS. Stock Syncthing is the reference peer. The main `syncomatic` executable still prints help. A separate `syncomatic-pull` executable implements the one-file pull proof and experimental bounded two-way sandbox rounds (`--sync` dials, `--listen` accepts).
 
 The project tests whether we can build a compatible peer, improve performance and exercise baskingspot libraries in a real application.
 
@@ -27,7 +27,7 @@ Keep this file short. Update it when commands, constraints or project decisions 
 ## Working notes
 
 - [Project plan](docs/slop/PLAN.md): proposed scope, independent components and interop tests.
-- [Storage decision](docs/slop/STORAGE.md): use `@import("index").Store` for the three-device metadata index. Keep SQLite as a test control. The disk format is not stable.
+- [Storage decision](docs/slop/STORAGE.md): use `@import("index").Store` for the three-device metadata index. The pull sandbox uses only local slot 0 and pending slot 2 with immutable SHA objects. Keep SQLite as a test control. The disk format is not stable.
 
 ## Development
 
@@ -39,7 +39,7 @@ Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do 
 
 - `just run --help` runs the CLI.
 - `just test` runs the Zig unit tests with `testingx`, including the pull client tests. `zig build pull-test` runs only the pull client tests. `just test-go` runs the Go tests in `tools/bepref`. The interop tests skip unless `SYNCOMATIC_PULL` is set.
-- `zig build pull` builds `zig-out/bin/syncomatic-pull`. `just interop` builds it and runs the disposable stock Syncthing v2.2.0 and Go TLS peer interop tests. Stock `syncthing` must be on `PATH`.
+- `zig build pull` builds `zig-out/bin/syncomatic-pull`. `just interop` builds it and runs the disposable stock Syncthing v2.2.0 and Go TLS peer interop tests, including the sandbox sync rounds. Stock `syncthing` must be on `PATH`. `SYNCOMATIC_SEED` overrides the seeded sandbox sync test seed.
 - `just lean-build` builds the Lean model in `proofs/`; `just lean-lint` checks Lean formatting and Lake's builtin linter there.
 - `just fmt` formats Zig, Go and Lean sources.
 - `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`, and checks Lean formatting and lints.
@@ -54,4 +54,4 @@ Check baskingspot libraries before you write a new primitive. Use `cli.Args` for
 
 ## Test isolation
 
-Use disposable folders and fresh identities for interop tests. Never point a test at a live share or reuse a production device key. Keep credentials and private file paths out of fixtures and notes. The pull proof uses loopback `127.0.0.1`, disposable `syncthing generate` identities, a disposable folder and no persistent database.
+Use disposable folders and fresh identities for interop tests. Never point a test at a live share or reuse a production device key. Keep credentials and private file paths out of fixtures and notes. The pull proof uses loopback `127.0.0.1`, disposable `syncthing generate` identities and a disposable folder without a persistent database. The sandbox modes use disposable absolute share and state directories, loopback `127.0.0.1` and a `.stfolder` marker in the share. `STATE_DIR` must be private and initially empty. Shares, state and identities persist between rounds while processes restart. Do not edit share files during a round.

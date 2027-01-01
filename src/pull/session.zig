@@ -81,7 +81,7 @@ fn pullWithLimits(
 
     try exchangeHello(io, reader, writer, scratch);
     try sendClusterConfig(io, writer, local_id, peer_id, folder);
-    try receiveClusterConfig(reader, local_id, peer_id, folder, scratch);
+    _ = try receiveClusterConfig(reader, local_id, peer_id, folder, scratch);
     try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{ .folder = folder });
     try receiveTarget(
         gpa,
@@ -98,7 +98,8 @@ fn pullWithLimits(
     );
 }
 
-fn exchangeHello(io: Io, reader: *Io.Reader, writer: *Io.Writer, scratch: []u8) !void {
+/// Exchange the pre-authentication Hello using bounded caller storage.
+pub fn exchangeHello(io: Io, reader: *Io.Reader, writer: *Io.Writer, scratch: []u8) !void {
     const now = Timestamp.now(io, .real).toNanoseconds();
     const timestamp = math.cast(i64, now) orelse return error.InvalidTimestamp;
     const hello: bep.Hello = .{
@@ -115,7 +116,8 @@ fn exchangeHello(io: Io, reader: *Io.Reader, writer: *Io.Writer, scratch: []u8) 
     _ = try wire.readHello(reader, fixed.allocator());
 }
 
-fn sendClusterConfig(
+/// Announce one folder with a fresh local index ID and no peer cursor.
+pub fn sendClusterConfig(
     io: Io,
     writer: *Io.Writer,
     local_id: [32]u8,
@@ -152,13 +154,14 @@ fn freshIndexId(io: Io) u64 {
     return if (value == 0) 1 else value;
 }
 
-fn receiveClusterConfig(
+/// Receive and authorize a ClusterConfig borrowed from `scratch`.
+pub fn receiveClusterConfig(
     reader: *Io.Reader,
     local_id: [32]u8,
     peer_id: [32]u8,
     folder: []const u8,
     scratch: []u8,
-) !void {
+) !bep.ClusterConfig {
     var fixed: FixedBufferAllocator = .init(scratch);
     const message_allocator = fixed.allocator();
 
@@ -169,6 +172,7 @@ fn receiveClusterConfig(
     }
     const config = try decodeBody(bep.ClusterConfig, message_allocator, message.body);
     try authorizeFolder(&config, local_id, peer_id, folder);
+    return config;
 }
 
 fn receiveTarget(
@@ -300,12 +304,14 @@ fn targetFromIndex(
     return findTarget(index.files, name);
 }
 
-fn decodeBody(comptime T: type, gpa: Allocator, body: []const u8) !T {
+/// Decode one protobuf body with strict UTF-8 validation.
+pub fn decodeBody(comptime T: type, gpa: Allocator, body: []const u8) !T {
     const options: pb.DecodeOptions = .{ .validate_utf8 = true };
     return pb.decodeFromSliceLeaky(T, gpa, body, options);
 }
 
-fn authorizeFolder(
+/// Require a running folder shared by both authenticated devices.
+pub fn authorizeFolder(
     config: *const bep.ClusterConfig,
     local_id: [32]u8,
     peer_id: [32]u8,
@@ -495,8 +501,13 @@ fn expectClientExchange(bytes: []const u8, expected_requests: ?u32) !void {
         if (mem.eql(u8, device.id, &test_local_id)) {
             local_seen = true;
             try testing.expect(device.index_id != 0);
+            try testing.expectEqual(@as(i64, 0), device.max_sequence);
         }
-        if (mem.eql(u8, device.id, &test_peer_id)) peer_seen = true;
+        if (mem.eql(u8, device.id, &test_peer_id)) {
+            peer_seen = true;
+            try testing.expectEqual(@as(u64, 0), device.index_id);
+            try testing.expectEqual(@as(i64, 0), device.max_sequence);
+        }
     }
     try testing.expect(local_seen);
     try testing.expect(peer_seen);

@@ -1,0 +1,1127 @@
+//! Durable local BEP metadata and one pending file-mutation intent.
+//!
+//! The protobuf object is authoritative. The index contains only its digest,
+//! sequence, and summary metadata, so every reopen verifies the binding before
+//! returning borrowed FileInfo values from the caller's round arena.
+
+const std = @import("std");
+const ArrayList = std.ArrayList;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const assert = std.debug.assert;
+const fmt = std.fmt;
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const testing = std.testing;
+
+const bep = @import("bep");
+const FileInfo = bep.messages.FileInfo;
+const index = @import("index");
+const pb = @import("protobuf");
+const testingx = @import("testingx");
+
+const local_slot: u8 = 0;
+const pending_slot: u8 = 2;
+const local_files_max: u32 = 256;
+const object_size_max: u32 = 1024 * 1024;
+const folder_size_max: u32 = 4096;
+const identity_size_max: u32 = 16 * 1024;
+const identity_filename = "history.identity";
+const initialization_filename = "history.initializing";
+const objects_dirname = "objects";
+const index_dirname = "index";
+const identity_magic = "syncomatic-pull-history\x00\x02";
+
+pub const History = struct {
+    arena: Allocator,
+    io: Io,
+    objects: Io.Dir,
+    index_dir: Io.Dir,
+    store: index.Store,
+
+    const ScanContext = struct {
+        history: *History,
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+        files: ArrayList(FileInfo) = .empty,
+        failure: ?anyerror = null,
+
+        fn callback(
+            opaque_context: *anyopaque,
+            path: []const u8,
+            device: u8,
+            entry: *const index.Entry,
+        ) void {
+            const self: *ScanContext = @ptrCast(@alignCast(opaque_context));
+            if (device != self.device) return;
+            if (self.failure != null) return;
+            if (self.files.items.len >= self.limit) {
+                self.failure = self.limit_error;
+                return;
+            }
+
+            const file = self.history.readObject(path, entry) catch |err| {
+                self.failure = err;
+                return;
+            };
+            self.files.append(self.history.arena, file) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+
+    const PendingStatus = enum {
+        empty,
+        matching,
+        conflict,
+    };
+
+    const PendingContext = struct {
+        name: []const u8,
+        status: PendingStatus = .empty,
+
+        fn callback(
+            opaque_context: *anyopaque,
+            path: []const u8,
+            device: u8,
+            entry: *const index.Entry,
+        ) void {
+            _ = entry;
+            if (device != pending_slot) return;
+            const self: *PendingContext = @ptrCast(@alignCast(opaque_context));
+            if (self.status != .empty) {
+                self.status = .conflict;
+                return;
+            }
+            self.status = if (mem.eql(u8, path, self.name)) .matching else .conflict;
+        }
+    };
+
+    /// Open one bound history, creating it only when no identity or index exists.
+    pub fn open(
+        arena: Allocator,
+        io: Io,
+        state: Io.Dir,
+        local_id: [32]u8,
+        peer_id: [32]u8,
+        folder: []const u8,
+        share: Io.Dir,
+    ) !History {
+        try requireShareMarker(io, share);
+        const expected = try identityBytes(arena, io, local_id, peer_id, folder, share);
+        const actual = try readOptional(arena, io, state, identity_filename);
+        const initialization = try readOptional(arena, io, state, initialization_filename);
+
+        if (actual) |bytes| {
+            if (!mem.eql(u8, bytes, expected)) return error.IdentityMismatch;
+            if (initialization) |marker| {
+                if (!mem.eql(u8, marker, expected)) return error.IdentityMismatch;
+            }
+            var history = try openExisting(arena, io, state);
+            errdefer history.deinit();
+            if (initialization != null) {
+                try ensureEmptyStore(&history.store);
+                try finishInitialization(io, state);
+            }
+            return history;
+        }
+
+        if (initialization) |marker| {
+            if (!mem.eql(u8, marker, expected)) return error.IdentityMismatch;
+            return initialize(arena, io, state, expected);
+        }
+
+        try ensureFresh(io, state);
+        try writeImmutable(arena, io, state, initialization_filename, expected);
+        return initialize(arena, io, state, expected);
+    }
+
+    pub fn deinit(self: *History) void {
+        self.store.deinit();
+        self.index_dir.close(self.io);
+        self.objects.close(self.io);
+        self.* = undefined;
+    }
+
+    /// Return all current local rows, including BEP deletion tombstones.
+    pub fn load(self: *History) ![]FileInfo {
+        return self.scanSlot(local_slot, local_files_max, error.TooManyFiles);
+    }
+
+    /// Return the sole pending intent, or null when no mutation is in progress.
+    pub fn pending(self: *History) !?FileInfo {
+        const files = try self.scanSlot(pending_slot, 1, error.MultiplePending);
+        return if (files.len == 0) null else files[0];
+    }
+
+    /// Commit the local row and clear its pending row in one index batch.
+    pub fn save(self: *History, file: FileInfo) !void {
+        const entry = try self.writeObject(file);
+        const changes: [2]index.Change = .{
+            .{ .path = file.name, .device = local_slot, .value = entry },
+            .{ .path = file.name, .device = pending_slot, .value = null },
+        };
+        try self.store.apply(&changes);
+    }
+
+    /// Persist the intent before the caller mutates the shared file.
+    pub fn prepare(self: *History, file: FileInfo) !void {
+        if (self.pendingStatus(file.name) == .conflict) return error.PendingConflict;
+        const entry = try self.writeObject(file);
+        const changes: [1]index.Change = .{.{
+            .path = file.name,
+            .device = pending_slot,
+            .value = entry,
+        }};
+        try self.store.apply(&changes);
+    }
+
+    /// Remove a pending row without changing the current local row.
+    pub fn cancel(self: *History, name: []const u8) !void {
+        const changes: [1]index.Change = .{.{
+            .path = name,
+            .device = pending_slot,
+            .value = null,
+        }};
+        try self.store.apply(&changes);
+    }
+
+    fn scanSlot(
+        self: *History,
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+    ) ![]FileInfo {
+        var context: ScanContext = .{
+            .history = self,
+            .device = device,
+            .limit = limit,
+            .limit_error = limit_error,
+        };
+        self.store.view().scan("", .{
+            .context = &context,
+            .callback = ScanContext.callback,
+        });
+        if (context.failure) |err| return err;
+        return context.files.toOwnedSlice(self.arena);
+    }
+
+    fn pendingStatus(self: *const History, name: []const u8) PendingStatus {
+        var context: PendingContext = .{ .name = name };
+        self.store.view().scan("", .{
+            .context = &context,
+            .callback = PendingContext.callback,
+        });
+        return context.status;
+    }
+
+    fn writeObject(self: *History, file: FileInfo) !index.Entry {
+        const sequence = try validateFile(file);
+        const options: pb.EncodeOptions = .{ .write_defaults = false };
+        const encoded_size = pb.encodedSize(FileInfo, file, options);
+        if (encoded_size > object_size_max) return error.ObjectTooLarge;
+
+        const bytes = try self.arena.alloc(u8, encoded_size);
+        var writer: Io.Writer = .fixed(bytes);
+        try pb.encode(FileInfo, file, options, &writer);
+        assert(writer.buffered().len == bytes.len);
+
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        const filename = fmt.bytesToHex(digest, .lower);
+        try writeImmutable(self.arena, self.io, self.objects, &filename, bytes);
+
+        return .{
+            .sequence = sequence,
+            .revision = .{
+                // The complete object, not these summary fields, is authoritative.
+                .version = 0,
+                .size = @intCast(file.size),
+                .mtime_ns = 0,
+                .mode = file.permissions,
+                .deleted = file.deleted,
+                .block_hash = digest,
+            },
+        };
+    }
+
+    fn readObject(
+        self: *History,
+        path: []const u8,
+        entry: *const index.Entry,
+    ) !FileInfo {
+        const filename = fmt.bytesToHex(entry.revision.block_hash, .lower);
+        const bytes = try self.objects.readFileAlloc(
+            self.io,
+            &filename,
+            self.arena,
+            .limited(object_size_max + 1),
+        );
+        var actual: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes, &actual, .{});
+        if (!mem.eql(u8, &actual, &entry.revision.block_hash)) {
+            return error.ObjectHashMismatch;
+        }
+
+        const options: pb.DecodeOptions = .{ .validate_utf8 = true };
+        const file = try pb.decodeFromSliceLeaky(FileInfo, self.arena, bytes, options);
+        if (!mem.eql(u8, file.name, path)) return error.ObjectNameMismatch;
+        const sequence = try validateFile(file);
+        if (sequence != entry.sequence) return error.SequenceMismatch;
+        return file;
+    }
+};
+
+fn openExisting(arena: Allocator, io: Io, state: Io.Dir) !History {
+    const objects = try openPrivateDir(io, state, objects_dirname);
+    errdefer objects.close(io);
+    const index_dir = try openPrivateDir(io, state, index_dirname);
+    errdefer index_dir.close(io);
+    const store: index.Store = try .open(arena, io, index_dir);
+    return .{
+        .arena = arena,
+        .io = io,
+        .objects = objects,
+        .index_dir = index_dir,
+        .store = store,
+    };
+}
+
+fn initialize(arena: Allocator, io: Io, state: Io.Dir, identity: []const u8) !History {
+    try state.createDirPath(io, objects_dirname);
+    try state.createDirPath(io, index_dirname);
+    try syncDirectory(io, state);
+
+    const objects = try openPrivateDir(io, state, objects_dirname);
+    errdefer objects.close(io);
+    const index_dir = try openPrivateDir(io, state, index_dirname);
+    errdefer index_dir.close(io);
+
+    var store: index.Store = undefined;
+    if (try activeStoreExists(io, state)) {
+        store = try .open(arena, io, index_dir);
+    } else {
+        var initial: index.Index = .init(arena);
+        defer initial.deinit();
+        store = try .create(arena, io, index_dir, &initial);
+    }
+    errdefer store.deinit();
+    try ensureEmptyStore(&store);
+
+    // The identity becomes visible before the initialization marker is removed.
+    // Either state after a crash is therefore recoverable on the next open.
+    try writeImmutable(arena, io, state, identity_filename, identity);
+    try finishInitialization(io, state);
+    return .{
+        .arena = arena,
+        .io = io,
+        .objects = objects,
+        .index_dir = index_dir,
+        .store = store,
+    };
+}
+
+fn readOptional(
+    arena: Allocator,
+    io: Io,
+    state: Io.Dir,
+    name: []const u8,
+) !?[]u8 {
+    return state.readFileAlloc(
+        io,
+        name,
+        arena,
+        .limited(identity_size_max + 1),
+    ) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |other| return other,
+    };
+}
+
+fn activeStoreExists(io: Io, state: Io.Dir) !bool {
+    _ = state.statFile(io, index_dirname ++ "/store.head", .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |other| return other,
+    };
+    return true;
+}
+
+fn finishInitialization(io: Io, state: Io.Dir) !void {
+    try state.deleteFile(io, initialization_filename);
+    try syncDirectory(io, state);
+}
+
+const EmptyScanContext = struct {
+    count: u32 = 0,
+
+    fn callback(
+        opaque_context: *anyopaque,
+        path: []const u8,
+        device: u8,
+        entry: *const index.Entry,
+    ) void {
+        _ = path;
+        _ = device;
+        _ = entry;
+        const self: *EmptyScanContext = @ptrCast(@alignCast(opaque_context));
+        self.count +|= 1;
+    }
+};
+
+fn ensureEmptyStore(store: *const index.Store) !void {
+    // Absent-only delta rows also prove that this is not a fresh index.
+    if (store.view().deltaCount() != 0) return error.NonEmptyInitialStore;
+    var context: EmptyScanContext = .{};
+    store.view().scan("", .{
+        .context = &context,
+        .callback = EmptyScanContext.callback,
+    });
+    if (context.count != 0) return error.NonEmptyInitialStore;
+    for (0..3) |device| {
+        if (store.cursor(@intCast(device)) != null) return error.NonEmptyInitialStore;
+    }
+}
+
+fn openPrivateDir(io: Io, state: Io.Dir, name: []const u8) !Io.Dir {
+    return state.openDir(io, name, .{
+        .access_sub_paths = true,
+        .iterate = false,
+        .follow_symlinks = false,
+    });
+}
+
+fn requireShareMarker(io: Io, share: Io.Dir) !void {
+    const marker = try share.statFile(io, ".stfolder", .{ .follow_symlinks = false });
+    if (marker.kind != .directory) return error.InvalidShareMarker;
+}
+
+fn identityBytes(
+    arena: Allocator,
+    io: Io,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    folder: []const u8,
+    share: Io.Dir,
+) ![]u8 {
+    if (folder.len > folder_size_max) return error.IdentityTooLarge;
+    const share_stat = try share.stat(io);
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try share.realPath(io, &path_buffer);
+    const size = identity_magic.len + 2 * 32 + 8 + 2 * 4 + folder.len + path_len;
+    if (size > identity_size_max) return error.IdentityTooLarge;
+
+    const bytes = try arena.alloc(u8, size);
+    var writer: Io.Writer = .fixed(bytes);
+    try writer.writeAll(identity_magic);
+    try writer.writeAll(&local_id);
+    try writer.writeAll(&peer_id);
+    try writer.writeInt(u64, @intCast(share_stat.inode), .little);
+    try writer.writeInt(u32, @intCast(folder.len), .little);
+    try writer.writeAll(folder);
+    try writer.writeInt(u32, @intCast(path_len), .little);
+    try writer.writeAll(path_buffer[0..path_len]);
+    assert(writer.buffered().len == bytes.len);
+    return bytes;
+}
+
+fn ensureFresh(io: Io, state: Io.Dir) !void {
+    try ensureAbsent(io, state, objects_dirname);
+    try ensureAbsent(io, state, index_dirname);
+    try ensureAbsent(io, state, "incoming");
+    try ensureAbsent(io, state, "removed");
+    try ensureAbsent(io, state, "paused-block");
+    try ensureAbsent(io, state, "paused-rename");
+}
+
+fn ensureAbsent(io: Io, state: Io.Dir, name: []const u8) !void {
+    _ = state.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => |other| return other,
+    };
+    return error.MissingIdentity;
+}
+
+fn validateFile(file: FileInfo) !u64 {
+    if (file.name.len == 0) return error.InvalidName;
+    if (file.name.len > 4096) return error.InvalidName;
+    if (file.size < 0) return error.InvalidFile;
+    if (file.sequence <= 0) return error.InvalidSequence;
+    return @intCast(file.sequence);
+}
+
+/// Publish without replacement so a digest name can never change contents.
+fn writeImmutable(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    data: []const u8,
+) !void {
+    var atomic = try dir.createFileAtomic(io, name, .{
+        .permissions = .default_file,
+        .make_path = false,
+        .replace = false,
+    });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, data);
+    try atomic.file.sync(io);
+
+    var status: enum { created, existing } = .created;
+    atomic.link(io) catch |err| switch (err) {
+        error.PathAlreadyExists => status = .existing,
+        else => |other| return other,
+    };
+    if (status == .existing) {
+        const actual = try dir.readFileAlloc(io, name, arena, .limited(data.len + 1));
+        if (!mem.eql(u8, actual, data)) return error.ImmutableDataMismatch;
+        const file = try dir.openFile(io, name, .{
+            .mode = .read_only,
+            .allow_directory = false,
+            .path_only = false,
+            .follow_symlinks = false,
+        });
+        defer file.close(io);
+        try file.sync(io);
+    }
+    try syncDirectory(io, dir);
+}
+
+fn syncDirectory(io: Io, dir: Io.Dir) !void {
+    const file = try dir.openFile(io, ".", .{
+        .mode = .read_only,
+        .allow_directory = true,
+        .path_only = false,
+    });
+    defer file.close(io);
+    try file.sync(io);
+}
+
+const test_local_id: [32]u8 = @splat(1);
+const test_peer_id: [32]u8 = @splat(2);
+const test_blocks = [_]bep.messages.BlockInfo{.{
+    .offset = 0,
+    .size = 3,
+    .hash = testingx.hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+}};
+const test_counters = [_]bep.messages.Counter{.{ .id = 7, .value = 9 }};
+
+fn testFile(name: []const u8, sequence: i64) FileInfo {
+    return .{
+        .name = name,
+        .size = 3,
+        .permissions = 0o640,
+        .modified_s = 1_700_000_000,
+        .modified_ns = 42,
+        .version = .{ .counters = &test_counters },
+        .sequence = sequence,
+        .block_size = 128 * 1024,
+        .blocks = &test_blocks,
+    };
+}
+
+fn makeShareMarker(dir: Io.Dir) !void {
+    try dir.createDirPath(testing.io, ".stfolder");
+}
+
+fn expectOpenError(
+    expected: anyerror,
+    arena: Allocator,
+    state: Io.Dir,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    folder: []const u8,
+    share: Io.Dir,
+) !void {
+    const result = History.open(arena, testing.io, state, local_id, peer_id, folder, share);
+    if (result) |value| {
+        var history = value;
+        history.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(expected, err);
+    }
+}
+
+fn testIndexEntry() index.Entry {
+    return .{
+        .sequence = 1,
+        .revision = .{
+            .version = 0,
+            .size = 0,
+            .mtime_ns = 0,
+            .mode = 0,
+            .deleted = false,
+            .block_hash = @splat(9),
+        },
+    };
+}
+
+fn writeInitializationMarker(arena: Allocator, state: Io.Dir, share: Io.Dir) !void {
+    const identity = try identityBytes(
+        arena,
+        testing.io,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share,
+    );
+    try writeImmutable(arena, testing.io, state, initialization_filename, identity);
+}
+
+fn createBareStore(arena: Allocator, state: Io.Dir, entry: ?index.Entry) !void {
+    try state.createDirPath(testing.io, objects_dirname);
+    try state.createDirPath(testing.io, index_dirname);
+    const index_dir = try openPrivateDir(testing.io, state, index_dirname);
+    defer index_dir.close(testing.io);
+    var initial: index.Index = .init(arena);
+    defer initial.deinit();
+    var store: index.Store = try .create(arena, testing.io, index_dir, &initial);
+    defer store.deinit();
+    if (entry) |value| {
+        const changes: [1]index.Change = .{.{
+            .path = "unexpected",
+            .device = local_slot,
+            .value = value,
+        }};
+        try store.apply(&changes);
+    }
+}
+
+fn addReadObject(history: *History, bytes: []const u8) !index.Entry {
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    const filename = fmt.bytesToHex(digest, .lower);
+    try writeImmutable(history.arena, history.io, history.objects, &filename, bytes);
+    var entry = testIndexEntry();
+    entry.revision.block_hash = digest;
+    return entry;
+}
+
+test "reopen preserves full objects, tombstones, and pending transitions" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const live = testFile("alpha.txt", 1);
+    var tombstone = testFile("gone.txt", 2);
+    tombstone.deleted = true;
+    tombstone.size = 0;
+    tombstone.blocks = &.{};
+    const pending_file = testFile("pending.txt", 3);
+
+    {
+        var history: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer history.deinit();
+        try history.prepare(live);
+        try testing.expectEqualStrings("alpha.txt", (try history.pending()).?.name);
+        try history.save(live);
+        try testing.expect((try history.pending()) == null);
+        try history.prepare(tombstone);
+        try history.save(tombstone);
+        try history.prepare(pending_file);
+    }
+
+    {
+        var history: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer history.deinit();
+        const files = try history.load();
+        try testing.expectEqual(@as(usize, 2), files.len);
+        try testing.expectEqualStrings("alpha.txt", files[0].name);
+        try testing.expectEqualStrings("gone.txt", files[1].name);
+        try testing.expect(files[1].deleted);
+        try testing.expectEqual(@as(u64, 9), files[0].version.?.counters[0].value);
+        try testing.expectEqualSlices(u8, test_blocks[0].hash, files[0].blocks[0].hash);
+        try testing.expectEqualStrings("pending.txt", (try history.pending()).?.name);
+        try testing.expectError(error.PendingConflict, history.prepare(testFile("other.txt", 4)));
+        try history.save(pending_file);
+        try testing.expect((try history.pending()) == null);
+        try history.prepare(testFile("cancelled.txt", 4));
+        try history.cancel("cancelled.txt");
+    }
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    const files = try history.load();
+    try testing.expectEqual(@as(usize, 3), files.len);
+    try testing.expectEqualStrings("pending.txt", files[2].name);
+    try testing.expect((try history.pending()) == null);
+}
+
+test "open rejects device, folder, and share identity mismatches without resetting" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var other_share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer other_share.cleanup();
+    try makeShareMarker(share.dir);
+    try makeShareMarker(other_share.dir);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    {
+        var history: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer history.deinit();
+        try history.save(testFile("kept.txt", 1));
+    }
+
+    var wrong_local = test_local_id;
+    wrong_local[0] ^= 1;
+    try expectOpenError(
+        error.IdentityMismatch,
+        gpa,
+        state.dir,
+        wrong_local,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    try expectOpenError(
+        error.IdentityMismatch,
+        gpa,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "other-folder",
+        share.dir,
+    );
+    try expectOpenError(
+        error.IdentityMismatch,
+        gpa,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        other_share.dir,
+    );
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    const files = try history.load();
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings("kept.txt", files[0].name);
+}
+
+test "open requires a real .stfolder directory before creating state" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    try expectOpenError(
+        error.FileNotFound,
+        gpa,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    var iterator = state.dir.iterate();
+    try testing.expect((try iterator.next(testing.io)) == null);
+
+    try share.dir.writeFile(testing.io, .{
+        .sub_path = ".stfolder",
+        .data = "",
+        .flags = .{ .read = false, .truncate = false, .exclusive = true },
+    });
+    try expectOpenError(
+        error.InvalidShareMarker,
+        gpa,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+}
+
+test "load reports object corruption instead of resetting history" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const file = testFile("payload.txt", 1);
+
+    {
+        var history: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer history.deinit();
+        try history.save(file);
+    }
+
+    const options: pb.EncodeOptions = .{ .write_defaults = false };
+    const encoded_size = pb.encodedSize(FileInfo, file, options);
+    const encoded = try gpa.alloc(u8, encoded_size);
+    var writer: Io.Writer = .fixed(encoded);
+    try pb.encode(FileInfo, file, options, &writer);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(encoded, &digest, .{});
+    const object_name = fmt.bytesToHex(digest, .lower);
+    encoded[0] ^= 1;
+    const objects = try state.dir.openDir(testing.io, objects_dirname, .{
+        .access_sub_paths = true,
+        .iterate = false,
+        .follow_symlinks = false,
+    });
+    defer objects.close(testing.io);
+    try objects.writeFile(testing.io, .{
+        .sub_path = &object_name,
+        .data = encoded,
+        .flags = .{ .read = false, .truncate = true, .exclusive = false },
+    });
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    try testing.expectError(error.ObjectHashMismatch, history.load());
+}
+
+test "prepare rejects oversized objects before creating a pending row" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    const large = try gpa.alloc(u8, object_size_max);
+    @memset(large, 'x');
+    var file = testFile("large.txt", 1);
+    file.encrypted = large;
+    try testing.expectError(error.ObjectTooLarge, history.prepare(file));
+    try testing.expect((try history.pending()) == null);
+}
+
+test "interrupted first open recovers through every initialization marker state" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    // Cover crashes before index creation, after an empty index, and after the
+    // identity becomes visible but before the marker is removed.
+    for (0..3) |case_index| {
+        var state = testing.tmpDir(.{ .access_sub_paths = true });
+        defer state.cleanup();
+        try writeInitializationMarker(gpa, state.dir, share.dir);
+        if (case_index >= 1) try createBareStore(gpa, state.dir, null);
+        if (case_index == 2) {
+            const identity = try identityBytes(
+                gpa,
+                testing.io,
+                test_local_id,
+                test_peer_id,
+                "interop",
+                share.dir,
+            );
+            try writeImmutable(gpa, testing.io, state.dir, identity_filename, identity);
+        }
+
+        {
+            var history: History = try .open(
+                gpa,
+                testing.io,
+                state.dir,
+                test_local_id,
+                test_peer_id,
+                "interop",
+                share.dir,
+            );
+            defer history.deinit();
+            try testing.expectEqual(@as(usize, 0), (try history.load()).len);
+        }
+        try testing.expectError(error.FileNotFound, state.dir.statFile(
+            testing.io,
+            initialization_filename,
+            .{ .follow_symlinks = false },
+        ));
+
+        var reopened: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer reopened.deinit();
+        try testing.expectEqual(@as(usize, 0), (try reopened.load()).len);
+    }
+}
+
+test "missing identity never replaces active or nonempty initialization state" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    for (0..3) |case_index| {
+        var state = testing.tmpDir(.{ .access_sub_paths = true });
+        defer state.cleanup();
+        if (case_index == 2) try writeInitializationMarker(gpa, state.dir, share.dir);
+        try createBareStore(
+            gpa,
+            state.dir,
+            if (case_index == 0) null else testIndexEntry(),
+        );
+        const expected = if (case_index == 2)
+            error.NonEmptyInitialStore
+        else
+            error.MissingIdentity;
+        try expectOpenError(
+            expected,
+            gpa,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        try testing.expectError(error.FileNotFound, state.dir.statFile(
+            testing.io,
+            identity_filename,
+            .{ .follow_symlinks = false },
+        ));
+    }
+}
+
+test "open rejects a same-path share directory replacement" {
+    var root = testing.tmpDir(.{ .access_sub_paths = true });
+    defer root.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try root.dir.createDirPath(testing.io, "share/.stfolder");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    {
+        const share = try root.dir.openDir(testing.io, "share", .{
+            .access_sub_paths = true,
+            .iterate = false,
+            .follow_symlinks = true,
+        });
+        defer share.close(testing.io);
+        var history: History = try .open(
+            gpa,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share,
+        );
+        defer history.deinit();
+        try history.save(testFile("do-not-delete.txt", 1));
+    }
+
+    // Keep the old directory alive so its inode cannot be reused immediately.
+    try root.dir.rename("share", root.dir, "retired-share", testing.io);
+    try root.dir.createDirPath(testing.io, "share/.stfolder");
+    const replacement = try root.dir.openDir(testing.io, "share", .{
+        .access_sub_paths = true,
+        .iterate = false,
+        .follow_symlinks = true,
+    });
+    defer replacement.close(testing.io);
+    try expectOpenError(
+        error.IdentityMismatch,
+        gpa,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        replacement,
+    );
+}
+
+test "readObject rejects malformed, oversized, and inconsistent input" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+
+    const malformed = [_]u8{ 0x0a, 0x05, 'x' };
+    const malformed_entry = try addReadObject(&history, &malformed);
+    try testing.expectError(
+        error.NotBuffered,
+        history.readObject("payload.txt", &malformed_entry),
+    );
+
+    const valid_entry = try history.writeObject(testFile("actual.txt", 1));
+    try testing.expectError(
+        error.ObjectNameMismatch,
+        history.readObject("expected.txt", &valid_entry),
+    );
+    var wrong_sequence = valid_entry;
+    wrong_sequence.sequence += 1;
+    try testing.expectError(
+        error.SequenceMismatch,
+        history.readObject("actual.txt", &wrong_sequence),
+    );
+
+    var invalid = testFile("invalid.txt", 1);
+    invalid.size = -1;
+    const options: pb.EncodeOptions = .{ .write_defaults = false };
+    const invalid_bytes = try gpa.alloc(u8, pb.encodedSize(FileInfo, invalid, options));
+    var writer: Io.Writer = .fixed(invalid_bytes);
+    try pb.encode(FileInfo, invalid, options, &writer);
+    const invalid_entry = try addReadObject(&history, invalid_bytes);
+    try testing.expectError(
+        error.InvalidFile,
+        history.readObject("invalid.txt", &invalid_entry),
+    );
+
+    const oversized = try gpa.alloc(u8, object_size_max + 1);
+    @memset(oversized, 0);
+    const oversized_entry = try addReadObject(&history, oversized);
+    try testing.expectError(
+        error.StreamTooLong,
+        history.readObject("oversized.txt", &oversized_entry),
+    );
+}
+
+test "fresh open rejects and preserves interrupted transfer files" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const names = [_][]const u8{ "incoming", "removed", "paused-block", "paused-rename" };
+    const payload = testingx.hex("00 de ad be ef ff");
+
+    for (names) |name| {
+        var state = testing.tmpDir(.{ .access_sub_paths = true });
+        defer state.cleanup();
+        try state.dir.writeFile(testing.io, .{
+            .sub_path = name,
+            .data = payload,
+            .flags = .{ .read = false, .truncate = false, .exclusive = true },
+        });
+
+        try expectOpenError(
+            error.MissingIdentity,
+            gpa,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        const actual = try state.dir.readFileAlloc(
+            testing.io,
+            name,
+            gpa,
+            .limited(payload.len + 1),
+        );
+        try testing.expectEqualSlices(u8, payload, actual);
+        try testing.expectError(error.FileNotFound, state.dir.statFile(
+            testing.io,
+            initialization_filename,
+            .{ .follow_symlinks = false },
+        ));
+    }
+}

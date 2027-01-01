@@ -4,7 +4,7 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
-Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof against stock Syncthing v2.2.0 on Linux over loopback TCP.
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof against stock Syncthing v2.2.0 on Linux over loopback TCP. The same client has experimental `--sync` and `--listen` modes for one bounded two-way round in a disposable sandbox. It is not a daemon.
 
 ## Gaps in baskingspot
 
@@ -71,6 +71,18 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
 2. **Two-way sync in a sandbox.** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
 3. **Linux and Mac working trees.** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares.
 4. **Replacement rehearsal.** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
+
+### Sandbox sync mode
+
+On Linux, `syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` dials a fixed loopback port. As an alternative, `syncomatic-pull --listen ...` accepts one connection on fixed loopback. Both run one bounded two-way round against a stock Syncthing peer. This is a mode on the existing pull client, not a daemon. macOS sandbox coverage is TODO.
+
+Share and state directories must already exist, be absolute, share a filesystem and not overlap. `STATE_DIR` must be private and initially empty. Use disposable directories, fresh `syncthing generate` identities and a `.stfolder` marker in the share. Never use a live share or production key. Do not edit share files during a round. Fresh identities are created once per sandbox. Shares, state and identities persist between rounds. Stock and client processes restart each round.
+
+The prototype syncs flat printable ASCII regular files by name and content only. Symlinks, directories, non-ASCII names and metadata are outside this scope. Limits are 8 MiB per file, 32 MiB of live bytes and 256 names including tombstones. Each session uses a fresh local index ID and no peer cursor. It receives the peer's full index and announces its complete local index, so reconnect does not resume from a cursor.
+
+`STATE_DIR` stores local rows in device slot 0 and one pending intent in slot 2. Full records live in immutable SHA-256-named objects. This is not a general multi-device schema and old objects are never collected. Rename evidence is implemented. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. Tests cover process crashes, not power loss.
+
+The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just interop` does. `just check` leaves it unset, so the Go interop tests skip there. The harness starts stock Syncthing in send-receive mode with rescan and watcher disabled. Convergence rounds require equal names and content, then wait for stock to report idle over loopback REST. The client prints `ready requested=... reused=... served=...` after sending its final index. It keeps serving block requests until the harness terminates it. Crash tests use debug-only pause markers in `STATE_DIR`. `SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations`.
 
 ### Decisions before implementation expands
 

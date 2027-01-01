@@ -200,6 +200,87 @@ theorem initial_reachable_recover [DecidableEq C] {old : Row R C} {t : State R C
     (hReach : Reachable (initial old) t) : ∃ u, recover t = some u :=
   reachable_recover hReach (initial_recoverable old)
 
+/-!
+## Private rename evidence after a crash
+
+The aligned content-only proofs above remain the baseline for states without
+intervening user writes. After a crash, an external write can make the
+observed destination content equal to either candidate, including a revert.
+The protocol therefore uses private staging observations as evidence instead:
+consuming `incoming` is the atomic install rename, and creating `removed` is
+the atomic deletion rename. These are assumptions about the private protocol
+observation, not claims proved about an arbitrary filesystem or about
+protection from tampering with the staging area.
+-/
+
+namespace Private
+
+/-- A deterministic recovery that can inspect only the old row, pending row,
+and observed destination content. -/
+abbrev ContentOnlyRecovery (R C : Type) :=
+  Row R C → Row R C → Option C → Row R C
+
+/-- Content alone cannot distinguish an untouched pre-publication disk from a
+post-publication revert to exactly the old content. If the revisions differ,
+no deterministic content-only recovery can select the required old baseline
+in the first case and the required pending baseline in the second: both cases
+have identical inputs. -/
+theorem no_content_only_recovery (choose : ContentOnlyRecovery R C) (old pending : Row R C)
+    (hDifferent : old.revision ≠ pending.revision)
+    (hBefore : (choose old pending old.content).revision = old.revision)
+    (hAfterRevert : (choose old pending old.content).revision = pending.revision) : False :=
+  hDifferent (hBefore.symm.trans hAfterRevert)
+
+/-- Private install evidence supplies the distinction unavailable above. -/
+inductive InstallEvidence where
+  | incomingPresent
+  | incomingConsumed
+
+/-- Private deletion evidence supplies the analogous distinction. -/
+inductive DeletionEvidence where
+  | removedAbsent
+  | removedCreated
+
+/-- An incoming file still present selects the old baseline; consumption by
+the private atomic rename selects the pending install. -/
+def installBaseline (old new : Row R C) : InstallEvidence → Row R C
+  | .incomingPresent => old
+  | .incomingConsumed => new
+
+/-- No removed marker selects the old baseline; creation by the private
+atomic rename selects the pending deletion. -/
+def deletionBaseline (old new : Row R C) : DeletionEvidence → Row R C
+  | .removedAbsent => old
+  | .removedCreated => new
+
+/-- Private install evidence recovers both sides of the content-only
+ambiguity, with exact revisions. -/
+theorem install_private_recovery (old new : Row R C) :
+    (installBaseline old new .incomingPresent).revision = old.revision ∧
+      (installBaseline old new .incomingConsumed).revision = new.revision :=
+  ⟨rfl, rfl⟩
+
+/-- Private deletion evidence likewise recovers both exact baselines. -/
+theorem deletion_private_recovery (old new : Row R C) :
+    (deletionBaseline old new .removedAbsent).revision = old.revision ∧
+      (deletionBaseline old new .removedCreated).revision = new.revision :=
+  ⟨rfl, rfl⟩
+
+/-- A subsequent scan compares content; it does not choose the baseline. -/
+inductive ScanResult where
+  | clean
+  | discrepancy
+
+/-- Compare observed content with the content published in the chosen row. -/
+def scan [DecidableEq C] (published observed : Option C) : ScanResult :=
+  if observed = published then .clean else .discrepancy
+
+/-- Any difference from published content is reported as a scan discrepancy. -/
+theorem scan_discrepancy [DecidableEq C] (published observed : Option C)
+    (h : observed ≠ published) : scan published observed = .discrepancy := by simp [scan, h]
+
+end Private
+
 end Intent
 
 end Syncomatic
