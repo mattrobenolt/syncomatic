@@ -17,12 +17,15 @@ const (
 	watchIdleFiles       = 1500
 	watchIdleFileBytes   = 10 * 1024
 	watchIdleTicks       = 5
+	watchIdleRcharLimit  = 1 << 20
 	watchIdleLimit       = 5 * time.Minute
 	watchIdleSettleLimit = 3 * time.Minute
 )
 
 // TestWatchIdleCost measures the watch client's idle I/O and CPU across five
-// successive quiet ticks. Run it against each binary under test with:
+// successive quiet ticks. On the 1500-file, 15 MiB fixture, five full rescans
+// read about 77 MB; the five quiet ticks must read less than 1 MiB in total.
+// Run it against each binary under test with:
 //
 //	SYNCOMATIC_IDLE=1 SYNCOMATIC_PULL=$PWD/zig-out/bin/syncomatic-pull \
 //	    go test -v -count=1 -run TestWatchIdleCost ./interop
@@ -87,14 +90,19 @@ func TestWatchIdleCost(t *testing.T) {
 		t.Fatalf("read client /proc memory: %v", err)
 	}
 	h.requireSameConnection(t, pid, 1)
+	rcharDelta := after.rchar - before.rchar
 
 	t.Logf("watch idle fixture: binary=%s files=%d dirs=%d live_paths=%d live_bytes=%d",
 		s.binaryPath, watchIdleFiles, len(want)-watchIdleFiles, len(want), liveBytes)
 	t.Logf("watch idle measured: binary=%s ticks=%d duration_ms=%d rchar_delta=%d syscr_delta=%d wchar_delta=%d syscw_delta=%d cpu_ticks_delta=%d vm_hwm_kb=%d vm_rss_kb=%d client_pid=%d",
 		s.binaryPath, watchIdleTicks, elapsed.Milliseconds(),
-		after.rchar-before.rchar, after.syscr-before.syscr,
+		rcharDelta, after.syscr-before.syscr,
 		after.wchar-before.wchar, after.syscw-before.syscw,
 		after.ticks-before.ticks, memory.hwmKB, memory.rssKB, pid)
+	if rcharDelta >= watchIdleRcharLimit {
+		t.Fatalf("watch idle rchar delta = %d over %d quiet ticks, want < %d (1 MiB)",
+			rcharDelta, watchIdleTicks, watchIdleRcharLimit)
+	}
 }
 
 type watchIdleProc struct {

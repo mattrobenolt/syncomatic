@@ -7,6 +7,7 @@
 //! covers only local scans and publication. Share and state handles are borrowed.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
@@ -20,6 +21,7 @@ const collect = @import("collect.zig");
 const generation_rules = @import("generation.zig");
 const History = @import("history.zig").History;
 const mirror = @import("mirror.zig");
+const Monitor = @import("monitor.zig").Monitor;
 const sync_engine = @import("sync_engine.zig");
 
 const offline_memory_size: u32 = 128 * 1024 * 1024;
@@ -34,6 +36,7 @@ pub const Folder = struct {
     folder: []const u8,
     share: Io.Dir,
     state: Io.Dir,
+    monitor: ?Monitor,
     lock_file: Io.File,
     watch_lock_file: Io.File,
     offline_storage: []u8,
@@ -84,6 +87,7 @@ pub const Folder = struct {
             .folder = owned_folder,
             .share = share,
             .state = state,
+            .monitor = null,
             .lock_file = edit_file,
             .watch_lock_file = watch_file,
             .offline_storage = storage,
@@ -92,6 +96,7 @@ pub const Folder = struct {
     }
 
     pub fn deinit(self: *Folder) void {
+        if (self.monitor) |*monitor| monitor.deinit();
         self.watch_lock_file.unlock(self.io);
         self.watch_lock_file.close(self.io);
         self.lock_file.close(self.io);
@@ -100,7 +105,15 @@ pub const Folder = struct {
         self.* = undefined;
     }
 
+    /// Activate the native quiet-tick gate before the first offline scan.
+    /// Watcher startup failure is returned, never silently degraded.
+    pub fn enableMonitor(self: *Folder, share_path: []const u8) !void {
+        assert(self.monitor == null);
+        self.monitor = try .init(self.gpa, self.io, share_path, self.share);
+    }
+
     pub fn openHistory(self: *Folder, arena: Allocator) !History {
+        if (self.monitor) |*monitor| try monitor.checkRoot();
         return .open(
             arena,
             self.io,
@@ -114,6 +127,7 @@ pub const Folder = struct {
 
     /// The caller holds edit.lock for the complete local generation check.
     pub fn generation(self: *Folder) !u64 {
+        if (self.monitor) |*monitor| try monitor.checkRoot();
         return generation_rules.ensure(self.io, self.state, self.share);
     }
 

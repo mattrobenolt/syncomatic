@@ -10,8 +10,8 @@
             .lazy = true,
         },
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
-            .hash = "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7",
+            .url = "git+https://github.com/baskingspot/stdx#ecaf7db880caddb13c3de30a3a17283e6422700a",
+            .hash = "stdx-0.12.0-CcWegp6wHwDRUJ5EybI1c0S31OOymRV0ive3_yedVdq8",
         },
         // Unicode NFC normalization and case folding for portable relative paths.
         .text = .{

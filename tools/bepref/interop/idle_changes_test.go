@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -89,6 +90,122 @@ func TestWatchIdleChanges(t *testing.T) {
 	stats = h.settle(ctx, t, start, want)
 	if stats.sent != 5 || stats.requested != 0 || stats.reused != 0 {
 		t.Fatalf("idle rename/delete/create/chmod stats = %+v, want five sent rows and no incoming blocks", stats)
+	}
+	h.requireSameConnection(t, pid, 1)
+	s.daemon.assertRunning(t)
+}
+
+// TestWatchMovedTreeChanges moves a nested tree into the local share, edits a
+// child on the next pass, renames the child and tree together, moves the tree
+// out to a sibling directory outside the share, edits it there, and then
+// creates another local file so the rebuilt watch must still converge. The
+// same connection must converge exact trees and ignore the external edit.
+func TestWatchMovedTreeChanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := newWatchHarness(t)
+	s := h.sandbox
+	treeMkdir(t, filepath.Dir(s.local), "outside", 0o755)
+	outside := filepath.Join(filepath.Dir(s.local), "outside")
+	const (
+		incoming = "incoming"
+		imported = "imported"
+		moved    = "moved"
+		escaped  = "escaped"
+	)
+	original := syncTestBytes(syncTestBlockSize+37, 41)
+	treeMkdir(t, outside, incoming, 0o755)
+	treeMkdir(t, outside, incoming+"/nested", 0o750)
+	treeWrite(t, outside, incoming+"/nested/child.bin", original, 0o640)
+	want := treeModel{}
+
+	h.startStock(ctx, t)
+	h.startClient(ctx, t)
+	pid := h.client.command.Process.Pid
+	ready, cursor := h.waitEvent(ctx, t, 0, "ready")
+	if ready.stats != (watchStats{}) {
+		t.Fatalf("empty watch ready stats = %+v, want zero", ready.stats)
+	}
+	h.settle(ctx, t, cursor, want)
+	h.requireSameConnection(t, pid, 1)
+
+	start := h.changeUnderLock(ctx, t, func() {
+		if err := os.Rename(treePath(outside, incoming), treePath(s.local, imported)); err != nil {
+			t.Fatalf("move nested tree into local share: %v", err)
+		}
+	})
+	want = treeModel{
+		imported:                       treeDirectoryEntry(0o755),
+		imported + "/nested":           treeDirectoryEntry(0o750),
+		imported + "/nested/child.bin": treeFileEntry(original, 0o640),
+	}
+	stats := h.settle(ctx, t, start, want)
+	if stats.sent != uint64(len(want)) || stats.requested != 0 || stats.reused != 0 {
+		t.Fatalf("moved-in tree stats = %+v, want %d sent rows and no incoming blocks", stats, len(want))
+	}
+	h.requireSameConnection(t, pid, 1)
+
+	edited := syncTestBytes(2*syncTestBlockSize+19, 43)
+	start = h.changeUnderLock(ctx, t, func() {
+		treeWrite(t, s.local, imported+"/nested/child.bin", edited, 0o640)
+	})
+	want[imported+"/nested/child.bin"] = treeFileEntry(edited, 0o640)
+	stats = h.settle(ctx, t, start, want)
+	if stats.sent != 1 || stats.requested != 0 || stats.reused != 0 {
+		t.Fatalf("edited moved-in child stats = %+v, want one sent row and no incoming blocks", stats)
+	}
+	h.requireSameConnection(t, pid, 1)
+
+	// Rename the child and its ancestor directory in one pass so both old/new
+	// path pairs must converge together.
+	start = h.changeUnderLock(ctx, t, func() {
+		syncTestRename(t, s.local, imported+"/nested/child.bin", imported+"/nested/renamed.bin")
+		syncTestRename(t, s.local, imported, moved)
+	})
+	want = treeModel{
+		moved:                         treeDirectoryEntry(0o755),
+		moved + "/nested":             treeDirectoryEntry(0o750),
+		moved + "/nested/renamed.bin": treeFileEntry(edited, 0o640),
+	}
+	stats = h.settle(ctx, t, start, want)
+	if stats.sent != 6 || stats.requested != 0 || stats.reused != 0 {
+		t.Fatalf("paired rename stats = %+v, want three old tombstones, three new rows and no incoming blocks", stats)
+	}
+	h.requireSameConnection(t, pid, 1)
+
+	start = h.changeUnderLock(ctx, t, func() {
+		if err := os.Rename(treePath(s.local, moved), treePath(outside, escaped)); err != nil {
+			t.Fatalf("move nested tree out of local share: %v", err)
+		}
+	})
+	want = treeModel{}
+	stats = h.settle(ctx, t, start, want)
+	if stats.sent != 3 || stats.requested != 0 || stats.reused != 0 {
+		t.Fatalf("moved-out tree stats = %+v, want three sent tombstones and no incoming blocks", stats)
+	}
+	h.requireSameConnection(t, pid, 1)
+	treeRequireFile(t, outside, escaped+"/nested/renamed.bin", edited, 0o640)
+
+	outsideEdited := syncTestBytes(syncTestBlockSize+71, 47)
+	start = h.changeUnderLock(ctx, t, func() {
+		treeWrite(t, outside, escaped+"/nested/renamed.bin", outsideEdited, 0o640)
+	})
+	stats = h.settle(ctx, t, start, want)
+	if stats != (watchStats{}) {
+		t.Fatalf("external edit after move-out stats = %+v, want no traffic", stats)
+	}
+	h.requireSameConnection(t, pid, 1)
+	treeRequireFile(t, outside, escaped+"/nested/renamed.bin", outsideEdited, 0o640)
+
+	const afterMoveOut = "after-move-out.bin"
+	afterMoveOutPayload := syncTestBytes(syncTestBlockSize+23, 53)
+	start = h.changeUnderLock(ctx, t, func() {
+		treeWrite(t, s.local, afterMoveOut, afterMoveOutPayload, 0o644)
+	})
+	want[afterMoveOut] = treeFileEntry(afterMoveOutPayload, 0o644)
+	stats = h.settle(ctx, t, start, want)
+	if stats.sent != 1 || stats.requested != 0 || stats.reused != 0 {
+		t.Fatalf("post-move-out local create stats = %+v, want one sent row and no incoming blocks", stats)
 	}
 	h.requireSameConnection(t, pid, 1)
 	s.daemon.assertRunning(t)

@@ -294,6 +294,9 @@ fn runWatch(gpa: Allocator, io: Io, arguments: SyncArguments) !void {
         directories.state,
     );
     defer owner.deinit();
+    // Register the native watcher before the first offline scan so no change
+    // falls between that scan and watch coverage.
+    try owner.enableMonitor(arguments.share_path);
 
     const connection_arguments: ConnectionArguments = .{
         .cert_path = arguments.cert_path,

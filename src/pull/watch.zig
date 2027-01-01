@@ -7,12 +7,14 @@
 //! incoming transfers, but never while waiting for transport. Concurrent
 //! uncooperative writers are not supported.
 //!
-//! Unchanged idle passes keep the open History and advertised snapshot after a
-//! full exact scan in the spare arena; only changed observations reopen it.
-//! Two fixed pass arenas retain the previous advertised snapshot while the
-//! next snapshot is built; one borrows the Folder's offline storage because
-//! offline scans and connected sessions never overlap. Receive and decode
-//! scratch remain separate during interleaved block-fetch traffic.
+//! A native monitor gates clean idle passes. Quiet ticks skip the scan, while
+//! ticks with pending changes, loss recovery, or the periodic rescan run a full
+//! exact scan in the spare arena. Unchanged scans keep the open History and
+//! advertised snapshot; only changed observations reopen it. Two fixed pass
+//! arenas retain the previous advertised snapshot while the next snapshot is
+//! built; one borrows the Folder's offline storage because offline scans and
+//! connected sessions never overlap. Receive and decode scratch remain separate
+//! during interleaved block-fetch traffic.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -20,8 +22,10 @@ const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const Timestamp = Io.Timestamp;
 const math = std.math;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 const bep = @import("bep");
 const FileInfo = bep.messages.FileInfo;
@@ -273,8 +277,13 @@ const Session = struct {
     }
 
     /// Run one pass after a successful pass on a clean session. Unchanged exact
-    /// scans skip History reopen, sweep, announce and reconcile.
+    /// scans skip History reopen, sweep, announce and reconcile. An active
+    /// monitor can skip the scan itself after the generation and binding checks.
     fn tick(self: *Session) !void {
+        return self.tickAt(.now(self.io, .awake));
+    }
+
+    fn tickAt(self: *Session, now: Timestamp) !void {
         assert(self.current_is_advertised);
         try self.acquirePass();
         errdefer self.releaseLock();
@@ -296,7 +305,14 @@ const Session = struct {
             self.owner.folder,
             self.owner.share,
         );
+        if (self.owner.monitor) |*monitor| {
+            if (!try monitor.needsScan(now)) {
+                self.releaseLock();
+                return;
+            }
+        }
         const observed = try scan.snapshot(spare, self.io, self.owner.share);
+        if (self.owner.monitor) |*monitor| monitor.scanned(now);
         if (try idle.unchanged(spare, self.advertised, observed)) {
             self.releaseLock();
             return;
@@ -618,6 +634,7 @@ fn initTestOwner(owner: *Folder, state: Io.Dir, share: Io.Dir) !void {
         .folder = folder,
         .share = share,
         .state = state,
+        .monitor = null,
         .lock_file = edit_file,
         .watch_lock_file = watch_file,
         .offline_storage = offline_storage,
@@ -639,6 +656,13 @@ fn writeTestFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
             .resolve_beneath = true,
         },
     });
+}
+
+fn findAdvertisedRow(rows: []const FileInfo, name: []const u8) !FileInfo {
+    for (rows) |row| {
+        if (mem.eql(u8, row.name, name)) return row;
+    }
+    return error.TestUnexpectedResult;
 }
 
 const TestWatch = struct {
@@ -713,6 +737,12 @@ const TestWatch = struct {
             .last_ping = .zero,
         };
         self.session.inbox.init(testing.io, &self.reader, self.inbox_storage);
+    }
+
+    fn enableMonitor(self: *TestWatch) !void {
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const length = try self.share.dir.realPath(testing.io, &buffer);
+        try self.owner.enableMonitor(buffer[0..length]);
     }
 
     fn deinit(self: *TestWatch) void {
@@ -878,6 +908,56 @@ test "changed tick propagates History reopen errors after releasing the lock" {
     try testing.expect(active.history == null);
     try testing.expectEqual(@as(u1, 1), active.arena_index);
     try testing.expect(!active.current_is_advertised);
+}
+
+test "quiet tick skips a missed hardlink write until the periodic rescan" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    var external = testing.tmpDir(.{ .access_sub_paths = true });
+    defer external.cleanup();
+    try writeTestFile(external.dir, "target.txt", "first");
+    try external.dir.hardLink(
+        "target.txt",
+        harness.share.dir,
+        "linked.txt",
+        testing.io,
+        .{ .follow_symlinks = false },
+    );
+    try harness.enableMonitor();
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    const advertised = try findAdvertisedRow(active.advertised, "linked.txt");
+    try testing.expectEqual(@as(usize, 32), advertised.blocks[0].hash.len);
+    const first_hash: [32]u8 = advertised.blocks[0].hash[0..32].*;
+    const writer_length = harness.writer.written().len;
+    const baseline: Timestamp = .now(testing.io, .awake);
+
+    // The first clean tick is unconditional and records the baseline scan.
+    try active.tickAt(baseline);
+    try testing.expect(!active.locked);
+    try testing.expect(active.current_is_advertised);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+
+    // Writing through a hardlink outside the share emits no event in the
+    // watched directory, so only the periodic rescan can observe it.
+    try writeTestFile(external.dir, "target.txt", "other");
+    try active.tickAt(baseline.addDuration(.fromSeconds(2)));
+    try testing.expect(!active.locked);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+    const quiet = try findAdvertisedRow(active.advertised, "linked.txt");
+    try testing.expectEqualSlices(u8, &first_hash, quiet.blocks[0].hash);
+    try testing.expectEqual(@as(i64, 1), quiet.sequence);
+
+    try active.tickAt(baseline.addDuration(.fromSeconds(301)));
+    try testing.expect(!active.locked);
+    try testing.expect(active.current_is_advertised);
+    const refreshed = try findAdvertisedRow(active.advertised, "linked.txt");
+    try testing.expect(!mem.eql(u8, &first_hash, refreshed.blocks[0].hash));
+    try testing.expectEqual(@as(i64, 2), refreshed.sequence);
+    try testing.expect(harness.writer.written().len > writer_length);
+    try testing.expectEqual(@as(u64, 1), active.counts.sent);
 }
 
 test "stock-sized batches extend draining until a later frame or quiet" {
