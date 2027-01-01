@@ -44,10 +44,16 @@ pub const Stats = struct {
     };
 };
 
+pub const ReceiveHook = struct {
+    context: *anyopaque,
+    receive: *const fn (*anyopaque, Allocator) anyerror!wire.Message,
+};
+
 pub const Channel = struct {
     reader: *Io.Reader,
     writer: *Io.Writer,
     folder: []const u8,
+    receive_hook: ?ReceiveHook,
     stats: Stats,
     next_request_id: u32,
     network_blocks: u64,
@@ -57,6 +63,7 @@ pub const Channel = struct {
             .reader = reader,
             .writer = writer,
             .folder = folder,
+            .receive_hook = null,
             .stats = .zero,
             .next_request_id = 0,
             .network_blocks = 0,
@@ -136,6 +143,49 @@ pub const Channel = struct {
         self.stats.served += @intCast(request.size);
     }
 
+    /// Serve during watch, reporting stale snapshots to the peer without dropping the connection.
+    pub fn serveWatch(
+        self: *Channel,
+        gpa: Allocator,
+        io: Io,
+        share: Io.Dir,
+        files: []const FileInfo,
+        request: bep.Request,
+    ) !void {
+        try validateRequestShape(self.folder, &request);
+        if (files.len > max_files) return error.TooManyFiles;
+        if (findFile(files, request.name)) |file| {
+            try scan.validate(file.*);
+            if (file.deleted or file.type != .FILE_INFO_TYPE_FILE) {
+                try self.sendStale(request.id, .ERROR_CODE_NO_SUCH_FILE);
+                return;
+            }
+        }
+        self.serve(gpa, io, share, files, request) catch |err| switch (err) {
+            error.UnlistedFile,
+            error.FileNotFound,
+            error.NotDir,
+            error.NotRegularFile,
+            error.SymLinkLoop,
+            => try self.sendStale(request.id, .ERROR_CODE_NO_SUCH_FILE),
+            error.RequestSizeMismatch,
+            error.RequestHashMismatch,
+            error.RequestBlockMismatch,
+            error.FileLengthMismatch,
+            error.BlockReadLength,
+            error.BlockHashMismatch,
+            => try self.sendStale(request.id, .ERROR_CODE_INVALID_FILE),
+            else => return err,
+        };
+    }
+
+    fn sendStale(self: *Channel, request_id: i32, code: bep.messages.ErrorCode) !void {
+        try wire.send(self.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{
+            .id = request_id,
+            .code = code,
+        });
+    }
+
     fn writeReused(
         self: *Channel,
         io: Io,
@@ -185,7 +235,10 @@ pub const Channel = struct {
             remaining -= 1;
             _ = messages.reset(.retain_capacity);
             const message_allocator = messages.allocator();
-            const message = try wire.receive(self.reader, message_allocator);
+            const message = if (self.receive_hook) |hook|
+                try hook.receive(hook.context, message_allocator)
+            else
+                try wire.receive(self.reader, message_allocator);
             switch (message.kind) {
                 .MESSAGE_TYPE_RESPONSE => {
                     const response = try decodeBody(
@@ -254,6 +307,16 @@ fn findFile(files: []const FileInfo, name: []const u8) ?*const FileInfo {
         if (mem.eql(u8, file.name, name)) return file;
     }
     return null;
+}
+
+fn validateRequestShape(folder: []const u8, request: *const bep.Request) !void {
+    if (!mem.eql(u8, request.folder, folder)) return error.FolderMismatch;
+    try scan.validateName(request.name);
+    if (request.from_temporary) return error.TemporaryRequest;
+    if (request.offset < 0) return error.InvalidRequest;
+    if (request.size < 0) return error.InvalidRequest;
+    if (request.size > max_block_size) return error.InvalidRequest;
+    if (request.hash.len != Sha256.digest_length) return error.InvalidHash;
 }
 
 fn validateRequest(folder: []const u8, file: *const FileInfo, request: *const bep.Request) !void {
@@ -383,6 +446,37 @@ fn expectContents(dir: Io.Dir, name: []const u8, expected: []const u8) !void {
     try testing.expectEqualSlices(u8, expected, data);
 }
 
+fn expectWatchResponse(
+    bytes: []const u8,
+    request_id: i32,
+    code: bep.messages.ErrorCode,
+) !void {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var input: Io.Reader = .fixed(bytes);
+    const message = try wire.receive(&input, arena.allocator());
+    try testing.expectEqual(.MESSAGE_TYPE_RESPONSE, message.kind);
+    const response = try decodeBody(bep.Response, arena.allocator(), message.body);
+    try testing.expectEqual(request_id, response.id);
+    try testing.expectEqual(code, response.code);
+    try testing.expectEqual(@as(usize, 0), response.data.len);
+}
+
+fn expectServeWatchStale(
+    share: Io.Dir,
+    files: []const FileInfo,
+    request: bep.Request,
+    code: bep.messages.ErrorCode,
+) !void {
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: Channel = .init(&reader, &sent.writer, "interop");
+    try channel.serveWatch(testing.allocator, testing.io, share, files, request);
+    try expectWatchResponse(sent.written(), request.id, code);
+    try testing.expectEqual(@as(u64, 0), channel.stats.served);
+}
+
 test "stage reuses verified blocks across names and offsets" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
@@ -501,6 +595,52 @@ test "stage requests original remote name and permits keepalive messages" {
     try testing.expectEqual(@as(i64, 0), request.offset);
     try testing.expectEqual(@as(i32, 3), request.size);
     try testing.expectEqualSlices(u8, abc_hash, request.hash);
+}
+
+test "stage receives responses through an installed hook" {
+    const Hook = struct {
+        calls: u32,
+
+        const Self = @This();
+
+        fn receive(context: *anyopaque, gpa: Allocator) anyerror!wire.Message {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            const response: bep.Response = .{ .id = 0, .data = "abc" };
+            const options: pb.EncodeOptions = .{ .write_defaults = false };
+            const body = try gpa.alloc(u8, pb.encodedSize(bep.Response, response, options));
+            var body_writer: Io.Writer = .fixed(body);
+            try pb.encode(bep.Response, response, options, &body_writer);
+            return .{ .kind = .MESSAGE_TYPE_RESPONSE, .body = body };
+        }
+    };
+
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    const blocks = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const target: FileInfo = .{
+        .name = "remote",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &blocks,
+    };
+    var hook: Hook = .{ .calls = 0 };
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: Channel = .init(&reader, &sent.writer, "interop");
+    try testing.expect(channel.receive_hook == null);
+    channel.receive_hook = .{ .context = &hook, .receive = Hook.receive };
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    try channel.stage(arena.allocator(), testing.io, share.dir, state.dir, null, target);
+
+    try expectContents(state.dir, "incoming", "abc");
+    try testing.expectEqual(@as(u32, 1), hook.calls);
+    try testing.expectEqual(@as(u64, 3), channel.stats.requested);
 }
 
 test "stage validates response IDs, codes, lengths, and hashes before writing" {
@@ -736,6 +876,109 @@ test "serve rejects wrong folder, path, offset, size, and hash without a respons
         try testing.expectEqual(@as(usize, 0), sent.written().len);
         try testing.expectEqual(@as(u64, 0), channel.stats.served);
     }
+}
+
+test "serveWatch rejects malformed requests before considering an unlisted file" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    const valid: bep.Request = .{
+        .id = 7,
+        .folder = "interop",
+        .name = "missing",
+        .size = 3,
+        .hash = abc_hash,
+    };
+    const cases = [_]struct { request: bep.Request, expected: anyerror }{
+        .{ .request = withFolder(valid, "other"), .expected = error.FolderMismatch },
+        .{ .request = withName(valid, "../secret"), .expected = error.InvalidName },
+        .{ .request = withTemporary(valid), .expected = error.TemporaryRequest },
+        .{ .request = withOffset(valid, -1), .expected = error.InvalidRequest },
+        .{ .request = withSize(valid, -1), .expected = error.InvalidRequest },
+        .{ .request = withSize(valid, max_block_size + 1), .expected = error.InvalidRequest },
+        .{ .request = withHash(valid, "short"), .expected = error.InvalidHash },
+    };
+    for (cases) |case| {
+        var reader: Io.Reader = .fixed("");
+        var sent: Io.Writer.Allocating = .init(testing.allocator);
+        defer sent.deinit();
+        var channel: Channel = .init(&reader, &sent.writer, "interop");
+        try testing.expectError(case.expected, channel.serveWatch(
+            testing.allocator,
+            testing.io,
+            share.dir,
+            &.{},
+            case.request,
+        ));
+        try testing.expectEqual(@as(usize, 0), sent.written().len);
+    }
+}
+
+test "serveWatch does not serve an unlisted path from disk" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try writeTestFile(share.dir, "secret", "abc");
+    const request: bep.Request = .{
+        .id = 31,
+        .folder = "interop",
+        .name = "secret",
+        .size = 3,
+        .hash = abc_hash,
+    };
+
+    try expectServeWatchStale(share.dir, &.{}, request, .ERROR_CODE_NO_SUCH_FILE);
+    try expectContents(share.dir, "secret", "abc");
+}
+
+test "serveWatch reports requests for stale advertised blocks" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    const block_rows = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const files = [_]FileInfo{.{
+        .name = "payload",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &block_rows,
+    }};
+    const valid: bep.Request = .{
+        .id = 32,
+        .folder = "interop",
+        .name = "payload",
+        .size = 3,
+        .hash = abc_hash,
+    };
+    const stale = [_]bep.Request{
+        withHash(valid, def_hash),
+        withOffset(valid, 4),
+        withSize(valid, 2),
+    };
+    for (stale) |request| {
+        try expectServeWatchStale(share.dir, &files, request, .ERROR_CODE_INVALID_FILE);
+    }
+}
+
+test "serveWatch reports local deletion and edits as stale" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    const block_rows = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const files = [_]FileInfo{.{
+        .name = "payload",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &block_rows,
+    }};
+    const request: bep.Request = .{
+        .id = 33,
+        .folder = "interop",
+        .name = "payload",
+        .size = 3,
+        .hash = abc_hash,
+    };
+
+    try expectServeWatchStale(share.dir, &files, request, .ERROR_CODE_NO_SUCH_FILE);
+    try writeTestFile(share.dir, "payload", "abcd");
+    try expectServeWatchStale(share.dir, &files, request, .ERROR_CODE_INVALID_FILE);
+    try writeTestFile(share.dir, "payload", "abd");
+    try expectServeWatchStale(share.dir, &files, request, .ERROR_CODE_INVALID_FILE);
 }
 
 fn withFolder(request: bep.Request, folder: []const u8) bep.Request {

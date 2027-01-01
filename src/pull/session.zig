@@ -24,6 +24,13 @@ const transfer = @import("transfer.zig");
 const Transfer = transfer.Transfer;
 const wire = @import("wire.zig");
 
+pub const DeviceIndex = struct {
+    index_id: u64,
+    max_sequence: i64,
+
+    pub const empty: DeviceIndex = .{ .index_id = 0, .max_sequence = 0 };
+};
+
 const Limits = struct {
     message_memory: u32,
     metadata_messages: u32,
@@ -124,16 +131,43 @@ pub fn sendClusterConfig(
     peer_id: [32]u8,
     folder: []const u8,
 ) !void {
+    return sendClusterConfigWithIndexes(
+        writer,
+        local_id,
+        peer_id,
+        folder,
+        .{ .index_id = freshIndexId(io), .max_sequence = 0 },
+        .empty,
+    );
+}
+
+/// Announce stable local and remembered remote cursors without changing the
+/// one-shot client's fresh-index policy.
+pub fn sendClusterConfigWithIndexes(
+    writer: *Io.Writer,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    folder: []const u8,
+    local: DeviceIndex,
+    remote: DeviceIndex,
+) !void {
+    if (local.index_id == 0) return error.InvalidIndexId;
+    if (local.max_sequence < 0 or remote.max_sequence < 0) {
+        return error.InvalidSequence;
+    }
     const devices = [_]bep.messages.Device{
         .{
             .id = &local_id,
             .name = "syncomatic-pull",
             .compression = .COMPRESSION_METADATA,
-            .index_id = freshIndexId(io),
+            .index_id = local.index_id,
+            .max_sequence = local.max_sequence,
         },
         .{
             .id = &peer_id,
             .compression = .COMPRESSION_METADATA,
+            .index_id = remote.index_id,
+            .max_sequence = remote.max_sequence,
         },
     };
     const folders = [_]bep.messages.Folder{.{
@@ -145,6 +179,26 @@ pub fn sendClusterConfig(
         .MESSAGE_TYPE_CLUSTER_CONFIG,
         bep.ClusterConfig{ .folders = &folders },
     );
+}
+
+/// Return one authenticated device's advertised index generation and maximum.
+pub fn deviceIndex(
+    config: *const bep.ClusterConfig,
+    folder: []const u8,
+    device_id: [32]u8,
+) !DeviceIndex {
+    for (config.folders) |remote_folder| {
+        if (!mem.eql(u8, remote_folder.id, folder)) continue;
+        for (remote_folder.devices) |device| {
+            if (!mem.eql(u8, device.id, &device_id)) continue;
+            if (device.max_sequence < 0) return error.InvalidSequence;
+            return .{
+                .index_id = device.index_id,
+                .max_sequence = device.max_sequence,
+            };
+        }
+    }
+    return error.UnauthorizedFolder;
 }
 
 fn freshIndexId(io: Io) u64 {

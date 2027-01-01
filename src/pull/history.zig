@@ -193,7 +193,7 @@ pub const History = struct {
         try self.store.apply(&changes);
     }
 
-    fn scanSlot(
+    pub fn scanSlot(
         self: *History,
         device: u8,
         limit: u32,
@@ -222,7 +222,7 @@ pub const History = struct {
         return context.status;
     }
 
-    fn writeObject(self: *History, file: FileInfo) !index.Entry {
+    pub fn writeObject(self: *History, file: FileInfo) !index.Entry {
         const sequence = try validateFile(file);
         const options: pb.EncodeOptions = .{ .write_defaults = false };
         const encoded_size = pb.encodedSize(FileInfo, file, options);

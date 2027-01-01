@@ -30,7 +30,7 @@ const sync_engine = @import("sync_engine.zig");
 const vectors = @import("vectors.zig");
 const wire = @import("wire.zig");
 
-const max_tree_bytes = 32 * 1024 * 1024;
+pub const max_tree_bytes = 32 * 1024 * 1024;
 const stock_batch_files = 1000;
 const stock_batch_blocks = 5000;
 const max_file_blocks = 64;
@@ -214,18 +214,11 @@ fn remoteMaxSequence(
     peer_id: [32]u8,
     folder: []const u8,
 ) !i64 {
-    for (config.folders) |remote_folder| {
-        if (!mem.eql(u8, remote_folder.id, folder)) continue;
-        for (remote_folder.devices) |device| {
-            if (!mem.eql(u8, device.id, &peer_id)) continue;
-            if (device.max_sequence < 0) return error.InvalidSequence;
-            return device.max_sequence;
-        }
-    }
-    return error.UnauthorizedFolder;
+    const remote = try session.deviceIndex(config, folder, peer_id);
+    return remote.max_sequence;
 }
 
-const IndexView = struct {
+pub const IndexView = struct {
     folder: []const u8,
     files: []const FileInfo,
     previous_sequence: i64,
@@ -331,7 +324,7 @@ fn receiveRemote(
     return receiver.files.items;
 }
 
-fn decodeIndex(message: wire.Message, gpa: Allocator) !IndexView {
+pub fn decodeIndex(message: wire.Message, gpa: Allocator) !IndexView {
     if (message.kind == .MESSAGE_TYPE_INDEX) {
         const index = try session.decodeBody(bep.Index, gpa, message.body);
         return .{
@@ -351,7 +344,7 @@ fn decodeIndex(message: wire.Message, gpa: Allocator) !IndexView {
     };
 }
 
-fn validateBatch(view: IndexView, previous_sequence: i64, max_sequence: i64) !void {
+pub fn validateBatch(view: IndexView, previous_sequence: i64, max_sequence: i64) !void {
     if (view.previous_sequence != previous_sequence) return error.SequenceMismatch;
     if (view.last_sequence <= previous_sequence) return error.NonIncreasingSequence;
     if (view.last_sequence > max_sequence) return error.SequenceBeyondAdvertised;
@@ -370,7 +363,7 @@ fn validateBatch(view: IndexView, previous_sequence: i64, max_sequence: i64) !vo
     }
 }
 
-fn validateRemoteFile(file: FileInfo) !void {
+pub fn validateRemoteFile(file: FileInfo) !void {
     try scan.validateName(file.name);
     const version = file.version orelse return error.MissingVersion;
     // Stock encodes an empty vector as a present message. Only a deletion may
@@ -382,7 +375,7 @@ fn validateRemoteFile(file: FileInfo) !void {
     if (!file.invalid) try scan.validate(canonicalRemoteFile(file));
 }
 
-fn unknownRemote(file: FileInfo) bool {
+pub fn unknownRemote(file: FileInfo) bool {
     if (file.invalid) return true;
     const version = file.version orelse return false;
     return file.deleted and version.counters.len == 0;
@@ -395,7 +388,7 @@ fn canonicalRemoteFile(file: FileInfo) FileInfo {
     return result;
 }
 
-fn cloneRemoteFile(arena: Allocator, file: FileInfo) !FileInfo {
+pub fn cloneRemoteFile(arena: Allocator, file: FileInfo) !FileInfo {
     var result = canonicalRemoteFile(file);
     result.name = try arena.dupe(u8, file.name);
     result.blocks = try cloneBlocks(arena, file.blocks);
@@ -412,7 +405,8 @@ fn cloneRemoteFile(arena: Allocator, file: FileInfo) !FileInfo {
     result.version_hash = "";
     result.encryption_trailer_size = 0;
     result.unknown = .{};
-    if (!file.deleted and
+    if (!file.invalid and
+        !file.deleted and
         result.type == .FILE_INFO_TYPE_FILE and
         result.blocks_hash.len == 0)
     {
@@ -439,22 +433,40 @@ fn cloneVector(arena: Allocator, version: bep.messages.Vector) !bep.messages.Vec
 }
 
 fn announce(writer: *Io.Writer, folder: []const u8, files: []const FileInfo) !void {
+    _ = try sendBatches(writer, folder, files, true, 0);
+}
+
+/// Send ordered rows in stock-sized batches, starting with either a full
+/// Index or a delta from `previous_sequence`. Empty deltas send nothing.
+pub fn sendBatches(
+    writer: *Io.Writer,
+    folder: []const u8,
+    files: []const FileInfo,
+    full: bool,
+    previous_sequence: i64,
+) !usize {
+    if (previous_sequence < 0) return error.InvalidSequence;
+    if (full and previous_sequence != 0) return error.SequenceMismatch;
     var highest_sequence: i64 = 0;
     for (files) |file| {
-        assert(file.sequence > highest_sequence);
+        if (file.sequence <= highest_sequence) return error.InvalidSequence;
         highest_sequence = file.sequence;
     }
+    if (!full and files.len > 0 and files[0].sequence <= previous_sequence) {
+        return error.SequenceMismatch;
+    }
     if (files.len == 0) {
-        return wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{ .folder = folder });
+        if (full) try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{ .folder = folder });
+        return 0;
     }
 
     var start: usize = 0;
-    var previous_sequence: i64 = 0;
+    var sent_sequence = previous_sequence;
     while (start < files.len) {
         const end = announceBatchEnd(files, start);
         const batch = files[start..end];
         const last_sequence = batch[batch.len - 1].sequence;
-        if (start == 0) {
+        if (full and start == 0) {
             try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{
                 .folder = folder,
                 .files = batch,
@@ -464,13 +476,14 @@ fn announce(writer: *Io.Writer, folder: []const u8, files: []const FileInfo) !vo
             try wire.send(writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
                 .folder = folder,
                 .files = batch,
-                .prev_sequence = previous_sequence,
+                .prev_sequence = sent_sequence,
                 .last_sequence = last_sequence,
             });
         }
-        previous_sequence = last_sequence;
+        sent_sequence = last_sequence;
         start = end;
     }
+    return files.len;
 }
 
 fn announceBatchEnd(files: []const FileInfo, start: usize) usize {

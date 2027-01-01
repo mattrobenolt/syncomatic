@@ -92,7 +92,7 @@ pub const Rules = struct {
     }
 };
 
-fn readIgnoreFile(arena: Allocator, io: Io, root: Io.Dir) !?[]u8 {
+pub fn readIgnoreFile(arena: Allocator, io: Io, root: Io.Dir) !?[]u8 {
     // Reject a FIFO before it can block open, then repeat the type check on the
     // no-follow descriptor so a type swap fails closed.
     const path_stat = root.statFile(io, ignore_filename, .{

@@ -1,4 +1,4 @@
-//! Pull one file or run one bounded two-way round with a pinned Syncthing peer over loopback TLS.
+//! Pull one file, run one bounded two-way round, or keep a Linux watch session over loopback TLS.
 
 const std = @import("std");
 const crypto = std.crypto;
@@ -10,6 +10,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const path = Io.Dir.path;
 const net = Io.net;
+const Timestamp = Io.Timestamp;
 const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -33,6 +34,8 @@ const sync_engine = @import("sync_engine.zig");
 const sync_session = @import("sync_session.zig");
 const transfer = @import("transfer.zig");
 const vectors = @import("vectors.zig");
+const watch = @import("watch.zig");
+const watch_transport = @import("watch_transport.zig");
 const wire = @import("wire.zig");
 
 const alpn_protocol = "bep/1.0";
@@ -43,6 +46,7 @@ const usage =
     \\Usage: syncomatic-pull CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER NAME OUTPUT_DIR
     \\    syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR
     \\    syncomatic-pull --listen CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR
+    \\    syncomatic-pull --watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR
     \\
 ;
 
@@ -70,9 +74,36 @@ const Command = union(enum) {
     pull: Arguments,
     sync: SyncArguments,
     listen: SyncArguments,
+    watch: SyncArguments,
 };
 
 const RoundMode = enum { dial, listen };
+
+const WatchBackoff = struct {
+    failures: u32,
+
+    const initial_ms: u32 = 100;
+    const maximum_ms: u32 = 5_000;
+    const maximum_doublings: u32 = 6;
+
+    fn init() WatchBackoff {
+        return .{ .failures = 0 };
+    }
+
+    fn next(self: *WatchBackoff) u32 {
+        var delay = initial_ms;
+        var remaining = @min(self.failures, maximum_doublings);
+        while (remaining > 0) : (remaining -= 1) {
+            delay = @min(maximum_ms, delay * 2);
+        }
+        self.failures +|= 1;
+        return delay;
+    }
+
+    fn reset(self: *WatchBackoff) void {
+        self.failures = 0;
+    }
+};
 
 const ConnectionArguments = struct {
     cert_path: []const u8,
@@ -132,6 +163,7 @@ fn runCommand(gpa: Allocator, arena: Allocator, io: Io, command: Command) !void 
         .pull => |arguments| try run(gpa, arena, io, arguments),
         .sync => |arguments| try runRound(gpa, arena, io, arguments, .dial),
         .listen => |arguments| try runRound(gpa, arena, io, arguments, .listen),
+        .watch => |arguments| try runWatch(gpa, io, arguments),
     }
 }
 
@@ -182,6 +214,106 @@ fn runRound(
         .dial => runAuthenticated(gpa, arena, io, connection_arguments, .{ .sync = directories }),
         .listen => runListening(gpa, arena, io, connection_arguments, directories),
     };
+}
+
+fn runWatch(gpa: Allocator, io: Io, arguments: SyncArguments) !void {
+    if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    const peer_id = try device_id.parse(arguments.peer_device_id);
+    const directories = try openSyncDirectories(io, arguments.share_path, arguments.state_path);
+    defer directories.close(io);
+    const connection_arguments: ConnectionArguments = .{
+        .cert_path = arguments.cert_path,
+        .key_path = arguments.key_path,
+        .peer_id = peer_id,
+        .port = arguments.port,
+        .folder = arguments.folder,
+    };
+
+    var backoff: WatchBackoff = .init();
+    var retry_policy: watch_transport.RetryPolicy = .init();
+    while (true) {
+        const started: Timestamp = .now(io, .awake);
+        runWatchAttempt(gpa, io, connection_arguments, directories) catch |err| {
+            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 60_000) {
+                backoff.reset();
+                retry_policy.reset();
+            }
+            if (!retry_policy.shouldRetry(err)) return err;
+            const delay_ms = backoff.next();
+            stdio.err.print("syncomatic-pull: watch retrying after {s} in {d}ms\n", .{
+                @errorName(err),
+                delay_ms,
+            });
+            stdio.err.flush();
+            const duration: Io.Clock.Duration = .{
+                .raw = .fromMilliseconds(delay_ms),
+                .clock = .awake,
+            };
+            try duration.sleep(io);
+            continue;
+        };
+        return error.RemoteClosed;
+    }
+}
+
+fn runWatchAttempt(
+    gpa: Allocator,
+    io: Io,
+    arguments: ConnectionArguments,
+    directories: SyncDirectories,
+) !void {
+    var arena_state: ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var credentials = try loadCredentials(
+        arena_state.allocator(),
+        io,
+        arguments.cert_path,
+        arguments.key_path,
+    );
+    defer credentials.private_key.deinit();
+    const cert_chain: [1][]const u8 = .{credentials.leaf_der};
+
+    const address: net.IpAddress = .{ .ip4 = .loopback(arguments.port) };
+    const socket = try address.connect(io, .{
+        .mode = .stream,
+        .protocol = .tcp,
+        .timeout = .none,
+    });
+    var connection: tls_std.Client = undefined;
+    var scratch: tls_std.Client.Scratch = .init;
+    try watch_transport.connect(&connection, io, socket, .{
+        .host = "syncthing",
+        .verify = .leaf_fingerprint,
+        .alpn = &.{alpn_protocol},
+        .hybrid = .recommended,
+        .advertised_groups = null,
+        .key_share_groups = null,
+        .record_size_limit = null,
+        .client_credentials = .{
+            .cert_chain = &cert_chain,
+            .signer = credentials.private_key.signer(),
+        },
+    }, &scratch);
+    defer connection.deinit();
+    errdefer connection.abort();
+
+    const info = connection.info();
+    const fingerprint = info.peer_fingerprint orelse return error.PeerMismatch;
+    try authorizePeer(&arguments.peer_id, &fingerprint, info.alpn);
+    var guarded: watch_transport.Session = undefined;
+    guarded.init(io, &connection, connection.reader(), connection.writer());
+    watch.run(
+        gpa,
+        io,
+        guarded.input(),
+        guarded.output(),
+        credentials.local_id,
+        arguments.peer_id,
+        arguments.folder,
+        directories.share,
+        directories.state,
+    ) catch |err| return guarded.normalizeError(err);
+    return error.RemoteClosed;
 }
 
 fn runAuthenticated(
@@ -474,6 +606,10 @@ fn parseCommand(args: *cli.Args) error{InvalidArgument}!Command {
         _ = args.next();
         return .{ .listen = try parseSyncArgs(args) };
     }
+    if (mem.eql(u8, first, "--watch")) {
+        _ = args.next();
+        return .{ .watch = try parseSyncArgs(args) };
+    }
     return .{ .pull = try parseArgs(args) };
 }
 
@@ -593,7 +729,7 @@ test "parseCommand preserves standalone pull and selects sync" {
     });
     const command = try parseCommand(&sync_args);
     switch (command) {
-        .pull, .listen => return error.TestUnexpectedResult,
+        .pull, .listen, .watch => return error.TestUnexpectedResult,
         .sync => |parsed| {
             try testing.expectEqualStrings("cert.pem", parsed.cert_path);
             try testing.expectEqualStrings("key.pem", parsed.key_path);
@@ -619,7 +755,7 @@ test "parseCommand selects listen with the sync positionals" {
     });
     const command = try parseCommand(&args);
     switch (command) {
-        .pull, .sync => return error.TestUnexpectedResult,
+        .pull, .sync, .watch => return error.TestUnexpectedResult,
         .listen => |parsed| {
             try testing.expectEqualStrings("cert.pem", parsed.cert_path);
             try testing.expectEqualStrings("key.pem", parsed.key_path);
@@ -630,6 +766,40 @@ test "parseCommand selects listen with the sync positionals" {
             try testing.expectEqualStrings("/disposable/state", parsed.state_path);
         },
     }
+}
+
+test "parseCommand selects watch with the sync positionals" {
+    var args: cli.Args = .fromSlice(&.{
+        "--watch",
+        "cert.pem",
+        "key.pem",
+        "DEVICE-ID",
+        "22000",
+        "interop",
+        "/disposable/share",
+        "/disposable/state",
+    });
+    const command = try parseCommand(&args);
+    switch (command) {
+        .pull, .sync, .listen => return error.TestUnexpectedResult,
+        .watch => |parsed| {
+            try testing.expectEqualStrings("cert.pem", parsed.cert_path);
+            try testing.expectEqualStrings("key.pem", parsed.key_path);
+            try testing.expectEqualStrings("DEVICE-ID", parsed.peer_device_id);
+            try testing.expectEqual(@as(u16, 22000), parsed.port);
+            try testing.expectEqualStrings("interop", parsed.folder);
+            try testing.expectEqualStrings("/disposable/share", parsed.share_path);
+            try testing.expectEqualStrings("/disposable/state", parsed.state_path);
+        },
+    }
+}
+
+test "watch backoff is exponential, bounded, and resettable" {
+    var backoff: WatchBackoff = .init();
+    const expected = [_]u32{ 100, 200, 400, 800, 1600, 3200, 5000, 5000 };
+    for (expected) |delay| try testing.expectEqual(delay, backoff.next());
+    backoff.reset();
+    try testing.expectEqual(@as(u32, 100), backoff.next());
 }
 
 test "parseCommand rejects invalid sync arity, options, and ports" {
@@ -665,6 +835,16 @@ test "parseCommand rejects invalid sync arity, options, and ports" {
         "--listen=yes", "c", "k", "p", "1", "f", "s", "t",
     });
     try testing.expectError(error.InvalidArgument, parseCommand(&listen_value));
+
+    var watch_missing: cli.Args = .fromSlice(&.{
+        "--watch", "c", "k", "p", "1", "f", "s",
+    });
+    try testing.expectError(error.InvalidArgument, parseCommand(&watch_missing));
+
+    var watch_value: cli.Args = .fromSlice(&.{
+        "--watch=yes", "c", "k", "p", "1", "f", "s", "t",
+    });
+    try testing.expectError(error.InvalidArgument, parseCommand(&watch_value));
 }
 
 test "sync directories are existing absolute disjoint directories" {
@@ -806,4 +986,6 @@ test {
     _ = wire;
     _ = transfer;
     _ = vectors;
+    _ = watch;
+    _ = watch_transport;
 }
