@@ -3,6 +3,7 @@ import Syncomatic.CompactIndex
 import Syncomatic.Intent
 import Syncomatic.Overlay
 import Syncomatic.Transaction
+import Syncomatic.Tree
 import Syncomatic.VersionVector
 
 /-!
