@@ -50,6 +50,11 @@ pub fn build(b: *Build) void {
         .path = testingx_dep.path("src/runner.zig"),
         .mode = .simple,
     };
+    const fswatch = b.addModule("fswatch", .{
+        .root_source_file = b.path("src/fswatch/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const tests = b.addTest(.{ .root_module = root, .test_runner = runner });
     const run_tests = b.addRunArtifact(tests);
@@ -79,6 +84,7 @@ pub fn build(b: *Build) void {
             test_step,
         );
         addIndex(b, optimize, testingx_mod, stdx, cli, runner, test_step);
+        addFswatch(b, optimize, fswatch, testingx_mod, stdx, runner, test_step);
         addPeerCursor(b, optimize, &.{
             .{ .name = "bep", .module = bep },
             .{ .name = "index", .module = index },
@@ -171,6 +177,50 @@ fn addStoreCheck(
     } else {
         check_store.dependOn(&smoke.step);
     }
+}
+
+fn addFswatch(
+    b: *Build,
+    optimize: Optimize,
+    fswatch: *Build.Module,
+    testingx: *Build.Module,
+    stdx: *Build.Module,
+    runner: Build.Step.Compile.TestRunner,
+    test_step: *Build.Step,
+) void {
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/fswatch/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "testingx", .module = testingx }},
+    });
+    const tests = b.addTest(.{
+        .name = "watch-test",
+        .root_module = test_module,
+        .test_runner = runner,
+    });
+    const run_tests = b.addRunArtifact(tests);
+    run_tests.addPassthruArgs();
+    test_step.dependOn(&run_tests.step);
+    b.step("watch-test", "Run only the filesystem watcher tests").dependOn(&run_tests.step);
+
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("src/fswatch/bench.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "fswatch", .module = fswatch },
+            .{ .name = "testingx", .module = testingx },
+            .{ .name = "stdx", .module = stdx },
+        },
+    });
+    const bench = b.addExecutable(.{
+        .name = "watch-bench",
+        .root_module = bench_module,
+    });
+    const install_bench = b.addInstallArtifact(bench, .{});
+    b.step("watch-bench", "Build the filesystem watcher benchmark")
+        .dependOn(&install_bench.step);
 }
 
 fn addIndex(

@@ -48,6 +48,7 @@ Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do 
 - `just fixtures` regenerates the BEP reference fixtures in `src/bep/testdata`; `just check-fixtures` verifies the committed files.
 - `zig build check-store` tests the public storage API without SQLite. With `-Dtarget=aarch64-macos` it compiles the test without execution.
 - `zig build write-bench -Doptimize=fast` builds the sustained write benchmark. Run `zig-out/bin/write-bench --help` for the workloads.
+- `zig build watch-test` runs only the standalone filesystem watcher tests in `src/fswatch`. `zig build watch-bench -Doptimize=fast && zig-out/bin/watch-bench` builds and runs the isolated watcher benchmark.
 - `just check` builds the executable, runs Zig and Go tests, lints, and verifies the committed fixtures. It does not build or run `just interop`. Run it before each commit.
 - `just release` builds the optimized executable.
 - `just index-bench --engine index --paths 100000` runs the native storage benchmark. Use `--engine sqlite` for the control. Add `--recover` for full journal replay. Add `--recover --checkpoint` for sparse edits and snapshot recovery.
