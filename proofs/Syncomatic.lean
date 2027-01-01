@@ -1,5 +1,6 @@
 import Syncomatic.Checkpoint
 import Syncomatic.CompactIndex
+import Syncomatic.Intent
 import Syncomatic.Overlay
 import Syncomatic.Transaction
 import Syncomatic.VersionVector
