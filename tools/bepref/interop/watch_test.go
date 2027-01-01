@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1389,26 +1388,11 @@ func watchSoakPayload(rng *rand.Rand, round, operation int) []byte {
 
 func watchRequireObjectBound(t *testing.T, state string) {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(state, "objects"))
-	if err != nil {
-		t.Fatalf("read watch object directory after quiet ticks: %v", err)
-	}
-	const bound = 2 * scaleTrackedPathsMax
-	if len(entries) > bound {
-		t.Fatalf("watch retained %d objects after quiet ticks, want at most %d referenced digests with no pending row", len(entries), bound)
-	}
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			t.Fatalf("stat watch object %q: %v", entry.Name(), err)
-		}
-		if !info.Mode().IsRegular() {
-			t.Fatalf("watch object %q has non-regular mode %s", entry.Name(), info.Mode())
-		}
-		digest, err := hex.DecodeString(entry.Name())
-		if err != nil || len(digest) != 32 {
-			t.Fatalf("watch object name %q is not a SHA-256 digest", entry.Name())
-		}
+	summary := requireHistoryPackLayout(t, state)
+	const bound = 2*scaleTrackedPathsMax + historyPackStaleBound
+	if summary.records > bound {
+		t.Fatalf("watch retained %d packed records after quiet ticks, want at most %d referenced digests plus %d stale records",
+			summary.records, 2*scaleTrackedPathsMax, historyPackStaleBound)
 	}
 }
 

@@ -1,15 +1,12 @@
 //! Durable remote-index mirroring in the peer slot of a pull History.
 //!
-//! Batches are validated before any immutable object is written. The object
-//! writes may survive a failed commit, but only Store.replace/update publishes
-//! rows and the slot-1 cursor, so reopening never exposes a partial batch.
+//! Batches are validated before any object is staged. One pack sync makes the
+//! staged records durable before Store.replace/update publishes rows and the
+//! slot-1 cursor, so reopening never exposes a partial batch.
 
 const std = @import("std");
-const Sha256 = std.crypto.hash.sha2.Sha256;
 const assert = std.debug.assert;
-const fmt = std.fmt;
 const FixedBufferAllocator = std.heap.FixedBufferAllocator;
-const Io = std.Io;
 const maxInt = std.math.maxInt;
 const mem = std.mem;
 const StringHashMap = std.StringHashMap;
@@ -19,7 +16,6 @@ const bep = @import("bep");
 const FileInfo = bep.messages.FileInfo;
 const index = @import("index");
 const Cursor = @import("index").Cursor;
-const pb = @import("protobuf");
 const testingx = @import("testingx");
 
 const History = @import("history.zig").History;
@@ -110,9 +106,10 @@ fn writeBatch(
         change.* = .{
             .path = file.name,
             .device = remote_slot,
-            .value = try h.writeObject(file),
+            .value = try h.stageObject(file),
         };
     }
+    try h.pack.sync();
 
     const next: Cursor = .{ .index_id = id, .sequence = @intCast(last) };
     switch (kind) {
@@ -251,22 +248,6 @@ const TestTree = struct {
             self.share.dir,
         );
     }
-
-    fn objectCount(self: *const TestTree) !u32 {
-        const objects = try self.state.dir.openDir(testing.io, "objects", .{
-            .access_sub_paths = false,
-            .iterate = true,
-            .follow_symlinks = false,
-        });
-        defer objects.close(testing.io);
-        var iterator = objects.iterate();
-        var count: u32 = 0;
-        while (try iterator.next(testing.io)) |_| {
-            count += 1;
-            if (count > 4 * max_files) return error.TestUnexpectedResult;
-        }
-        return count;
-    }
 };
 
 fn testFile(name: []const u8, sequence: i64) FileInfo {
@@ -312,45 +293,6 @@ fn headSize(tree: *const TestTree) !u64 {
     return head.length(testing.io);
 }
 
-// Seed object files without per-object fsync; Store commits still exercise durability.
-fn writeTestObject(history: *History, file: FileInfo) !index.Entry {
-    const options: pb.EncodeOptions = .{ .write_defaults = false };
-    const encoded_size = pb.encodedSize(FileInfo, file, options);
-    const bytes = try testing.allocator.alloc(u8, encoded_size);
-    defer testing.allocator.free(bytes);
-    var writer: Io.Writer = .fixed(bytes);
-    try pb.encode(FileInfo, file, options, &writer);
-    assert(writer.buffered().len == bytes.len);
-
-    var digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(bytes, &digest, .{});
-    const filename = fmt.bytesToHex(digest, .lower);
-    try history.objects.writeFile(testing.io, .{
-        .sub_path = &filename,
-        .data = bytes,
-        .flags = .{
-            .read = false,
-            .truncate = false,
-            .exclusive = true,
-            .lock = .none,
-            .lock_nonblocking = false,
-            .permissions = .default_file,
-            .resolve_beneath = true,
-        },
-    });
-    return .{
-        .sequence = @intCast(file.sequence),
-        .revision = .{
-            .version = 0,
-            .size = @intCast(file.size),
-            .mtime_ns = 0,
-            .mode = file.permissions,
-            .deleted = file.deleted,
-            .block_hash = digest,
-        },
-    };
-}
-
 fn populateRemote(
     history: *History,
     id: u64,
@@ -368,9 +310,10 @@ fn populateRemote(
             change.* = .{
                 .path = name,
                 .device = remote_slot,
-                .value = try writeTestObject(history, testFile(name, sequence)),
+                .value = try history.stageObject(testFile(name, sequence)),
             };
         }
+        try history.pack.sync();
         const last = previous + @as(i64, @intCast(changes.len));
         if (batch_index == 0) {
             try history.store.replace(remote_slot, .{
@@ -438,7 +381,7 @@ test "mirror rejects duplicate stale and malformed batches before object writes"
     var history: History = try tree.open();
     defer history.deinit();
     try replace(&history, 7, 1, &.{testFile("base", 1)});
-    const objects_before = try tree.objectCount();
+    const objects_before = history.pack.count();
 
     const duplicate = [_]FileInfo{ testFile("same", 2), testFile("same", 3) };
     try testing.expectError(error.DuplicateName, replace(&history, 7, 3, &duplicate));
@@ -472,7 +415,7 @@ test "mirror rejects duplicate stale and malformed batches before object writes"
     defer testing.allocator.free(too_many);
     for (too_many) |*file| file.* = testFile("x", 1);
     try testing.expectError(error.BatchTooLarge, replace(&history, 7, 1, too_many));
-    try testing.expectEqual(objects_before, try tree.objectCount());
+    try testing.expectEqual(objects_before, history.pack.count());
     try expectCursor(&history, 7, 1);
     try expectRemoteNames(&history, &.{"base"});
 
@@ -539,13 +482,13 @@ test "mirror cumulative path overflow leaves prior state resumable" {
     const changes = try testing.allocator.alloc(index.Change, test_store_batch_files);
     defer testing.allocator.free(changes);
     try populateRemote(&history, 41, names, changes);
-    const objects_before = try tree.objectCount();
+    const objects_before = history.pack.count();
 
     try testing.expectError(
         error.TooManyFiles,
         update(&history, 41, max_files, max_files + 1, &.{testFile("overflow", max_files + 1)}),
     );
-    try testing.expectEqual(objects_before, try tree.objectCount());
+    try testing.expectEqual(objects_before, history.pack.count());
     try expectCursor(&history, 41, max_files);
     history.deinit();
 

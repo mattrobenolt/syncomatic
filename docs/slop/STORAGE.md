@@ -60,7 +60,7 @@ done
 
 The tests do not simulate real power loss. Both macOS targets compile the store smoke test. A Mac still needs to exercise file and directory `F_FULLFSYNC` on APFS. Unsupported barriers fail closed.
 
-The current model represents three devices, a numeric version and one block hash. It does not yet store complete BEP vectors or block lists. No migration or disaster recovery utility exists. Do not use this format for the only copy of a live index.
+The `Store` index model represents three devices, a numeric version and one block hash, not complete BEP vectors or block lists. The pull sandbox keeps whole `FileInfo` protobuf objects in its pack and does not intern vectors or blocks. No migration or disaster recovery utility exists. Do not use this format for the only copy of a live index.
 
 ## Peer cursors, 2026-12-29
 
@@ -76,9 +76,21 @@ The caller must keep the folder and device slot assignments stable across restar
 
 ## Pull sandbox use
 
-The one-shot `--sync` and `--listen` modes in `syncomatic-pull` are narrow store consumers. Device slot 0 holds local rows and slot 2 holds one pending mutation intent. Slot 1 stays unused. Each one-shot session uses a fresh local index ID and no peer cursor. They are not a general multi-device schema. Complete `FileInfo` protobuf records live in immutable SHA-256-named objects under `STATE_DIR/objects`. `STATE_DIR/index` holds the grouped index. `history.identity` binds the local and peer device IDs, folder, share inode and resolved path. `history.initializing` recovers an interrupted first open. `STATE_DIR` must be private and initially empty.
+The one-shot `--sync` and `--listen` modes in `syncomatic-pull` are narrow store consumers. Device slot 0 holds local rows and slot 2 holds one pending mutation intent. Slot 1 stays unused. Each one-shot session uses a fresh local index ID and no peer cursor. They are not a general multi-device schema. `STATE_DIR/index` holds the grouped index. `history.identity` binds the local and peer device IDs, folder, share inode and resolved path. `history.initializing` recovers an interrupted first open. `STATE_DIR` must be private and initially empty.
 
 Rename evidence covers installs and deletes. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. A directory chmod has no rename sentinel. Crash recovery commits pending mode as baseline, never replays chmod and lets the next scan compare disk. Ignored paths stay private with a durable invalid history marker and are never announced. The marker records an offline absence or edit that occurred under an ignore rule. An ignored absence is an empty-version tombstone meaning unknown, so a live remote row can restore it. This covers process crashes, not power loss. Keep `STATE_DIR` disposable.
+
+### Packed objects
+
+Complete `FileInfo` protobuf records live in one append-only pack, `STATE_DIR/objects/history.pack`, with a fixed `history.pack.tmp` for compaction. Each record is a 44-byte header (`SMO1`, little-endian `u32` payload length, 32-byte SHA-256 of the payload and little-endian CRC-32C of the first 40 header bytes) followed by a nonempty payload of at most 1 MiB. Duplicate digests are invalid. A pack holds at most 32,768 records and 256 MiB. Records are whole encoded `FileInfo` objects; version vectors and block lists are not interned.
+
+`put` appends and deduplicates without syncing. `open` removes a stale temporary file, rebuilds an offset map without retaining payloads, verifies every complete record's header CRC-32C and payload SHA-256, and truncates an incomplete final record only after verification passes. A complete corrupt record or oversized pack fails without truncation. A write or sync failure poisons the handle.
+
+`History.save` and `prepare` append, sync the pack, then apply the index batch. `mirror.replace` and `update` validate the batch, stage every object, sync the pack once, then call `Store.replace` or `Store.update` with the matching slot-1 cursor. `open` requires every stored digest reference to resolve before any mutation. Pack creation syncs the file and directory.
+
+Compaction rewrites live records through the temporary file, syncs it, renames it over the pack and syncs the directory before refreshing the handle. It runs only when stale records exceed 25% of pack bytes or number at least 4096. `collect.sweep` marks every digest across the three device slots in a bounded pass and rejects a poisoned store before marking.
+
+`history.identity` and `history.initializing` are version 3. Version 3 rejects version 2 scratch state with `UnsupportedHistoryVersion`, leaves it unmodified and has no migration path.
 
 ### Watch persistence
 
@@ -90,7 +102,7 @@ Slot 1 commits each validated batch and its cursor atomically before the in-memo
 
 Invalid peer rows keep only name, type, deletion, invalid marker, version and sequence. They remain durable sequencing evidence, occupy a tracked path and advance the cursor. Effective loads exclude invalid rows and empty-version deleted tombstones. They never drive reconciliation. Every reconciliation reopens `History` in a fresh fixed arena. A successful pass keeps the new advertised snapshot, then the next pass discards the old arena.
 
-The GC sweep removes unreferenced SHA-256 objects in watch mode only, under `edit.lock` after a successful pass. It is not a general quota.
+`collect.sweep` runs under `edit.lock` after a successful watch reconciliation or offline folder pass, and `History.open` runs it before new writes when the pack reaches 16,384 records or 128 MiB. It is not a general quota.
 
 ## What the index must remember
 
@@ -242,3 +254,27 @@ for n in 100000 1000000 2902341; do
   done
 done
 ```
+
+## Offline history footprint
+
+Linux arm64 on Btrfs with `-Doptimize=fast`. The fixture has 4096 tracked paths: 4054 files plus 42 directories (the root and 41 nested). Compare commit `9d904ad` with the packed version.
+
+| Metric | `9d904ad` | Packed |
+| --- | ---: | ---: |
+| First durable offline sequence from process start | 58193 ms | 44109 ms |
+| Warm restart, three runs | 82, 82, 78 ms | 71, 70, 68 ms |
+| Max VmHWM, KiB | 33172 | 33616 |
+| Regular files under `objects/` | 4096 | 1 |
+| `st_blocks * 512` under `objects/`, bytes | 16777216 | 786432 |
+
+The cold timing is one run per binary under variable concurrent load, not a speed claim. The measurement covers the 4096-path sandbox bound; comparing the same workload on a 100k tree remains a future goal.
+
+```sh
+zig build pull -Doptimize=fast
+cd tools/bepref
+SYNCOMATIC_HISTORY_MEASURE=1 \
+SYNCOMATIC_PULL=/absolute/path/to/syncomatic-pull \
+  go test -v -count=1 -timeout=10m -run '^TestOfflineHistoryFootprint$' ./interop
+```
+
+Build each version separately and point `SYNCOMATIC_PULL` at its binary.

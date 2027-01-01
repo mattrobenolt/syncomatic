@@ -4,7 +4,7 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
-Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The verified two-way sandbox is current on Linux: one-shot `--sync` and `--listen` modes for one bounded nested two-way round and `--watch` over one persistent connection. These pull-client modes are not a daemon.
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The verified two-way sandbox is current on Linux: one-shot `--sync` and `--listen` modes for one bounded nested two-way round and `--watch` over one persistent connection. The sandbox packs complete history records into one append-only file. These pull-client modes are not a daemon.
 
 ## Gaps in baskingspot
 
@@ -69,7 +69,7 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
    - **Negative cases:** Tests use a Go TLS peer, not stock Syncthing. A wrong device ID fails with `PeerMismatch` before any BEP bytes. A corrupted tail block fails with `BlockHashMismatch`. Neither leaves final or temporary files.
    - **Limits:** The Go harness bounds each pull process (45 s stock, 15 s negative) and fake-peer I/O (10 s). Standalone `syncomatic-pull` sets socket timeout `.none` and has no session deadline.
 2. **Two-way sync in a sandbox (current, verified).** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
-3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, packed metadata, incremental filesystem events checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test.
+3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, incremental filesystem events checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test that also compares the packed history.
    - **Folder state:** `--watch` folder state outlives TLS sessions. `Folder` in `src/pull/folder.zig` borrows the share and state handles, owns the locks and identity, and opens `History` for offline passes before dial and between retries while stock is unavailable. Those passes persist offline revisions and tombstones, hold `edit.lock` across scans and publication, keep generation rules consistent, never reconcile stale peer rows offline and preserve `--sync`, `--listen` and pull without adding a native filesystem watcher.
 4. **Performance/runtime, WAN and migration (later).** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
 
@@ -100,7 +100,7 @@ Assumptions and failures:
 - Fail closed on missing/non-directory `.stfolder`, oversized trees/files/blocks/names, unsafe directory modes or symlink metadata, bad block maps, live type replacement, missing/non-directory parents and concurrent live type changes.
 - Operations never follow symlinks or escape the share. Preflight rejects directory removal when children remain.
 
-The [storage decision](STORAGE.md) covers slots, generations, cursors, markers and sweep scope.
+The [storage decision](STORAGE.md) covers slots, generations, cursors, markers, pack bounds, durability order and sweep scope.
 
 `Tree.lean` proves every prefix-closed plan cut, including a crash cut, preserves valid parents under any parent relation when creation is parent-first, deletion child-first and endpoints are valid.
 
@@ -108,7 +108,7 @@ The [storage decision](STORAGE.md) covers slots, generations, cursors, markers a
 
 Stock Syncthing v2.2.0 coverage on Linux covers nested NFC creates, modes after restart, symlink retarget/delete, nested rename/delete, same-parent conflicts, private ignored payloads and crash recovery. No macOS runtime.
 
-The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just interop` does. `just check` leaves it unset, so the Go interop tests skip there. The harness starts stock Syncthing in send-receive mode with rescan and watcher disabled. Convergence requires equal recursive trees including types, contents, symlink targets and low modes, then waits for stock to report idle over loopback REST. The one-shot client prints `ready requested=... reused=... served=...` after sending its final index. It keeps serving block requests until the harness terminates it. Crash tests use debug-only pause markers in `STATE_DIR`. Watch tests edit shares under `edit.lock` and force stock scans through loopback REST. They require exact trees, stock idle and two consecutive quiet ticks. They assert one client PID and one `watch ready` line per connection. Tests cover stock restart, client restart, ignore-rule reconnects, clean resume and crash resume. They parse canonical stdout lines and keep stderr as diagnostics. `SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`.
+The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just interop` does. `just check` leaves it unset, so the Go interop tests skip there. The harness starts stock Syncthing in send-receive mode with rescan and watcher disabled. Convergence requires equal recursive trees including types, contents, symlink targets and low modes, then waits for stock to report idle over loopback REST. The one-shot client prints `ready requested=... reused=... served=...` after sending its final index. It keeps serving block requests until the harness terminates it. Crash tests use debug-only pause markers in `STATE_DIR`. Watch tests edit shares under `edit.lock` and force stock scans through loopback REST. They require exact trees, stock idle and two consecutive quiet ticks. They assert one client PID and one `watch ready` line per connection. Tests cover stock restart, client restart, ignore-rule reconnects, clean resume and crash resume. They parse canonical stdout lines and keep stderr as diagnostics. `SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`. `SYNCOMATIC_HISTORY_MEASURE=1` enables `TestOfflineHistoryFootprint`; the 4096-path packed-history result and reproduction are in the [storage decision](STORAGE.md), and a 100k-tree comparison remains a future goal.
 
 `TestSyncMultiBatch` covers multi-batch sync, sparse edits and deletes, then an unchanged restart. The unchanged restart requires zero payload bytes and exact trees. `SYNCOMATIC_SCALE=1` expands it and enables `TestWatchRemoteSubtreeDeleteScale`. `TestWatchSoak` repeats seeded create, update, delete and rename rounds over 4096 paths. It requires `SYNCOMATIC_SOAK_ROUNDS=N`. Its internal timeout is 8 minutes plus 1 minute per round. Set the Go timeout above that.
 
@@ -123,7 +123,7 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 
 ### Decisions before implementation expands
 
-- **State and migration:** The sandbox starts with fresh test identities. Identity reuse and history import need a separate cutover design.
+- **State and migration:** The sandbox starts with fresh test identities. History state version 3 rejects version 2 scratch state with no migration. Identity reuse and history import need a separate cutover design.
 - **WAN:** The replacement rehearsal needs tests for direct QUIC, TCP fallback, discovery and relay access.
 - **Operations:** A native config and CLI are enough for the sandbox. The replacement needs an inventory of callers that depend on Syncthing XML, REST or service conventions.
 
@@ -131,12 +131,12 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 
 | Liability | Consequence | Revisit or retire when |
 | --- | --- | --- |
-| `src/pull/history.zig` stores each `FileInfo` record as a separate SHA-named object file ([storage decision](STORAGE.md)). | One inode per row, and reopen reads every object in full. | Pack metadata into the index and compare inode count, RSS and restart time on the same 100k tree before and after packing. |
+| `src/pull/history.zig` packs whole `FileInfo` protobuf records into one append-only file, and `open` verifies every record and payload digest ([storage decision](STORAGE.md)). | Packing is measured only at the 4096-path sandbox bound; version vectors and block lists are not interned, and reopen still reads every payload. | On the same 100k tree, compare inode count, peak RSS, cold start and warm restart against the `9d904ad` per-file baseline. |
 | `edit.lock` is cooperative and reconciliation still needs the watch session ([storage decision](STORAGE.md)). | Uncooperative writers are unsupported and full folder decoupling is unfinished. | Concurrent-writer tests pass without `edit.lock` and reconciliation runs without a watch session. |
 | `--watch` has no native filesystem watcher, so idle ticks and offline passes run full scans. | Idle CPU and index reads grow with tree size and hold `edit.lock`. | No full scan or `History` reopen in a 60 s idle window on the same 100k tree. |
 | Block requests are serial: `Transfer` allows one in flight and `Channel.fetch` waits for the response. | Round-trip latency bounds throughput on large files or WAN links. | Measure requests in flight and transfer time on a multi-block file at fixed RTT before and after bounded concurrency. |
 | `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
-| State is disposable and the format unstable, with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
+| History state is version 3 and disposable; it rejects v2 scratch state with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
 
 Parallel connections, encrypted folders, version archives, ownership, extended attributes and a web GUI are outside the proposed first replacement.
 
