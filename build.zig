@@ -1,6 +1,8 @@
 const std = @import("std");
+const Build = std.Build;
+const Optimize = std.lang.Optimize;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const options = .{ .target = target, .optimize = optimize };
@@ -44,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const testingx_dep = b.dependencyLazy("testingx", .{ .target = target }) catch return;
     const testingx_mod = testingx_dep.module("testingx");
     bep.addImport("testingx", testingx_mod);
-    const runner: std.Build.Step.Compile.TestRunner = .{
+    const runner: Build.Step.Compile.TestRunner = .{
         .path = testingx_dep.path("src/runner.zig"),
         .mode = .simple,
     };
@@ -87,17 +89,17 @@ pub fn build(b: *std.Build) void {
 }
 
 fn addPull(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-    bep: *std.Build.Module,
-    index: *std.Build.Module,
-    protobuf: *std.Build.Module,
-    cli: *std.Build.Module,
-    stdx: *std.Build.Module,
-    testingx: *std.Build.Module,
-    runner: std.Build.Step.Compile.TestRunner,
-    test_step: *std.Build.Step,
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: Optimize,
+    bep: *Build.Module,
+    index: *Build.Module,
+    protobuf: *Build.Module,
+    cli: *Build.Module,
+    stdx: *Build.Module,
+    testingx: *Build.Module,
+    runner: Build.Step.Compile.TestRunner,
+    test_step: *Build.Step,
 ) void {
     const options = .{ .target = target, .optimize = optimize };
     const tls = b.dependency("tls", options);
@@ -137,13 +139,13 @@ fn addPull(
 }
 
 fn addStoreCheck(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-    index: *std.Build.Module,
-    testingx: *std.Build.Module,
-    runner: std.Build.Step.Compile.TestRunner,
-    test_step: *std.Build.Step,
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: Optimize,
+    index: *Build.Module,
+    testingx: *Build.Module,
+    runner: Build.Step.Compile.TestRunner,
+    test_step: *Build.Step,
 ) void {
     const smoke = b.addTest(.{
         .name = "store-smoke",
@@ -170,16 +172,16 @@ fn addStoreCheck(
 }
 
 fn addIndex(
-    b: *std.Build,
-    optimize: std.lang.Optimize,
-    testingx: *std.Build.Module,
-    stdx: *std.Build.Module,
-    cli: *std.Build.Module,
-    runner: std.Build.Step.Compile.TestRunner,
-    test_step: *std.Build.Step,
+    b: *Build,
+    optimize: Optimize,
+    testingx: *Build.Module,
+    stdx: *Build.Module,
+    cli: *Build.Module,
+    runner: Build.Step.Compile.TestRunner,
+    test_step: *Build.Step,
 ) void {
     const sqlite = addSqliteModule(b, optimize);
-    const imports: []const std.Build.Module.Import = &.{
+    const imports: []const Build.Module.Import = &.{
         .{ .name = "testingx", .module = testingx },
         .{ .name = "stdx", .module = stdx },
         .{ .name = "cli", .module = cli },
@@ -228,11 +230,11 @@ fn addIndex(
 }
 
 fn addPeerCursor(
-    b: *std.Build,
-    optimize: std.lang.Optimize,
-    imports: []const std.Build.Module.Import,
-    runner: std.Build.Step.Compile.TestRunner,
-    test_step: *std.Build.Step,
+    b: *Build,
+    optimize: Optimize,
+    imports: []const Build.Module.Import,
+    runner: Build.Step.Compile.TestRunner,
+    test_step: *Build.Step,
 ) void {
     const peer_cursor = b.addTest(.{
         .name = "peer-cursor-test",
@@ -249,7 +251,7 @@ fn addPeerCursor(
     test_step.dependOn(&run_peer_cursor.step);
 }
 
-fn addSqliteModule(b: *std.Build, optimize: std.lang.Optimize) *std.Build.Module {
+fn addSqliteModule(b: *Build, optimize: Optimize) *Build.Module {
     // Zig 0.17 removed @cImport; translate the Nix-provided system header and
     // import the result as `sqlite`.
     const header = b.addWriteFiles().add("sqlite3.h", "#include <sqlite3.h>\n");

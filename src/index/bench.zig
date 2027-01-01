@@ -8,6 +8,7 @@
 //! directory.
 
 const std = @import("std");
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -1270,7 +1271,7 @@ fn checkpointIndex(
 }
 
 test "parseArgs selects engine and forwards testingx options" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const allocator = arena_state.allocator();
 
@@ -1295,7 +1296,7 @@ test "parseArgs selects engine and forwards testingx options" {
 }
 
 test "parseArgs rejects unknown, positional and invalid values" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const allocator = arena_state.allocator();
 
@@ -1333,7 +1334,7 @@ test "parseArgs rejects unknown, positional and invalid values" {
 }
 
 test "parseArgs accepts help and short bench values" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const allocator = arena_state.allocator();
 
@@ -1355,7 +1356,7 @@ test "parseArgs accepts help and short bench values" {
 }
 
 test "parseArgs accepts checkpoint with recover for both engines" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1383,7 +1384,7 @@ test "parseArgs accepts checkpoint with recover for both engines" {
 }
 
 test "parseArgs validates checkpoint mode and caps its paths" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

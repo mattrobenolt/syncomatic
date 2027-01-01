@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const ascii = std.ascii;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const path = Io.Dir.path;
 const Timestamp = Io.Timestamp;
@@ -722,7 +723,7 @@ fn syncDirectory(io: Io, dir: Io.Dir) !void {
 }
 
 test "conflict names are deterministic, stock-shaped, and bounded" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const loser: FileInfo = .{ .modified_s = 0, .modified_by = 42 };
     const first = try conflictName(arena.allocator(), "report.txt", loser, 0);
@@ -857,7 +858,7 @@ test "absent incoming saves a rename before scanning a user revert" {
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
     try writeTestFile(share.dir, "a", "old");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var history = try openTestHistory(allocator, state.dir, share.dir);
@@ -884,7 +885,7 @@ test "present incoming cancels a rename before scanning a user edit" {
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
     try writeTestFile(share.dir, "a", "old");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var history = try openTestHistory(allocator, state.dir, share.dir);
@@ -911,7 +912,7 @@ test "present removed saves a deletion before scanning a user recreate" {
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
     try writeTestFile(share.dir, "a", "old");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var history = try openTestHistory(allocator, state.dir, share.dir);
@@ -940,7 +941,7 @@ test "absent removed cancels a deletion before scanning a user delete" {
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
     try writeTestFile(share.dir, "a", "old");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var history = try openTestHistory(allocator, state.dir, share.dir);
@@ -974,7 +975,7 @@ test "case aliases are rejected before a local edit is persisted" {
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
     try writeTestFile(share.dir, "foo", "user");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var history = try openTestHistory(allocator, state.dir, share.dir);
@@ -1010,7 +1011,7 @@ test "case checks cover remote rows and generated conflict names" {
     );
     try validateCaseDistinct(&saved, &.{.{ .name = "Foo" }}, &.{.{ .name = "Foo" }});
 
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const loser: FileInfo = .{ .modified_s = 100, .modified_by = 42 };
@@ -1027,7 +1028,7 @@ test "an unseen remote tombstone gives a later local create causality" {
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const local_short = test_local_short;
     const peer_short = test_peer_short;
@@ -1066,7 +1067,7 @@ test "an identical deterministic conflict copy is bound without another transfer
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
     try share.dir.createDir(testing.io, ".stfolder", .default_dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const local_short = test_local_short;
@@ -1112,7 +1113,7 @@ test "an identical deterministic conflict copy is bound without another transfer
 }
 
 test "simulation bounds combined tombstones and final live bytes" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var rows: std.ArrayList(FileInfo) = .empty;

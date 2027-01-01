@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const maxInt = std.math.maxInt;
 const mem = std.mem;
@@ -238,7 +239,7 @@ test "filtered snapshot excludes one device and paths left invisible" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source: Index = .init(gpa);
@@ -296,7 +297,7 @@ test "overlay v2 round trips three fixed cursor slots" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var index: Index = .init(gpa);
@@ -361,7 +362,7 @@ test "overlay encodes net overrides without materializing inherited devices" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var index: Index = .init(gpa);
@@ -488,7 +489,7 @@ test "every overlay truncation and single-bit flip is rejected" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
@@ -534,7 +535,7 @@ test "overlay semantic bounds are checked with repaired checksums" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
@@ -586,7 +587,7 @@ test "overlay cursor corruption is rejected with repaired checksums" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
@@ -623,7 +624,7 @@ test "overlay rejects invalid headers, noncanonical revisions, and path disorder
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fixture = try writeCorruptionFixture(temporary.dir, gpa, arena);
@@ -714,7 +715,7 @@ test "raw delta path bytes force rebase only above 32 MiB" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const paths = try arena.alloc([long_path_size]u8, long_batch_size);
@@ -765,7 +766,7 @@ test "recovery rejects excess raw path bytes before the offending row" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const paths = try arena.alloc([long_path_size]u8, long_batch_size);

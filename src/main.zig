@@ -4,7 +4,12 @@ const testing = std.testing;
 const cli = @import("cli");
 const stdio = @import("stdx").stdio;
 
-const usage = "Sync-O-Matic\n\nUsage: syncomatic [-h | --help]\n";
+const usage =
+    \\ Sync-O-Matic
+    \\ 
+    \\ Usage: syncomatic [-h | --help]
+    \\
+;
 
 pub fn main(init: std.process.Init) u8 {
     var args: cli.Args = .init(init.minimal.args);

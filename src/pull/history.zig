@@ -9,6 +9,7 @@ const ArrayList = std.ArrayList;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const assert = std.debug.assert;
 const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -607,7 +608,7 @@ test "reopen preserves full objects, tombstones, and pending transitions" {
     defer share.cleanup();
     try makeShareMarker(share.dir);
 
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     const live = testFile("alpha.txt", 1);
@@ -689,7 +690,7 @@ test "open rejects device, folder, and share identity mismatches without resetti
     try makeShareMarker(share.dir);
     try makeShareMarker(other_share.dir);
 
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     {
@@ -756,7 +757,7 @@ test "open requires a real .stfolder directory before creating state" {
     defer state.cleanup();
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
@@ -794,7 +795,7 @@ test "load reports object corruption instead of resetting history" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     const file = testFile("payload.txt", 1);
@@ -853,7 +854,7 @@ test "prepare rejects oversized objects before creating a pending row" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
@@ -879,7 +880,7 @@ test "interrupted first open recovers through every initialization marker state"
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
@@ -939,7 +940,7 @@ test "missing identity never replaces active or nonempty initialization state" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
@@ -979,7 +980,7 @@ test "open rejects a same-path share directory replacement" {
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
     try root.dir.createDirPath(testing.io, "share/.stfolder");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
@@ -1029,7 +1030,7 @@ test "readObject rejects malformed, oversized, and inconsistent input" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     var history: History = try .open(
@@ -1087,7 +1088,7 @@ test "fresh open rejects and preserves interrupted transfer files" {
     var share = testing.tmpDir(.{ .access_sub_paths = true });
     defer share.cleanup();
     try makeShareMarker(share.dir);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     const names = [_][]const u8{ "incoming", "removed", "paused-block", "paused-rename" };

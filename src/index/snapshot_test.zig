@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -166,7 +167,7 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -212,7 +213,7 @@ test "version 2 snapshots are rejected without migration" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var file = try createSnapshot(temporary.dir, "snapshot");
@@ -292,7 +293,7 @@ test "front coding handles binary paths and checks previous prefix bounds" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var file = try createSnapshot(temporary.dir, "snapshot");
@@ -350,7 +351,7 @@ test "maximum shared prefix writes only the nonempty suffix" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var file = try createSnapshot(temporary.dir, "snapshot");
@@ -393,7 +394,7 @@ test "every truncation is rejected before a complete snapshot" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source = try createSnapshot(temporary.dir, "source");
@@ -422,7 +423,7 @@ test "every single-bit flip is rejected and endOffset never scans payload" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source = try createSnapshot(temporary.dir, "source");
@@ -461,7 +462,7 @@ test "semantic bounds are checked even when checksums are repaired" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source = try createSnapshot(temporary.dir, "source");
@@ -506,7 +507,7 @@ test "unreferenced and duplicate revisions are rejected with valid checksums" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source = try createSnapshot(temporary.dir, "source");
@@ -539,7 +540,7 @@ test "path order is checked independently of checksum validation" {
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var source = try createSnapshot(temporary.dir, "source");

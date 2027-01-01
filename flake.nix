@@ -20,7 +20,7 @@
       perSystem =
         { pkgs, config, ... }:
         let
-          lean4 = pkgs.lean4;
+          inherit (pkgs) lean4;
           leanFmt = pkgs.leanPackages.buildLakePackage {
             pname = "lean-fmt";
             version = "4.37.0";
