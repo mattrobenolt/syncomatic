@@ -216,7 +216,7 @@ The same 100k test at `2381360` with independent snapshots reached 681,032 KiB c
 
 #### Folder workspace and index allocation
 
-`watch_memory.Storage` charges live bytes for the index and pack maps. It delegates allocation, resize, remap and free to the process allocator. A failed request leaves the charge intact. Map growth and journal replay can reclaim old buffers immediately. The quota excludes child allocator overhead, transport buffers and the independent announcement snapshot.
+`watch_memory.Storage` charges live bytes for the index and pack maps. At `543022b` the process allocator handled every request. A failed request leaves the charge intact. Map growth and journal replay can reclaim old buffers immediately. The quota excludes child allocator overhead, transport buffers and the independent announcement snapshot.
 
 `watch_memory.Workspace` reserves one fixed buffer. The scratch allocator records its high-water mark even when the last allocation shrinks or the caller frees it. Index messages borrow space above the active reconciliation cursor. After synchronous acceptance the caller restores the previous object buffer and rewinds to that cursor. Only the durable maps and the independent snapshot survive a complete reset.
 
@@ -232,7 +232,25 @@ Linux arm64, fast, stock v2.2.0, one run per size. RSS and peak are client KiB a
 | 50,000 | 647,368 | 268,344 | 64,156 | 43,780 |
 | 100,000 | 1,114,864 | 507,892 | 124,256 | 93,260 |
 
-The 100k run took 448.42 s. Stock reached 107,332 KiB peak and 83,408 KiB quiet RSS. The local edit still cost 252,180,427 logical bytes through its echo. The 10k to 100k difference implies about 1,189 resident bytes per added path after the stock edit, versus 4,805 at peak. These slopes exclude a constant intercept, not a measured breakdown of process overhead. Profile full-width `FileInfo` arrays before the next limit increase.
+The 100k run took 448.42 s. Stock reached 107,332 KiB peak and 83,408 KiB quiet RSS. The local edit still cost 252,180,427 logical bytes through its echo. The 10k to 100k difference implies about 1,189 resident bytes per added path after the stock edit, versus 4,805 at peak. These slopes exclude a constant intercept, not a measured breakdown of process overhead.
+
+#### Compact rows and pooled index allocations
+
+`153e25b` moves optional platform data out of the 528-byte wire row. The internal row fits in 240 bytes. Both the pack and the network still use the full protobuf schema. Only present platform values need a separate allocation. Each outbound batch uses at most 1,001 wire rows on the stack.
+
+On Linux, `Storage` uses `stdx.heap.SizeClassPool` for requests up to 8 KiB with alignment up to eight bytes. Quotas below 64 MiB bypass the pool. The pool reserves a quarter of the quota, at most 128 MiB, on first use. The last pooled free releases the entire mapping. Other requests and pool failures fall back to the process allocator. Both paths charge requested bytes, not class sizes or unused capacity. Pooled blocks cannot change size in place because the original size selects the free list.
+
+The same 100k test isolated each change against `543022b`. Compact rows alone used 386,476 KiB peak and 116,104 KiB quiet. The pool alone used 478,920 KiB peak and 95,356 KiB quiet. The table shows both changes together under the same conditions as the split test.
+
+| Paths | Peak KiB | Quiet KiB | Restart quiet KiB |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 72,616 | 17,732 | 14,400 |
+| 50,000 | 195,496 | 46,680 | 43,644 |
+| 100,000 | 364,636 | 94,208 | 92,704 |
+
+The 10k to 100k slope is 870 bytes per path at rest and 3,323 at peak. The implied intercepts are 9 MiB and 39 MiB, not direct measurements. The 100k run took 463.43 s. Stock used 101,968 KiB quiet and 115,228 KiB peak. A single run does not establish a speed difference.
+
+The local edit and echo cost 252,071,255 logical read bytes. The stock edit cost 378,143,968 for 19 payload bytes. Before any limit increase, measure a bounded merge over verified index rows instead of full local and peer arrays. Preserve alias checks, pending intents and complete preflight before publication.
 
 ### Writer contract
 

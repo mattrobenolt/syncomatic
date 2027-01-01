@@ -1,8 +1,9 @@
 //! Bounded persistent allocations and a reusable transient workspace for watch.
 //!
-//! Storage is a single-owner quota adapter, not an arena: every operation is
-//! forwarded to its child and successful frees reclaim quota. Workspace owns
-//! one fixed buffer and must outlive its derived allocator and transient data.
+//! Storage is a single-owner quota adapter with a Linux small-block pool.
+//! Successful frees reclaim quota, and an empty pool returns its lazy backing.
+//! Workspace owns one fixed buffer and must outlive its derived allocator and
+//! transient data.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -15,19 +16,28 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
-const pages = @import("stdx").pages;
+const stdx = @import("stdx");
+const pages = stdx.pages;
+
+const SmallPool = stdx.heap.SizeClassPool(&.{ 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 });
+const small_pool_min_limit: usize = 64 * 1024 * 1024;
+const small_pool_backing_cap: usize = 128 * 1024 * 1024;
+const small_pool_max_request = SmallPool.sizes[SmallPool.sizes.len - 1];
 
 pub const Storage = struct {
     gpa: Allocator,
     limit: usize,
     live: usize,
+    // Null at init, after every last pooled free, and therefore before moves.
+    pool: ?SmallPool,
 
     pub fn init(gpa: Allocator, limit: usize) Storage {
-        return .{ .gpa = gpa, .limit = limit, .live = 0 };
+        return .{ .gpa = gpa, .limit = limit, .live = 0, .pool = null };
     }
 
     pub fn deinit(self: *Storage) void {
         assert(self.live == 0);
+        if (self.pool != null) self.reclaimPool();
         self.* = undefined;
     }
 
@@ -47,6 +57,32 @@ pub const Storage = struct {
         const self: *Storage = @ptrCast(@alignCast(ctx));
         assert(len > 0);
         if (!self.allows(0, len)) return null;
+        if (builtin.os.tag == .linux and
+            len <= small_pool_max_request and
+            alignment.compare(.lte, .@"8") and
+            self.limit >= small_pool_min_limit)
+        {
+            if (self.pool == null) {
+                const backing_len = @min(self.limit / 4, small_pool_backing_cap);
+                if (pages.allocator.rawAlloc(
+                    backing_len,
+                    .fromByteUnits(pageSize()),
+                    ret_addr,
+                )) |backing| {
+                    self.pool = .init(backing[0..backing_len]);
+                }
+            }
+            if (self.pool) |*pool| {
+                if (pool.create(len)) |memory| {
+                    if (alignment.check(@intFromPtr(memory.ptr))) {
+                        self.account(0, len);
+                        return memory.ptr;
+                    }
+                    pool.destroy(memory);
+                } else |_| {}
+                if (pool.live_bytes == 0) self.reclaimPool();
+            }
+        }
         const result = self.gpa.rawAlloc(len, alignment, ret_addr) orelse return null;
         self.account(0, len);
         return result;
@@ -61,6 +97,7 @@ pub const Storage = struct {
     ) bool {
         const self: *Storage = @ptrCast(@alignCast(ctx));
         assert(memory.len <= self.live);
+        if (self.ownsPoolPointer(memory.ptr)) return false;
         if (!self.allows(memory.len, new_len)) return false;
         if (!self.gpa.rawResize(memory, alignment, new_len, ret_addr)) return false;
         self.account(memory.len, new_len);
@@ -76,6 +113,7 @@ pub const Storage = struct {
     ) ?[*]u8 {
         const self: *Storage = @ptrCast(@alignCast(ctx));
         assert(memory.len <= self.live);
+        if (self.ownsPoolPointer(memory.ptr)) return null;
         if (!self.allows(memory.len, new_len)) return null;
         const result = self.gpa.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         self.account(memory.len, new_len);
@@ -85,8 +123,32 @@ pub const Storage = struct {
     fn rawFree(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {
         const self: *Storage = @ptrCast(@alignCast(ctx));
         assert(memory.len <= self.live);
+        if (self.ownsPoolPointer(memory.ptr)) {
+            self.pool.?.destroy(memory);
+            self.live -= memory.len;
+            if (self.pool.?.live_bytes == 0) self.reclaimPool();
+            return;
+        }
         self.gpa.rawFree(memory, alignment, ret_addr);
         self.live -= memory.len;
+    }
+
+    fn ownsPoolPointer(self: *const Storage, ptr: [*]u8) bool {
+        if (self.pool == null) return false;
+        const backing = self.pool.?.backing;
+        const start = @intFromPtr(backing.ptr);
+        const address = @intFromPtr(ptr);
+        return address >= start and address - start < backing.len;
+    }
+
+    fn reclaimPool(self: *Storage) void {
+        assert(self.pool.?.live_bytes == 0);
+        const backing = self.pool.?.backing;
+        self.pool.?.deinit();
+        self.pool = null;
+        if (builtin.os.tag == .linux) {
+            pages.unreserve(backing);
+        } else unreachable;
     }
 
     fn allows(self: *const Storage, old_len: usize, new_len: usize) bool {
@@ -292,6 +354,97 @@ test "Storage enforces its limit and accounts for every allocator operation" {
         try expectStorageAccounting(&storage, &child, 20);
     }
     try expectStorageAccounting(&storage, &child, 0);
+}
+
+test "Storage small pool reclaims backing and crosses allocation tiers" {
+    var child: testing.FailingAllocator = .init(testing.allocator, .{});
+    var storage: Storage = .init(child.allocator(), small_pool_min_limit);
+    defer storage.deinit();
+    const allocator = storage.allocator();
+
+    if (builtin.os.tag != .linux) {
+        const memory = try allocator.alloc(u8, 32);
+        defer allocator.free(memory);
+        try testing.expect(storage.pool == null);
+        try testing.expectEqual(@as(usize, 32), child.allocated_bytes);
+        return;
+    }
+
+    {
+        var memory = try allocator.alignedAlloc(u8, .@"8", 32);
+        defer allocator.free(memory);
+        @memset(memory, 0x5a);
+        try testing.expect(storage.pool != null);
+        try testing.expect(storage.ownsPoolPointer(memory.ptr));
+        try testing.expectEqual(@as(usize, 0), child.allocated_bytes);
+        try testing.expectEqual(small_pool_min_limit / 4, storage.pool.?.backing.len);
+        try testing.expectEqual(@as(usize, 32), storage.live);
+
+        try testing.expect(!allocator.resize(memory, 64));
+        try testing.expect(allocator.remap(memory, 64) == null);
+        memory = try allocator.realloc(memory, 64);
+        try testing.expect(storage.ownsPoolPointer(memory.ptr));
+        try testing.expectEqual(@as(usize, 64), storage.live);
+        try testing.expect(mem.allEqual(u8, memory[0..32], 0x5a));
+        @memset(memory, 0x6b);
+
+        memory = try allocator.realloc(memory, small_pool_max_request + 1);
+        try testing.expect(!storage.ownsPoolPointer(memory.ptr));
+        try testing.expect(storage.pool == null);
+        try testing.expectEqual(small_pool_max_request + 1, storage.live);
+        try testing.expect(mem.allEqual(u8, memory[0..64], 0x6b));
+        try testing.expectEqual(memory.len, child.allocated_bytes - child.freed_bytes);
+    }
+    try testing.expectEqual(@as(usize, 0), storage.live);
+    try testing.expect(storage.pool == null);
+
+    {
+        var memory = try allocator.alignedAlloc(u8, .@"16", 32);
+        defer allocator.free(memory);
+        try testing.expect(storage.pool == null);
+        try testing.expect(!storage.ownsPoolPointer(memory.ptr));
+        try testing.expectEqual(@as(usize, 32), storage.live);
+
+        memory = try allocator.realloc(memory, 64);
+        try testing.expect(storage.pool == null);
+        try testing.expect(!storage.ownsPoolPointer(memory.ptr));
+        try testing.expectEqual(@as(usize, 64), storage.live);
+    }
+    try testing.expectEqual(@as(usize, 0), storage.live);
+}
+
+test "Storage small pool exhaustion falls back to the child" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var child: testing.FailingAllocator = .init(testing.allocator, .{});
+    var storage: Storage = .init(child.allocator(), small_pool_min_limit);
+    defer storage.deinit();
+    const allocator = storage.allocator();
+    var saw_pool = false;
+    var saw_fallback = false;
+
+    {
+        var blocks: [small_pool_min_limit / 4 / small_pool_max_request][]u8 = undefined;
+        var count: usize = 0;
+        defer {
+            for (blocks[0..count]) |memory| allocator.free(memory);
+        }
+        while (!saw_fallback and count < blocks.len) {
+            const memory = try allocator.alloc(u8, small_pool_max_request);
+            blocks[count] = memory;
+            count += 1;
+            if (storage.ownsPoolPointer(memory.ptr)) {
+                saw_pool = true;
+            } else {
+                saw_fallback = true;
+            }
+        }
+        try testing.expect(saw_pool);
+        try testing.expect(saw_fallback);
+        try testing.expectEqual(count * small_pool_max_request, storage.live);
+        try testing.expectEqual(small_pool_max_request, child.allocated_bytes - child.freed_bytes);
+    }
+    try testing.expectEqual(@as(usize, 0), storage.live);
+    try testing.expect(storage.pool == null);
 }
 
 test "Workspace rewind preserves its watermark and trim retains page neighbors" {

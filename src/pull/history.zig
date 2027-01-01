@@ -802,7 +802,9 @@ fn checkStorageAllocationUnwind(gpa: Allocator) !void {
 
     var work: watch_memory.Workspace = try .init(testing.allocator, 2 * 1024 * 1024);
     defer work.deinit(testing.allocator);
-    var storage: watch_memory.Storage = .init(gpa, pass_bytes);
+    // Stay below the 64 MiB threshold where Storage pools small allocations on
+    // Linux; pooled requests would bypass the injected failure allocator.
+    var storage: watch_memory.Storage = .init(gpa, 16 * 1024 * 1024);
     defer storage.deinit();
     var history: History = try .openWithStorage(
         storage.allocator(),
