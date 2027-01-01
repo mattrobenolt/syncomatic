@@ -62,7 +62,9 @@ pub const History = struct {
         device: u8,
         limit: u32,
         limit_error: anyerror,
-        files: ArrayList(FileInfo) = .empty,
+        files: []FileInfo,
+        filled: u32 = 0,
+        window: pack_mod.Window = .empty,
         failure: ?anyerror = null,
 
         fn callback(
@@ -74,18 +76,42 @@ pub const History = struct {
             const self: *ScanContext = @ptrCast(@alignCast(opaque_context));
             if (device != self.device) return;
             if (self.failure != null) return;
-            if (self.files.items.len >= self.limit) {
+            if (self.filled >= self.limit) {
                 self.failure = self.limit_error;
                 return;
             }
 
-            const file = self.history.readObject(path, entry) catch |err| {
+            const file = self.history.readObjectWindowed(
+                path,
+                entry,
+                &self.window,
+            ) catch |err| {
                 self.failure = err;
                 return;
             };
-            self.files.append(self.history.arena, file) catch |err| {
-                self.failure = err;
-            };
+            const index_value: usize = @intCast(self.filled);
+            assert(index_value < self.files.len);
+            self.files[index_value] = file;
+            self.filled += 1;
+        }
+    };
+
+    const ScanCountContext = struct {
+        device: u8,
+        limit: u32,
+        count: u32 = 0,
+
+        fn callback(
+            opaque_context: *anyopaque,
+            path: []const u8,
+            device: u8,
+            entry: *const index.Entry,
+        ) void {
+            _ = path;
+            _ = entry;
+            const self: *ScanCountContext = @ptrCast(@alignCast(opaque_context));
+            if (device != self.device) return;
+            if (self.count < self.limit) self.count += 1;
         }
     };
 
@@ -231,18 +257,38 @@ pub const History = struct {
         limit: u32,
         limit_error: anyerror,
     ) ![]FileInfo {
+        const capacity = self.scanCapacity(device, limit);
+        const capacity_size: usize = @intCast(capacity);
+        const files: []FileInfo = if (capacity == 0)
+            &.{}
+        else
+            try self.arena.alloc(FileInfo, capacity_size);
         var context: ScanContext = .{
             .history = self,
             .device = device,
             .limit = limit,
             .limit_error = limit_error,
+            .files = files,
         };
         self.store.view().scan("", .{
             .context = &context,
             .callback = ScanContext.callback,
         });
         if (context.failure) |err| return err;
-        return context.files.toOwnedSlice(self.arena);
+        const length: usize = @intCast(context.filled);
+        return files[0..length];
+    }
+
+    fn scanCapacity(self: *const History, device: u8, limit: u32) u32 {
+        // Pending permits one row, so its capacity is known without counting.
+        if (limit <= 1) return limit;
+        // Count first so the returned arena slice is exact and never copied.
+        var context: ScanCountContext = .{ .device = device, .limit = limit };
+        self.store.view().scan("", .{
+            .context = &context,
+            .callback = ScanCountContext.callback,
+        });
+        return context.count;
     }
 
     fn pendingStatus(self: *const History, name: []const u8) PendingStatus {
@@ -268,7 +314,7 @@ pub const History = struct {
         const encoded_size = pb.encodedSize(FileInfo, file, options);
         if (encoded_size > object_size_max) return error.ObjectTooLarge;
 
-        const bytes = try self.arena.alloc(u8, encoded_size);
+        const bytes = try self.encodeBytes(encoded_size);
         var writer: Io.Writer = .fixed(bytes);
         try pb.encode(FileInfo, file, options, &writer);
         assert(writer.buffered().len == bytes.len);
@@ -293,11 +339,23 @@ pub const History = struct {
         path: []const u8,
         entry: *const index.Entry,
     ) !FileInfo {
-        if (self.object_scratch == null) {
-            self.object_scratch = try self.arena.alloc(u8, object_scratch_size);
-        }
-        // The pack verifies the payload SHA-256 against the index digest.
-        const bytes = try self.pack.read(entry.revision.block_hash, self.object_scratch.?);
+        var window: pack_mod.Window = .empty;
+        return self.readObjectWindowed(path, entry, &window);
+    }
+
+    fn readObjectWindowed(
+        self: *History,
+        path: []const u8,
+        entry: *const index.Entry,
+        window: *pack_mod.Window,
+    ) !FileInfo {
+        const scratch = try self.objectScratch();
+        // The pack verifies the payload SHA-256 against the index digest every time.
+        const bytes = try self.pack.readWindow(
+            entry.revision.block_hash,
+            scratch,
+            window,
+        );
 
         // Reuse the encoded-object buffer across rows, so decoded strings and bytes must be copied.
         var reader: Io.Reader = .fixed(bytes);
@@ -307,6 +365,21 @@ pub const History = struct {
         const sequence = try validateFile(file);
         if (sequence != entry.sequence) return error.SequenceMismatch;
         return file;
+    }
+
+    fn encodeBytes(self: *History, size: usize) ![]u8 {
+        assert(size <= object_scratch_size);
+        const scratch = self.objectScratch() catch |err| switch (err) {
+            error.OutOfMemory => return self.arena.alloc(u8, size),
+        };
+        return scratch[0..size];
+    }
+
+    fn objectScratch(self: *History) ![]u8 {
+        if (self.object_scratch == null) {
+            self.object_scratch = try self.arena.alloc(u8, object_scratch_size);
+        }
+        return self.object_scratch.?;
     }
 };
 
@@ -1306,6 +1379,91 @@ test "load reports object corruption instead of resetting history" {
     const files = try history.load();
     try testing.expectEqual(@as(usize, 1), files.len);
     try testing.expectEqualStrings("payload.txt", files[0].name);
+}
+
+test "scan verifies payloads again after a successful scan" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const first = testFile("alpha.txt", 1);
+    const second = testFile("bravo.txt", 2);
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    try history.save(first);
+    try history.save(second);
+    try testing.expectEqual(@as(usize, 2), (try history.load()).len);
+
+    const first_size: u64 = @intCast(pb.encodedSize(
+        FileInfo,
+        first,
+        .{ .write_defaults = false },
+    ));
+    const second_payload = pack_test_header_size + first_size + pack_test_header_size;
+    const original = try readPackByte(state.dir, second_payload);
+    var flipped = original;
+    flipped[0] ^= 1;
+    try writePackByte(state.dir, second_payload, flipped);
+    try testing.expectError(error.ObjectHashMismatch, history.load());
+    try writePackByte(state.dir, second_payload, original);
+    const files = try history.load();
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("bravo.txt", files[1].name);
+}
+
+test "scan verifies out-of-order digests" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    try history.save(testFile("zulu.txt", 1));
+    try history.save(testFile("alpha.txt", 2));
+    try history.save(testFile("middle.txt", 3));
+    try history.save(testFile("alpha.txt", 4));
+
+    for (0..2) |_| {
+        const files = try history.load();
+        try testing.expectEqual(@as(usize, 3), files.len);
+        try testing.expectEqualStrings("alpha.txt", files[0].name);
+        try testing.expectEqual(@as(i64, 4), files[0].sequence);
+        try testing.expectEqualStrings("middle.txt", files[1].name);
+        try testing.expectEqual(@as(i64, 3), files[1].sequence);
+        try testing.expectEqualStrings("zulu.txt", files[2].name);
+        try testing.expectEqual(@as(i64, 1), files[2].sequence);
+    }
+
+    try history.prepare(testFile("pending.txt", 5));
+    const pending = (try history.pending()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("pending.txt", pending.name);
+    try history.cancel("pending.txt");
 }
 
 test "prepare rejects oversized objects before creating a pending row" {

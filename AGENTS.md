@@ -42,6 +42,7 @@ Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do 
 - `just run --help` runs the CLI.
 - `just test` runs the Zig unit tests with `testingx`, including the pull client tests. `zig build pull-test` runs only the pull client tests. `just test-go` runs the Go tests in `tools/bepref`. The interop tests skip unless `SYNCOMATIC_PULL` is set.
 - `zig build pull` builds `zig-out/bin/syncomatic-pull`. `just interop` builds it, then runs disposable stock Syncthing v2.2.0 and Go peer interop tests. It covers sandbox sync, nested `TestTree` and Linux watch tests. Stock `syncthing` must be on `PATH`. `SYNCOMATIC_SCALE=1` enables scale tests. `SYNCOMATIC_SOAK_ROUNDS=N` enables `TestWatchSoak` with a matching Go timeout. `SYNCOMATIC_SEED` overrides seeded sandbox and soak seeds.
+- `zig build pull-scale -Doptimize=fast` builds the experimental Linux `syncomatic-pull-scale` for `TestWatchHundredK`. Use `SYNCOMATIC_100K=1`, `SYNCOMATIC_PULL` and a 26-minute Go timeout. Use disposable watch state only. The normal client still limits each sandbox to 4096 paths.
 - `just lean-build` builds the Lean model in `proofs/`; `just lean-lint` checks Lean formatting and Lake's builtin linter there.
 - `just fmt` formats Zig, Go and Lean sources.
 - `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`, and checks Lean formatting and lints.

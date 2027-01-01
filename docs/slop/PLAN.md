@@ -154,6 +154,45 @@ SYNCOMATIC_CHURN=1 SYNCOMATIC_PULL=/absolute/path/to/binary \
   go test -v -count=1 -run '^TestWatchWorktreeChurn$' ./interop
 ```
 
+The buffered pack reader trades more logical bytes for fewer read calls. It verifies each payload even on a window hit. Exact row reservations reduce unused arena space. The pack format and recovery checks stay the same.
+
+One repeat of the churn fixture against `124b111` gave these client results:
+
+| Round | `syscr` before → after | `rchar` before → after | Elapsed ms before → after |
+| --- | ---: | ---: | ---: |
+| Delete and edit | 23,895 → 13,192 | 2,190,576 → 3,515,417 | 8578 → 8543 |
+| Single edit | 15,042 → 6,302 | 1,399,473 → 1,805,217 | 8298 → 8292 |
+
+Five quiet ticks took 20 reads and 1,240 logical bytes. The client peak fell from 35,936 to 25,968 KiB in the idle test.
+
+### Experimental Linux metadata scale
+
+The separate `pull-scale` build permits 102,400 tracked paths and 524,288 pack records. Watch mode reserves two 1 GiB pass arenas. The 32 MiB live content limit and 256 MiB pack limit still apply. Ordinary builds retain the 4096-path limit. Use fresh disposable state for each build. One-shot modes still use a 128 MiB arena and do not target this scale.
+
+```sh
+zig build pull-scale -Doptimize=fast
+cd tools/bepref
+SYNCOMATIC_100K=1 SYNCOMATIC_PULL="$PWD/../../zig-out/bin/syncomatic-pull-scale" \
+  go test -v -count=1 -timeout=26m -run '^TestWatchHundredK$' ./interop
+```
+
+The fixture contains 992 directories and 99,008 files. Only 990 files carry data, all with the same eight bytes. This tests metadata, not representative worktree contents or block throughput. Stock can reuse identical files. Each client block request still searches advertised names linearly. Index those names before a distinct-content benchmark.
+
+One Linux arm64 run against stock v2.2.0 took 417.77 s. The first column measures time until the harness observed stock REST readiness. For the stock edit, the harness first waits for a client traffic tick. The second column includes two quiet ticks and exact checks of both trees. Initial time includes startup. Neither column measures isolated network latency.
+
+| Stage | REST ready | Verified | Client `rchar` | Client `syscr` | Rows sent / received |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial | 379.073 s | 383.181 s | 10,275,580,164 | 5,790,364 | 100,000 / 100,000 |
+| Local edit | 4.001 s | 10.602 s | 252,129,097 | 205,228 | 1 / 1 |
+| Stock edit | 3.531 s | 9.847 s | 378,206,159 | 407,848 | 1 / 1 |
+| Client restart | 4.320 s | 9.875 s | 330,017,483 | 406,692 | 0 / 0 |
+
+Both edits used the original connection. The stock edit requested 19 bytes. Restart requested none. Client peak RSS reached 1,114,864 KiB against 114,872 KiB for stock. The two processes did different work. An earlier scratch build with larger arenas reached 2,017,636 KiB through the local edit. This is not a controlled comparison of allocator changes alone.
+
+The local edit took 126,063,693 logical bytes before stock REST readiness and almost as many again for the echo. Profile the repeated pack and index reads before any increase to the ordinary limit. Retain digest checks and full observation before remote publication. The 100k fixture does not cover bulk deletes, conflicts or a stock-originated initial tree.
+
+### Writer contract
+
 External local edits are allowed between reconciliation passes only under `STATE_DIR/edit.lock`. The client creates this file after its first `History.open`. A writer opens the existing file and holds an exclusive advisory flock across local edits and forced stock scan. The client holds the same lock across generation check, offline scan, reconciliation and incoming transfers. Between passes it serves requests without the lock. It may also serve while waiting for `edit.lock` and interleaved during block transfer. Concurrent uncooperative writers are unsupported. The watch harness edits under the lock and forces stock scans through loopback REST. Watch shares the sandbox limits and assumptions below. macOS sandbox coverage is TODO.
 
 Share and state directories must exist, be absolute, share a filesystem and not overlap. `STATE_DIR` must be private and initially empty. Use disposable directories, fresh `syncthing generate` identities and a `.stfolder` directory in the share. Never use a live share or production key. Do not edit share files during a one-shot round. Shares, state and identities persist between rounds and restarts. Tests cover process crashes, not power loss.
@@ -185,7 +224,7 @@ Watch tests edit shares under `edit.lock` and force stock scans through loopback
 
 Zig tests compare scoped refresh against full-snapshot oracles on disposable trees, exercise monitor hint and fallback cases, and cover scoped reconcile restrictions.
 
-`SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`. `SYNCOMATIC_IDLE=1` and `SYNCOMATIC_CHURN=1` opt into `TestWatchIdleCost` and `TestWatchWorktreeChurn`, the idle and churn fixtures above. `SYNCOMATIC_HISTORY_MEASURE=1` enables `TestOfflineHistoryFootprint`. The 4096-path packed-history result and reproduction are in the [storage decision](STORAGE.md), and a 100k-tree comparison remains a future goal.
+`SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`. `SYNCOMATIC_IDLE=1` and `SYNCOMATIC_CHURN=1` opt into `TestWatchIdleCost` and `TestWatchWorktreeChurn`, the idle and churn fixtures above. `SYNCOMATIC_HISTORY_MEASURE=1` enables `TestOfflineHistoryFootprint`. The 4096-path packed-history result and reproduction are in the [storage decision](STORAGE.md), and `TestWatchHundredK` covers the separate metadata fixture above.
 
 `TestSyncMultiBatch` covers multi-batch sync, sparse edits and deletes, then an unchanged restart. The unchanged restart requires zero payload bytes and exact trees. `SYNCOMATIC_SCALE=1` expands it and enables `TestWatchRemoteSubtreeDeleteScale`. `TestWatchSoak` repeats seeded create, update, delete and rename rounds over 4096 paths. It requires `SYNCOMATIC_SOAK_ROUNDS=N`. Its internal timeout is 8 minutes plus 1 minute per round. Set the Go timeout above that.
 

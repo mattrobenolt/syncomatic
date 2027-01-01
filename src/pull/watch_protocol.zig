@@ -5,7 +5,6 @@
 //! unknown rows are filtered only when a reconciliation loads the mirror.
 
 const std = @import("std");
-const ArrayList = std.ArrayList;
 const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const math = std.math;
@@ -153,11 +152,12 @@ pub fn accept(
 
 /// Load the complete durable remote view and exclude non-authoritative rows.
 pub fn effective(h: *History) ![]FileInfo {
-    const stored = try mirror.load(h);
-    var files: ArrayList(FileInfo) = .empty;
-    try files.ensureTotalCapacity(h.arena, stored.len);
+    // The scan slot allocates fresh storage, so compact the accepted rows in
+    // place instead of copying a second pass-wide FileInfo array.
+    const files = try mirror.load(h);
+    var count: usize = 0;
     var live_bytes: u64 = 0;
-    for (stored) |file| {
+    for (files) |file| {
         if (sync_session.unknownRemote(file)) continue;
         try sync_session.validateRemoteFile(file);
         if (!file.deleted and file.type == .FILE_INFO_TYPE_FILE) {
@@ -167,9 +167,10 @@ pub fn effective(h: *History) ![]FileInfo {
             };
             if (live_bytes > sync_session.max_tree_bytes) return error.TreeTooLarge;
         }
-        files.appendAssumeCapacity(file);
+        files[count] = file;
+        count += 1;
     }
-    return files.toOwnedSlice(h.arena);
+    return files[0..count];
 }
 
 /// Send only previously unannounced rows and advance after a complete write.

@@ -2,6 +2,26 @@ const std = @import("std");
 const Build = std.Build;
 const Optimize = std.lang.Optimize;
 
+// Pull builds share one source; generated options set the bounds so the normal
+// sandbox and experimental Linux scale clients stay separate binaries.
+const PullLimits = struct {
+    max_files: u32,
+    pass_bytes: u32,
+    max_pack_records: usize,
+};
+
+const pull_limits: PullLimits = .{
+    .max_files = 4096,
+    .pass_bytes = 128 * 1024 * 1024,
+    .max_pack_records = 32768,
+};
+
+const pull_scale_limits: PullLimits = .{
+    .max_files = 102400,
+    .pass_bytes = 1024 * 1024 * 1024,
+    .max_pack_records = 524288,
+};
+
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -111,29 +131,26 @@ fn addPull(
     const tls = b.dependency("tls", options);
     const compress = b.dependency("compress", options).module("compress");
     const text = b.dependency("text", options).module("text");
-    const pull = b.createModule(.{
-        .root_source_file = b.path("src/pull/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "bep", .module = bep },
-            .{ .name = "index", .module = index },
-            .{ .name = "protobuf", .module = protobuf },
-            .{ .name = "cli", .module = cli },
-            .{ .name = "stdx", .module = stdx },
-            .{ .name = "testingx", .module = testingx },
-            .{ .name = "text", .module = text },
-            .{ .name = "compress", .module = compress },
-            .{ .name = "tls", .module = tls.module("tls") },
-            .{ .name = "tls_std", .module = tls.module("tls_std") },
-        },
-    });
-    const executable = b.addExecutable(.{
-        .name = "syncomatic-pull",
-        .root_module = pull,
-    });
-    const install = b.addInstallArtifact(executable, .{});
-    b.step("pull", "Build the standalone BEP pull client").dependOn(&install.step);
+    const imports: []const Build.Module.Import = &.{
+        .{ .name = "bep", .module = bep },
+        .{ .name = "index", .module = index },
+        .{ .name = "protobuf", .module = protobuf },
+        .{ .name = "cli", .module = cli },
+        .{ .name = "stdx", .module = stdx },
+        .{ .name = "testingx", .module = testingx },
+        .{ .name = "text", .module = text },
+        .{ .name = "compress", .module = compress },
+        .{ .name = "tls", .module = tls.module("tls") },
+        .{ .name = "tls_std", .module = tls.module("tls_std") },
+    };
+    const pull = addPullModule(b, target, optimize, imports, pull_limits);
+    addPullExecutable(
+        b,
+        pull,
+        "syncomatic-pull",
+        "pull",
+        "Build the standalone BEP pull client",
+    );
 
     const tests = b.addTest(.{
         .name = "pull-test",
@@ -144,6 +161,53 @@ fn addPull(
     run_tests.addPassthruArgs();
     test_step.dependOn(&run_tests.step);
     b.step("pull-test", "Run only the pull client tests").dependOn(&run_tests.step);
+
+    if (target.result.os.tag == .linux) {
+        const scale = addPullModule(b, target, optimize, imports, pull_scale_limits);
+        addPullExecutable(
+            b,
+            scale,
+            "syncomatic-pull-scale",
+            "pull-scale",
+            "Build the experimental Linux 100k-path watch client",
+        );
+    }
+}
+
+fn addPullModule(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: Optimize,
+    imports: []const Build.Module.Import,
+    limits: PullLimits,
+) *Build.Module {
+    const pull = b.createModule(.{
+        .root_source_file = b.path("src/pull/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    });
+    const options = b.addOptions();
+    options.addOption(u32, "max_files", limits.max_files);
+    options.addOption(u32, "pass_bytes", limits.pass_bytes);
+    options.addOption(usize, "max_pack_records", limits.max_pack_records);
+    pull.addOptions("pull_options", options);
+    return pull;
+}
+
+fn addPullExecutable(
+    b: *Build,
+    root_module: *Build.Module,
+    name: []const u8,
+    step_name: []const u8,
+    description: []const u8,
+) void {
+    const executable = b.addExecutable(.{
+        .name = name,
+        .root_module = root_module,
+    });
+    const install = b.addInstallArtifact(executable, .{});
+    b.step(step_name, description).dependOn(&install.step);
 }
 
 fn addStoreCheck(

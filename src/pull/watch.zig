@@ -42,6 +42,7 @@ const History = history_mod.History;
 const idle = @import("idle.zig");
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
+const pass_bytes = @import("limits.zig").pass_bytes;
 const mirror = @import("mirror.zig");
 const monitor_mod = @import("monitor.zig");
 const Plan = monitor_mod.Plan;
@@ -52,7 +53,6 @@ const sync_session = @import("sync_session.zig");
 const watch_protocol = @import("watch_protocol.zig");
 const wire = @import("wire.zig");
 
-const pass_memory_size: u32 = 128 * 1024 * 1024;
 const message_memory_size: u32 = 48 * 1024 * 1024;
 const receive_poll_ms: u32 = 1000;
 const dirty_pass_delay_ms: u32 = 1000;
@@ -97,7 +97,7 @@ const PassArena = struct {
     const Ownership = enum { owned, borrowed };
 
     fn init(gpa: Allocator) !PassArena {
-        const storage = try gpa.alloc(u8, pass_memory_size);
+        const storage = try gpa.alloc(u8, pass_bytes);
         return .{ .storage = storage, .fixed = .init(storage), .ownership = .owned };
     }
 

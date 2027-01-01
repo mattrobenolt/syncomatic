@@ -101,7 +101,7 @@ pub fn refresh(
     try loadBaseline(&scanner, baseline, &prefix_set);
     for (prefixes) |prefix| try refreshPrefix(&scanner, dir, prefix);
     try scanner.validateParents();
-    const result = try scanner.files.toOwnedSlice(arena);
+    const result = scanner.files.items;
     mem.sort(FileInfo, result, {}, fileNameLessThan);
     return result;
 }
@@ -112,6 +112,7 @@ fn buildPrefixSet(
 ) !StringHashMap(void) {
     var prefix_set: StringHashMap(void) = .init(arena);
     errdefer prefix_set.deinit();
+    try prefix_set.ensureTotalCapacity(@intCast(prefixes.len));
     for (prefixes) |prefix| {
         try validateName(prefix);
         const entry = try prefix_set.getOrPut(prefix);
@@ -135,6 +136,10 @@ fn loadBaseline(
     const arena = scanner.arena;
     var baseline_rows: StringHashMap(?FileInfoType) = .init(arena);
     defer baseline_rows.deinit();
+    try baseline_rows.ensureTotalCapacity(@intCast(@min(
+        baseline.len,
+        @as(usize, max_files),
+    )));
     for (baseline) |file| {
         validate(file) catch return error.FullScanRequired;
         if (scanner.rules.matches(file.name)) return error.FullScanRequired;
@@ -290,11 +295,13 @@ const Scanner = struct {
         var aliases: StringHashMap([]const u8) = .init(arena);
         errdefer aliases.deinit();
         try aliases.ensureTotalCapacity(max_files);
+        var files: ArrayList(FileInfo) = .empty;
+        try files.ensureTotalCapacityPrecise(arena, max_files);
         return .{
             .arena = arena,
             .io = io,
             .rules = rules,
-            .files = .empty,
+            .files = files,
             .live_index = live_index,
             .aliases = aliases,
             .total_size = 0,
@@ -324,7 +331,7 @@ const Scanner = struct {
             if (size > max_tree_size - self.total_size) return error.TreeTooLarge;
             self.total_size += size;
         }
-        try self.files.append(self.arena, file);
+        self.files.appendAssumeCapacity(file);
     }
 
     fn validateParents(self: *const Scanner) !void {
@@ -402,7 +409,7 @@ fn scanTree(
     scanner.frames[0] = .init(dir, "", 0, false);
     scanner.frame_count = 1;
     try scanner.runFrames();
-    const result = try scanner.files.toOwnedSlice(arena);
+    const result = scanner.files.items;
     mem.sort(FileInfo, result, {}, fileNameLessThan);
     return result;
 }

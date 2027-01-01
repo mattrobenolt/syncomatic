@@ -175,6 +175,7 @@ const Engine = struct {
         defer saved_index.deinit();
         try saved_index.ensureTotalCapacity(@intCast(saved.len));
         try self.rows_index.ensureTotalCapacity(@intCast(saved.len));
+        try self.rows.ensureTotalCapacityPrecise(self.arena, saved.len);
         for (saved, 0..) |file, saved_position| {
             try validateSaved(file);
             const saved_entry = try saved_index.getOrPut(file.name);
@@ -206,6 +207,7 @@ const Engine = struct {
         if (self.remote.len > max_files) return error.TooManyFiles;
         var active: std.ArrayList(FileInfo) = .empty;
         try self.remote_index.ensureTotalCapacity(@intCast(self.remote.len));
+        try active.ensureTotalCapacityPrecise(self.arena, self.remote.len);
         for (self.remote) |input| {
             if (input.deleted) {
                 var residual = input;
@@ -219,9 +221,9 @@ const Engine = struct {
             const remote_entry = try self.remote_index.getOrPut(file.name);
             if (remote_entry.found_existing) return error.DuplicateRemoteName;
             remote_entry.value_ptr.* = active.items.len;
-            try active.append(self.arena, file);
+            active.appendAssumeCapacity(file);
         }
-        self.remote = try active.toOwnedSlice(self.arena);
+        self.remote = active.items;
     }
 
     fn scanLocal(self: *Engine, provided: ?[]const FileInfo) !void {
@@ -233,18 +235,28 @@ const Engine = struct {
         try tree_plan.validateAliases(self.arena, self.rows.items, observed, self.remote);
         // A complete, valid live topology must precede every derived absence.
         _ = try tree_plan.order(self.arena, &.{}, &.{}, observed);
-        var observed_index = try indexRows(self.arena, observed);
+        var observed_index = try indexRows(self.arena, observed, observed.len);
         defer observed_index.deinit();
+        var matched: usize = 0;
         for (self.rows.items) |*old| {
-            const current = if (observed_index.get(old.name)) |position|
-                observed[position]
-            else
-                null;
+            const position = observed_index.get(old.name);
+            if (position != null) matched += 1;
+            const current = if (position) |found| observed[found] else null;
             const changed = try self.localChange(old.*, current);
             if (changed) |file| {
                 try self.local_changes.append(self.arena, file);
                 old.* = file;
             }
+        }
+        const fresh = observed.len - matched;
+        if (self.rows.items.len == 0) {
+            try self.local_changes.ensureTotalCapacityPrecise(self.arena, observed.len);
+        }
+        if (fresh > 0) {
+            const limit: usize = max_files - self.ignored_count;
+            const target = @min(self.rows.items.len + fresh, limit);
+            try self.rows.ensureTotalCapacityPrecise(self.arena, target);
+            try self.rows_index.ensureTotalCapacity(@intCast(target));
         }
         for (observed) |file| {
             try scan.validate(file);
@@ -318,9 +330,26 @@ const Engine = struct {
     }
 
     fn preflight(self: *Engine) !void {
+        var additions: usize = 0;
+        for (self.remote, self.actions) |remote, action| {
+            if (!self.rows_index.contains(remote.name)) additions += 1;
+            switch (action) {
+                .conflict_local, .conflict_remote => additions += 1,
+                else => {},
+            }
+        }
+        const simulated_capacity = @min(
+            self.rows.items.len + additions,
+            @as(usize, max_files),
+        );
         var simulated: std.ArrayList(FileInfo) = .empty;
-        try simulated.appendSlice(self.arena, self.rows.items);
-        var simulated_index = try indexRows(self.arena, simulated.items);
+        try simulated.ensureTotalCapacityPrecise(self.arena, simulated_capacity);
+        simulated.appendSliceAssumeCapacity(self.rows.items);
+        var simulated_index = try indexRows(
+            self.arena,
+            simulated.items,
+            simulated_capacity,
+        );
         defer simulated_index.deinit();
         self.conflict_selections = try self.arena.alloc(?ConflictSelection, self.remote.len);
         @memset(self.conflict_selections, null);
@@ -363,6 +392,8 @@ const Engine = struct {
             simulated.items,
         );
         try publication.preflightRemove(self.io, self.share, self.rows.items, simulated.items);
+        try self.rows.ensureTotalCapacityPrecise(self.arena, simulated.items.len);
+        try self.rows_index.ensureTotalCapacity(@intCast(simulated.items.len));
     }
 
     fn simulateConflict(
@@ -929,10 +960,10 @@ fn find(rows: []FileInfo, name: []const u8) ?*FileInfo {
     return null;
 }
 
-fn indexRows(arena: Allocator, rows: []const FileInfo) !NameIndex {
+fn indexRows(arena: Allocator, rows: []const FileInfo, capacity: usize) !NameIndex {
     var index: NameIndex = .init(arena);
     errdefer index.deinit();
-    try index.ensureTotalCapacity(@intCast(rows.len));
+    try index.ensureTotalCapacity(@intCast(@max(rows.len, capacity)));
     for (rows, 0..) |file, position| {
         const entry = try index.getOrPut(file.name);
         if (entry.found_existing) return error.DuplicateName;
@@ -1847,7 +1878,7 @@ test "simulation bounds combined tombstones and final live bytes" {
             .deleted = true,
         });
     }
-    var index = try indexRows(allocator, rows.items);
+    var index = try indexRows(allocator, rows.items, rows.items.len);
     defer index.deinit();
     for (rows.items) |row| try upsertSimulation(allocator, &rows, &index, row);
     try testing.expectError(error.TooManyFiles, upsertSimulation(allocator, &rows, &index, .{

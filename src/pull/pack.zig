@@ -4,7 +4,8 @@
 //! is a 44-byte header followed by a nonempty payload of at most 1 MiB:
 //! 4-byte magic `SMO1`, little-endian `u32` payload length, 32-byte SHA-256 of
 //! the payload, and little-endian CRC-32C of the preceding 40 header bytes.
-//! Duplicate digests are invalid. A valid pack holds at most 32768 records and
+//! Duplicate digests are invalid. A valid pack holds at most `max_records`
+//! records (32768 by default, 524288 in an experimental scale build) and
 //! occupies at most 256 MiB.
 //!
 //! `put` appends without syncing and deduplicates an existing digest. The
@@ -41,12 +42,14 @@ const stdx = @import("stdx");
 const crc32c = stdx.hash.crc32c;
 const testingx = @import("testingx");
 
+const limits = @import("limits.zig");
+
 pub const Digest = [Sha256.digest_length]u8;
 pub const Marks = std.AutoHashMap(Digest, void);
 pub const filename = "history.pack";
 pub const temporary_filename = "history.pack.tmp";
 pub const max_payload_size: u32 = 1024 * 1024;
-pub const max_records: usize = 32768;
+pub const max_records: usize = limits.max_pack_records;
 pub const max_bytes: u64 = 256 * 1024 * 1024;
 
 const record_magic = "SMO1";
@@ -55,6 +58,16 @@ const header_checksum_offset: u32 = 40;
 const stale_bytes_divisor = 4;
 const stale_record_threshold: usize = 4096;
 const stream_buffer_size = 64 * 1024;
+const window_initial_size: u32 = 4 * 1024;
+const window_adjacent_size: u32 = 16 * 1024;
+
+/// Caller-owned scan window metadata. The bytes live in the caller's scratch.
+pub const Window = struct {
+    start: u64,
+    len: u32,
+
+    pub const empty: Window = .{ .start = 0, .len = 0 };
+};
 
 const Map = std.AutoHashMap(Digest, Location);
 
@@ -62,6 +75,8 @@ const Location = struct {
     offset: u64,
     size: u32,
 };
+
+const ReadTarget = struct { payload_offset: u64, size: usize };
 
 const DecodedHeader = struct {
     digest: Digest,
@@ -182,11 +197,34 @@ pub const Pack = struct {
         const payload_offset = location.offset + @as(u64, header_size);
         const read_count = try self.file.readPositionalAll(self.io, bytes, payload_offset);
         if (read_count != size) return error.CorruptPack;
-
-        var actual: Digest = undefined;
-        Sha256.hash(bytes, &actual, .{});
-        if (!mem.eql(u8, &actual, &digest)) return error.ObjectHashMismatch;
+        try verifyPayload(bytes, digest);
         return bytes;
+    }
+
+    /// Read and verify one payload into a caller-owned scan-local window.
+    pub fn readWindow(self: *Pack, digest: Digest, scratch: []u8, window: *Window) ![]const u8 {
+        try self.ensureReady();
+        const location = self.entries.get(digest) orelse return error.MissingObject;
+        const size: usize = location.size;
+        if (scratch.len < size) return error.BufferTooSmall;
+        const target: ReadTarget = .{
+            .payload_offset = location.offset + @as(u64, header_size),
+            .size = size,
+        };
+        if (target.payload_offset + @as(u64, @intCast(size)) > self.end) return error.CorruptPack;
+        if (self.windowContains(window, target, scratch.len)) {
+            const cached = scratch[@intCast(target.payload_offset - window.start)..][0..size];
+            try verifyPayload(cached, digest);
+            return cached;
+        }
+        const readahead: u32 = if (window.len == 0) window_initial_size else window_adjacent_size;
+        const adjacent = window.len != 0 and self.windowAdjacent(window, target);
+        if ((window.len != 0 and !adjacent) or size > @as(usize, readahead)) {
+            return self.readWindowInto(digest, target, scratch, window, size);
+        }
+        const available: usize = @intCast(self.end - target.payload_offset);
+        const length = @min(@min(@as(usize, readahead), scratch.len), available);
+        return self.readWindowInto(digest, target, scratch, window, length);
     }
 
     /// Rewrite the pack without records absent from `live` when garbage exceeds
@@ -298,6 +336,46 @@ pub const Pack = struct {
     fn ensureReady(self: *const Pack) !void {
         if (self.poisoned) return error.Poisoned;
     }
+
+    fn windowContains(
+        self: *const Pack,
+        window: *const Window,
+        target: ReadTarget,
+        scratch_len: usize,
+    ) bool {
+        const len: usize = @intCast(window.len);
+        if (len == 0 or len > scratch_len) return false;
+        if (window.start > self.end or @as(u64, window.len) > self.end - window.start) {
+            return false;
+        }
+        if (target.payload_offset < window.start) return false;
+        const offset: usize = @intCast(target.payload_offset - window.start);
+        return offset <= len and target.size <= len - offset;
+    }
+
+    fn windowAdjacent(self: *const Pack, window: *const Window, target: ReadTarget) bool {
+        if (window.start > self.end or @as(u64, window.len) > self.end - window.start) return false;
+        const end = window.start + @as(u64, window.len);
+        return target.payload_offset >= window.start and
+            target.payload_offset <= end + @as(u64, header_size);
+    }
+
+    fn readWindowInto(
+        self: *const Pack,
+        digest: Digest,
+        target: ReadTarget,
+        scratch: []u8,
+        window: *Window,
+        length: usize,
+    ) ![]const u8 {
+        const buffer = scratch[0..length];
+        const read_count = try self.file.readPositionalAll(self.io, buffer, target.payload_offset);
+        if (read_count != length) return error.CorruptPack;
+        const bytes = buffer[0..target.size];
+        try verifyPayload(bytes, digest);
+        window.* = .{ .start = target.payload_offset, .len = @intCast(length) };
+        return bytes;
+    }
 };
 
 fn createPack(arena: Allocator, io: Io, dir: Io.Dir) !Pack {
@@ -366,12 +444,20 @@ fn recoverExisting(arena: Allocator, io: Io, dir: Io.Dir, file: Io.File) !Pack {
     };
 }
 
+fn readReader(reader: *Io.File.Reader, dest: []u8) !usize {
+    return reader.interface.readSliceShort(dest) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse error.Unexpected,
+    };
+}
+
 fn scanHeaders(io: Io, file: Io.File, file_size: u64) !HeaderScan {
+    var buffer: [stream_buffer_size]u8 = undefined;
+    var reader: Io.File.Reader = .initSize(file, io, &buffer, file_size);
     var offset: u64 = 0;
     var records: usize = 0;
     while (offset < file_size) {
         var header_bytes: [header_size]u8 = undefined;
-        const got = try file.readPositionalAll(io, &header_bytes, offset);
+        const got = try readReader(&reader, &header_bytes);
         if (got < header_size) {
             return .{ .valid_end = offset, .records = records, .truncate = true };
         }
@@ -383,30 +469,37 @@ fn scanHeaders(io: Io, file: Io.File, file_size: u64) !HeaderScan {
         if (records >= max_records) return error.TooManyRecords;
         records += 1;
         offset += record_size;
+        try reader.seekTo(offset);
     }
     return .{ .valid_end = file_size, .records = records, .truncate = false };
 }
 
 fn verifyRecords(io: Io, file: Io.File, valid_end: u64, entries: *Map) !void {
+    var buffer: [stream_buffer_size]u8 = undefined;
+    var reader: Io.File.Reader = .initSize(file, io, &buffer, valid_end);
     var offset: u64 = 0;
     while (offset < valid_end) {
         var header_bytes: [header_size]u8 = undefined;
-        const got = try file.readPositionalAll(io, &header_bytes, offset);
-        if (got != header_size) return error.CorruptPack;
+        if (try readReader(&reader, &header_bytes) != header_size) return error.CorruptPack;
         const header = try decodeHeader(&header_bytes);
         const record_size: u64 = @as(u64, header_size) + header.payload_size;
         if (record_size > valid_end - offset) return error.CorruptPack;
         if (entries.contains(header.digest)) return error.DuplicateDigest;
 
-        const digest = try streamPayload(
-            io,
-            file,
-            offset + @as(u64, header_size),
-            null,
-            0,
-            header.payload_size,
-        );
-        if (!mem.eql(u8, &digest, &header.digest)) return error.ObjectHashMismatch;
+        var hasher: Sha256 = .init(.{});
+        var remaining: usize = header.payload_size;
+        while (remaining > 0) {
+            const length = @min(remaining, stream_buffer_size);
+            const chunk = reader.interface.take(length) catch |err| switch (err) {
+                error.EndOfStream => return error.CorruptPack,
+                error.ReadFailed => return reader.err orelse error.Unexpected,
+            };
+            hasher.update(chunk);
+            remaining -= length;
+        }
+        var actual: Digest = undefined;
+        hasher.final(&actual);
+        if (!mem.eql(u8, &actual, &header.digest)) return error.ObjectHashMismatch;
 
         entries.putAssumeCapacityNoClobber(header.digest, .{
             .offset = offset,
@@ -496,6 +589,11 @@ fn sha256(bytes: []const u8) Digest {
     var digest: Digest = undefined;
     Sha256.hash(bytes, &digest, .{});
     return digest;
+}
+
+fn verifyPayload(bytes: []const u8, digest: Digest) !void {
+    const actual = sha256(bytes);
+    if (!mem.eql(u8, &actual, &digest)) return error.ObjectHashMismatch;
 }
 
 const TestTree = struct {
@@ -701,6 +799,253 @@ test "replay and compaction stream payloads without arena growth per record" {
     defer testing.allocator.free(scratch);
     payload[0] = 0;
     try testing.expectEqualSlices(u8, payload, try pack.read(digests[0], scratch));
+}
+
+test "readWindow coalesces sequential reads with a bounded window" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const count: usize = 1600;
+    const payload_size: usize = 64;
+    const payloads = try arena.alloc(u8, count * payload_size);
+    const digests = try arena.alloc(Digest, count);
+    {
+        var pack: Pack = try tree.open(arena, true);
+        defer pack.deinit();
+        for (0..count) |index| {
+            const payload = payloads[index * payload_size ..][0..payload_size];
+            mem.writeInt(u32, payload[0..4], @intCast(index), .little);
+            const fill: u8 = @truncate(index);
+            @memset(payload[4..], fill);
+            digests[index] = try pack.put(payload);
+        }
+        try pack.sync();
+    }
+
+    var pack: Pack = try tree.open(arena, false);
+    defer pack.deinit();
+    const scratch = try arena.alloc(u8, max_payload_size);
+    var window: Window = .empty;
+    var largest: u32 = 0;
+    for (0..count) |index| {
+        const payload = payloads[index * payload_size ..][0..payload_size];
+        const bytes = try pack.readWindow(digests[index], scratch, &window);
+        try testing.expectEqualSlices(u8, payload, bytes);
+        try testing.expect(window.start <= pack.end);
+        try testing.expect(@as(u64, window.len) <= pack.end - window.start);
+        try testing.expect(@as(usize, window.len) <= scratch.len);
+        if (index == 0) try testing.expectEqual(@as(u32, 4 * 1024), window.len);
+        largest = @max(largest, window.len);
+    }
+    try testing.expectEqual(@as(u32, 16 * 1024), largest);
+}
+
+test "readWindow serves random access without read-ahead" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const count: usize = 512;
+    const payload_size: usize = 64;
+    const payloads = try arena.alloc(u8, count * payload_size);
+    const digests = try arena.alloc(Digest, count);
+    {
+        var pack: Pack = try tree.open(arena, true);
+        defer pack.deinit();
+        for (0..count) |index| {
+            const payload = payloads[index * payload_size ..][0..payload_size];
+            mem.writeInt(u32, payload[0..4], @intCast(index), .little);
+            const fill: u8 = @truncate(index);
+            @memset(payload[4..], fill);
+            digests[index] = try pack.put(payload);
+        }
+        try pack.sync();
+    }
+
+    var pack: Pack = try tree.open(arena, false);
+    defer pack.deinit();
+    const scratch = try arena.alloc(u8, max_payload_size);
+    var window: Window = .empty;
+    for (0..24) |step| {
+        const index = (step * 137) % count;
+        const payload = payloads[index * payload_size ..][0..payload_size];
+        const bytes = try pack.readWindow(digests[index], scratch, &window);
+        try testing.expectEqualSlices(u8, payload, bytes);
+    }
+    try testing.expectEqual(@as(u32, 64), window.len);
+
+    const order = try arena.alloc(u32, count);
+    for (order, 0..) |*slot, index| slot.* = @intCast(index);
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+    random.shuffle(u32, order);
+    for (order) |entry| {
+        const index: usize = @intCast(entry);
+        const payload = payloads[index * payload_size ..][0..payload_size];
+        const bytes = try pack.readWindow(digests[index], scratch, &window);
+        try testing.expectEqualSlices(u8, payload, bytes);
+        try testing.expect(window.start <= pack.end);
+        try testing.expect(@as(u64, window.len) <= pack.end - window.start);
+    }
+}
+
+test "readWindow handles boundary and oversized payloads" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sizes = [_]usize{ 1, 4096, 65536, 128 * 1024 };
+    var payloads: [sizes.len][]u8 = undefined;
+    var digests: [sizes.len]Digest = undefined;
+    for (&payloads, sizes, 0..) |*payload, size, index| {
+        payload.* = try arena.alloc(u8, size);
+        const fill: u8 = @intCast(index + 1);
+        @memset(payload.*, fill);
+    }
+    {
+        var pack: Pack = try tree.open(arena, true);
+        defer pack.deinit();
+        for (&payloads, &digests) |payload, *digest| digest.* = try pack.put(payload);
+        try pack.sync();
+    }
+
+    var pack: Pack = try tree.open(arena, false);
+    defer pack.deinit();
+    const scratch = try arena.alloc(u8, max_payload_size);
+    var window: Window = .empty;
+    for (&payloads, &digests) |payload, digest| {
+        const bytes = try pack.readWindow(digest, scratch, &window);
+        try testing.expectEqualSlices(u8, payload, bytes);
+        try testing.expect(window.start <= pack.end);
+        try testing.expect(@as(u64, window.len) <= pack.end - window.start);
+        try testing.expect(@as(usize, window.len) <= scratch.len);
+    }
+    window = .empty;
+    const last = sizes.len - 1;
+    const bytes = try pack.readWindow(digests[last], scratch, &window);
+    try testing.expectEqualSlices(u8, payloads[last], bytes);
+    try testing.expectEqual(pack.end, window.start + @as(u64, window.len));
+}
+
+test "readWindow falls back within a small caller scratch" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sizes = [_]usize{ 3, 16, 7, 12, 1 };
+    var payloads: [sizes.len][]u8 = undefined;
+    var digests: [sizes.len]Digest = undefined;
+    for (&payloads, sizes, 0..) |*payload, size, index| {
+        payload.* = try arena.alloc(u8, size);
+        const fill: u8 = @intCast(index + 1);
+        @memset(payload.*, fill);
+    }
+    {
+        var pack: Pack = try tree.open(arena, true);
+        defer pack.deinit();
+        for (&payloads, &digests) |payload, *digest| digest.* = try pack.put(payload);
+        try pack.sync();
+    }
+
+    var pack: Pack = try tree.open(arena, false);
+    defer pack.deinit();
+    const scratch = try arena.alloc(u8, 16);
+    var window: Window = .empty;
+    for (&payloads, &digests) |payload, digest| {
+        const bytes = try pack.readWindow(digest, scratch, &window);
+        try testing.expectEqualSlices(u8, payload, bytes);
+        try testing.expect(@as(usize, window.len) <= scratch.len);
+        try testing.expect(window.start <= pack.end);
+        try testing.expect(@as(u64, window.len) <= pack.end - window.start);
+    }
+    var tiny: [8]u8 = undefined;
+    try testing.expectError(
+        error.BufferTooSmall,
+        pack.readWindow(digests[1], &tiny, &window),
+    );
+}
+
+test "buffered open truncates only verified trailing partial records" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const count: usize = 1500;
+    const payload_size: usize = 8;
+    const payloads = try arena.alloc(u8, count * payload_size);
+    const digests = try arena.alloc(Digest, count);
+    {
+        var pack: Pack = try tree.open(arena, true);
+        defer pack.deinit();
+        for (0..count) |index| {
+            const payload = payloads[index * payload_size ..][0..payload_size];
+            mem.writeInt(u32, payload[0..4], @intCast(index), .little);
+            mem.writeInt(u32, payload[4..8], @intCast(index ^ 0xaa), .little);
+            digests[index] = try pack.put(payload);
+        }
+        try pack.sync();
+    }
+    const original = try tree.readBytes();
+    defer testing.allocator.free(original);
+
+    var partial: [20]u8 = undefined;
+    @memset(&partial, 0xab);
+    {
+        const file = try openPackFile(testing.io, tree.objects);
+        defer file.close(testing.io);
+        try file.writePositionalAll(testing.io, &partial, @intCast(original.len));
+    }
+    {
+        var pack: Pack = try tree.open(arena, false);
+        defer pack.deinit();
+        try testing.expectEqual(count, pack.count());
+        var scratch: [payload_size]u8 = undefined;
+        var window: Window = .empty;
+        const last = count - 1;
+        const bytes = try pack.readWindow(digests[last], &scratch, &window);
+        try testing.expectEqualSlices(
+            u8,
+            payloads[last * payload_size ..][0..payload_size],
+            bytes,
+        );
+    }
+    const truncated = try tree.readBytes();
+    defer testing.allocator.free(truncated);
+    try testing.expectEqualSlices(u8, original, truncated);
+
+    const header_bytes: usize = @intCast(header_size);
+    const record_size = header_bytes + payload_size;
+    const damaged_offset = 1300 * record_size + header_bytes;
+    {
+        const file = try openPackFile(testing.io, tree.objects);
+        defer file.close(testing.io);
+        const flipped = [1]u8{original[damaged_offset] ^ 1};
+        try file.writePositionalAll(testing.io, &flipped, @intCast(damaged_offset));
+        try file.writePositionalAll(testing.io, &partial, @intCast(original.len));
+    }
+    const expected = try arena.alloc(u8, original.len + partial.len);
+    @memcpy(expected[0..original.len], original);
+    @memcpy(expected[original.len..], &partial);
+    expected[damaged_offset] ^= 1;
+    if (tree.open(arena, false)) |opened| {
+        var pack = opened;
+        pack.deinit();
+        return error.TestExpectedError;
+    } else |_| {}
+    const rejected = try tree.readBytes();
+    defer testing.allocator.free(rejected);
+    try testing.expectEqualSlices(u8, expected, rejected);
 }
 
 test {

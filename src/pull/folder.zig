@@ -20,11 +20,11 @@ const testingx = @import("testingx");
 const collect = @import("collect.zig");
 const generation_rules = @import("generation.zig");
 const History = @import("history.zig").History;
+const pass_bytes = @import("limits.zig").pass_bytes;
 const mirror = @import("mirror.zig");
 const Monitor = @import("monitor.zig").Monitor;
 const sync_engine = @import("sync_engine.zig");
 
-const offline_memory_size: u32 = 128 * 1024 * 1024;
 const edit_lock_filename = "edit.lock";
 const watch_lock_filename = "watch.lock";
 
@@ -59,7 +59,7 @@ pub const Folder = struct {
 
         const owned_folder = try gpa.dupe(u8, folder);
         errdefer gpa.free(owned_folder);
-        const storage = try gpa.alloc(u8, offline_memory_size);
+        const storage = try gpa.alloc(u8, pass_bytes);
         errdefer gpa.free(storage);
         var fixed: FixedBufferAllocator = .init(storage);
 
