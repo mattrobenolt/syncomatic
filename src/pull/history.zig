@@ -13,6 +13,7 @@ const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
@@ -34,6 +35,9 @@ const object_scratch_size: u32 = object_size_max;
 // before it can reach the pack record or byte limit and wedge the history.
 const auto_sweep_record_threshold: usize = 16384;
 const auto_sweep_bytes_threshold: u64 = 128 * 1024 * 1024;
+// Smaller than the 1024-change journal limit so a failed later chunk leaves a
+// bounded prefix.
+const local_batch_rows: usize = 512;
 const folder_size_max: u32 = 4096;
 const identity_size_max: u32 = 16 * 1024;
 const identity_filename = "history.identity";
@@ -190,6 +194,35 @@ pub const History = struct {
             .value = null,
         }};
         try self.store.apply(&changes);
+    }
+
+    /// Commit ordered local changes from one complete, preflighted scan.
+    ///
+    /// Input validation completes before any object is staged. One pack sync
+    /// precedes ordered local-slot chunks; pending and remote rows never
+    /// change. A later failure can leave unreachable objects or a committed
+    /// prefix, so the caller discards this History for the next full scan.
+    pub fn saveLocalScan(self: *History, files: []const FileInfo) !void {
+        if (files.len == 0) return;
+        if (files.len > max_files) return error.TooManyFiles;
+        if (self.pendingStatus("") != .empty) return error.PendingIntent;
+        try validateLocalScan(self.arena, files);
+
+        const changes = try self.arena.alloc(index.Change, files.len);
+        for (files, changes) |file, *change| {
+            change.* = .{
+                .path = file.name,
+                .device = local_slot,
+                .value = try self.stageObject(file),
+            };
+        }
+        try self.pack.sync();
+
+        var start: usize = 0;
+        while (start < changes.len) : (start += local_batch_rows) {
+            const end = @min(start + local_batch_rows, changes.len);
+            try self.store.apply(changes[start..end]);
+        }
     }
 
     pub fn scanSlot(
@@ -556,6 +589,24 @@ fn validateFile(file: FileInfo) !u64 {
     if (file.size < 0) return error.InvalidFile;
     if (file.sequence <= 0) return error.InvalidSequence;
     return @intCast(file.sequence);
+}
+
+fn validateLocalScan(arena: Allocator, files: []const FileInfo) !void {
+    var names: StringHashMap(void) = .init(arena);
+    defer names.deinit();
+    try names.ensureTotalCapacity(@intCast(files.len));
+    const options: pb.EncodeOptions = .{ .write_defaults = false };
+    var previous: u64 = 0;
+    for (files) |file| {
+        const sequence = try validateFile(file);
+        if (sequence <= previous) return error.NonIncreasingSequence;
+        previous = sequence;
+        if (pb.encodedSize(FileInfo, file, options) > object_size_max) {
+            return error.ObjectTooLarge;
+        }
+        const entry = try names.getOrPut(file.name);
+        if (entry.found_existing) return error.DuplicateName;
+    }
 }
 
 /// Publish without replacement so a digest name can never change contents.
@@ -1860,4 +1911,8 @@ test "fresh open rejects and preserves interrupted transfer files" {
             .{ .follow_symlinks = false },
         ));
     }
+}
+
+test {
+    _ = @import("scan_batch_test.zig");
 }

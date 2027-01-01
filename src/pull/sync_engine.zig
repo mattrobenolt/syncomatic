@@ -384,7 +384,10 @@ const Engine = struct {
     }
 
     fn persistLocalChanges(self: *Engine) !void {
-        for (self.local_changes.items) |file| try self.history.save(file);
+        // Reactivated ignored rows can retain an older stored sequence, so order
+        // the complete batch before the strictly increasing history contract.
+        mem.sort(FileInfo, self.local_changes.items, {}, sequenceBefore);
+        try self.history.saveLocalScan(self.local_changes.items);
     }
 
     fn apply(self: *Engine) !void {
@@ -1330,6 +1333,107 @@ test "recordLocal crash recovery commits a published rename without a new edit" 
     try testing.expectEqual(@as(i64, 2), saved[0].sequence);
     try testing.expectEqual(@as(?u64, 7), testCounter(saved[0], test_local_short));
     try testing.expect(scan.same(saved[0], intended));
+    try testing.expect((try history.pending()) == null);
+}
+
+test "recordLocal resumes from a committed local scan prefix" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    const total_files: usize = 1025;
+    const seeded_prefix: usize = 512;
+    const seed_counters = [_]Counter{.{ .id = test_local_short, .value = 1 }};
+    for (0..total_files) |file_index| {
+        var name_buffer: [32]u8 = undefined;
+        const name = try mem.print(&name_buffer, "file-{d:0>4}", .{file_index});
+        try writeTestFile(share.dir, name, "x");
+    }
+    const observed = try scan.snapshot(gpa, testing.io, share.dir);
+    try testing.expectEqual(total_files, observed.len);
+    const prefix = try gpa.alloc(FileInfo, seeded_prefix);
+    for (observed[0..seeded_prefix], prefix, 0..) |file, *seeded, file_index| {
+        seeded.* = file;
+        seeded.sequence = @intCast(file_index + 1);
+        seeded.modified_by = test_local_short;
+        seeded.version = .{ .counters = &seed_counters };
+    }
+
+    {
+        var history = try openTestHistory(gpa, state.dir, share.dir);
+        defer history.deinit();
+        try history.saveLocalScan(prefix);
+    }
+
+    var committed_objects: usize = 0;
+    {
+        var history = try openTestHistory(gpa, state.dir, share.dir);
+        defer history.deinit();
+        try recordTestLocal(gpa, share.dir, state.dir, &history);
+        const rows = try history.load();
+        try testing.expectEqual(total_files, rows.len);
+        for (rows, 0..) |row, file_index| {
+            var name_buffer: [32]u8 = undefined;
+            const name = try mem.print(&name_buffer, "file-{d:0>4}", .{file_index});
+            try testing.expectEqualStrings(name, row.name);
+            try testing.expectEqual(@as(i64, @intCast(file_index + 1)), row.sequence);
+            if (file_index < seeded_prefix) {
+                try testing.expectEqual(@as(?u64, 1), testCounter(row, test_local_short));
+            }
+        }
+        committed_objects = history.pack.count();
+    }
+
+    {
+        var history = try openTestHistory(gpa, state.dir, share.dir);
+        defer history.deinit();
+        try recordTestLocal(gpa, share.dir, state.dir, &history);
+        try testing.expectEqual(committed_objects, history.pack.count());
+        const rows = try history.load();
+        try testing.expectEqual(total_files, rows.len);
+        for (rows, 0..) |row, file_index| {
+            try testing.expectEqual(@as(i64, @intCast(file_index + 1)), row.sequence);
+        }
+        try testing.expect((try history.pending()) == null);
+    }
+}
+
+test "recordLocal orders reactivated rows with newly issued sequences" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "a", "old");
+    try writeTestFile(share.dir, "b", "same");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history = try openTestHistory(gpa, state.dir, share.dir);
+    defer history.deinit();
+    const old_a = try observeTestRow(gpa, share.dir, "a", 1, 6);
+    try history.save(old_a);
+    var ignored_b = try observeTestRow(gpa, share.dir, "b", 2, 6);
+    ignored_b.invalid = true;
+    try history.save(ignored_b);
+    try writeTestFile(share.dir, "a", "changed");
+
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const rows = try history.load();
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    const saved_a = findConst(rows, "a") orelse return error.TestUnexpectedResult;
+    const saved_b = findConst(rows, "b") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, 3), saved_a.sequence);
+    try testing.expectEqual(@as(i64, 7), saved_a.size);
+    try testing.expect(!saved_a.invalid);
+    try testing.expectEqual(@as(i64, 2), saved_b.sequence);
+    try testing.expect(!saved_b.invalid);
+    try testing.expectEqual(@as(?u64, 6), testCounter(saved_b, test_local_short));
     try testing.expect((try history.pending()) == null);
 }
 

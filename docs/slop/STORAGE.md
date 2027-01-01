@@ -88,6 +88,12 @@ Complete `FileInfo` protobuf records live in one append-only pack, `STATE_DIR/ob
 
 `History.save` and `prepare` append, sync the pack, then apply the index batch. `mirror.replace` and `update` validate the batch, stage every object, sync the pack once, then call `Store.replace` or `Store.update` with the matching slot-1 cursor. `open` requires every stored digest reference to resolve before any mutation. Pack creation syncs the file and directory.
 
+Complete local scan persistence uses `History.saveLocalScan` after engine preflight and changes only local-slot rows. `persistLocalChanges` sorts the batch by sequence because reactivated ignored rows can retain an older stored sequence. The call validates the whole batch before staging objects, then stages every object, syncs the pack once and applies ordered entries in chunks of 512 through `Store.apply`.
+
+Each chunk is a separate durable index batch, so the scan is not atomic across chunks. A failure can leave a committed prefix and unreachable staged objects in the pack. The caller discards that handle so a fresh `History.open` and full scan resume from the committed prefix. A real writeback failure still requires restoration from verified data, and single-row `save`, `prepare` and `cancel` keep their existing durability, so pending-intent and user publication semantics are unchanged.
+
+`src/pull/scan_batch_test.zig` cuts sync before and after each of the three syncs for a 513-row scan and reopens to find 0, 512 or 513 new rows committed: whole chunks only. It also checks pre-staging rejection and a 4,096-row scan. `src/pull/sync_engine.zig` tests `recordLocal` resuming from a committed 512-row prefix to 1,025 rows, a repeat pass adding no objects, and ordering reactivated ignored rows.
+
 Compaction rewrites live records through the temporary file, syncs it, renames it over the pack and syncs the directory before refreshing the handle. It runs only when stale records exceed 25% of pack bytes or number at least 4096. `collect.sweep` marks every digest across the three device slots in a bounded pass and rejects a poisoned store before marking.
 
 `history.identity` and `history.initializing` are version 3. Version 3 rejects version 2 scratch state with `UnsupportedHistoryVersion`, leaves it unmodified and has no migration path.
@@ -259,9 +265,11 @@ done
 
 ## Offline history footprint
 
-Linux arm64 on Btrfs with `-Doptimize=fast`. The fixture has 4096 tracked paths: 4054 files plus 42 directories (the root and 41 nested). Compare commit `9d904ad` with the packed version.
+Linux arm64 on Btrfs with `-Doptimize=fast`. The fixture has 4096 tracked paths: 4054 files plus 42 directories (the root and 41 nested).
 
-| Metric | `9d904ad` | Packed |
+The original packed measurement compared `9d904ad` with `7781a23`, which introduced the pack. Its cold timing is one run per binary under variable concurrent load, not a speed claim:
+
+| Metric | `9d904ad` | `7781a23` packed |
 | --- | ---: | ---: |
 | First durable offline sequence from process start | 58193 ms | 44109 ms |
 | Warm restart, three runs | 82, 82, 78 ms | 71, 70, 68 ms |
@@ -269,7 +277,14 @@ Linux arm64 on Btrfs with `-Doptimize=fast`. The fixture has 4096 tracked paths:
 | Regular files under `objects/` | 4096 | 1 |
 | `st_blocks * 512` under `objects/`, bytes | 16777216 | 786432 |
 
-The cold timing is one run per binary under variable concurrent load, not a speed claim. The measurement covers the 4096-path sandbox bound; comparing the same workload on a 100k tree remains a future goal.
+The scan batching measurement compared `6fc8e06` with the batch change in three alternating runs per binary, each starting from fresh private state. Time is process start to the first durable offline sequence. Every cold start and each of the three restarts per run observed sequence 4096.
+
+| Metric | `6fc8e06` | Batch |
+| --- | ---: | ---: |
+| First durable offline sequence from process start, ms | 33287, 30295, 32404 (median 32404) | 183, 224, 219 (median 219) |
+| Max VmHWM, KiB | 28968 | 29424 |
+
+These measure initial metadata recording only, not end-to-end sync, and make no throughput extrapolation. Both cover the 4096-path sandbox bound. Comparing the same workload on a 100k tree remains a future goal.
 
 ```sh
 zig build pull -Doptimize=fast
