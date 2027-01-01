@@ -302,44 +302,48 @@ fn download(
     defer block_transfer.deinit();
 
     var remaining = limits.transfer_messages;
-    request_loop: while (remaining > 0) {
-        const request = block_transfer.request();
-        try wire.send(writer, .MESSAGE_TYPE_REQUEST, request);
-        while (remaining > 0) {
-            remaining -= 1;
-            var fixed: FixedBufferAllocator = .init(scratch);
-            const message_allocator = fixed.allocator();
-            const message = try wire.receive(reader, message_allocator);
+    while (remaining > 0) {
+        // Fill the shared window before reading, then refill after every
+        // accepted response so the peer always sees a full pipeline.
+        try fillRequests(writer, &block_transfer);
+        remaining -= 1;
+        var fixed: FixedBufferAllocator = .init(scratch);
+        const message_allocator = fixed.allocator();
+        const message = try wire.receive(reader, message_allocator);
 
-            switch (message.kind) {
-                .MESSAGE_TYPE_RESPONSE => {
-                    const response = try decodeBody(
-                        bep.Response,
-                        message_allocator,
-                        message.body,
-                    );
-                    if (try block_transfer.accept(&response)) return;
-                    continue :request_loop;
-                },
-                .MESSAGE_TYPE_CLUSTER_CONFIG => {
-                    const config = try decodeBody(
-                        bep.ClusterConfig,
-                        message_allocator,
-                        message.body,
-                    );
-                    try authorizeFolder(&config, local_id, peer_id, folder);
-                },
-                .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
-                .MESSAGE_TYPE_INDEX,
-                .MESSAGE_TYPE_INDEX_UPDATE,
-                .MESSAGE_TYPE_PING,
-                .MESSAGE_TYPE_REQUEST,
-                .MESSAGE_TYPE_DOWNLOAD_PROGRESS,
-                => {},
-            }
+        switch (message.kind) {
+            .MESSAGE_TYPE_RESPONSE => {
+                const response = try decodeBody(
+                    bep.Response,
+                    message_allocator,
+                    message.body,
+                );
+                if (try block_transfer.accept(&response)) return;
+            },
+            .MESSAGE_TYPE_CLUSTER_CONFIG => {
+                const config = try decodeBody(
+                    bep.ClusterConfig,
+                    message_allocator,
+                    message.body,
+                );
+                try authorizeFolder(&config, local_id, peer_id, folder);
+            },
+            .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
+            .MESSAGE_TYPE_INDEX,
+            .MESSAGE_TYPE_INDEX_UPDATE,
+            .MESSAGE_TYPE_PING,
+            .MESSAGE_TYPE_REQUEST,
+            .MESSAGE_TYPE_DOWNLOAD_PROGRESS,
+            => {},
         }
     }
     return error.TooManyMessages;
+}
+
+fn fillRequests(writer: *Io.Writer, block_transfer: *Transfer) !void {
+    while (block_transfer.nextRequest()) |request| {
+        try wire.send(writer, .MESSAGE_TYPE_REQUEST, request);
+    }
 }
 
 fn targetFromIndex(
@@ -474,6 +478,23 @@ const test_multi_block_file: bep.messages.FileInfo = .{
     .size = 7,
     .block_size = 3,
     .blocks = &test_multi_block_map,
+};
+const test_nine_block_map = [_]bep.messages.BlockInfo{
+    .{ .offset = 0, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 3, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 6, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 9, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 12, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 15, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 18, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 21, .size = 3, .hash = testingx.hex(test_abc_hash) },
+    .{ .offset = 24, .size = 1, .hash = testingx.hex(test_g_hash) },
+};
+const test_nine_block_file: bep.messages.FileInfo = .{
+    .name = "payload.bin",
+    .size = 25,
+    .block_size = 3,
+    .blocks = &test_nine_block_map,
 };
 
 test "target lookup ignores unauthorized names and unusable entries" {
@@ -623,6 +644,132 @@ test "pull handles indexes and pings" {
     try expectClientExchange(sent.written(), 3);
 }
 
+test "pull accepts a reverse partial tail first and publishes once" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try appendPeerHello(&peer);
+    try appendMutualConfig(&peer);
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{test_multi_block_file},
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 2, .data = "g" });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 0, .data = "abc" });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 1, .data = "def" });
+
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    try runPull(peer.written(), temporary.dir, &sent, test_limits);
+    const contents = try temporary.dir.readFileAlloc(
+        testing.io,
+        "payload.bin",
+        testing.allocator,
+        .limited(16),
+    );
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("abcdefg", contents);
+    try expectClientExchange(sent.written(), 3);
+}
+
+test "pull refills the request window and accepts the tail early" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try appendPeerHello(&peer);
+    try appendMutualConfig(&peer);
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{test_nine_block_file},
+    });
+    const order = [_]bep.Response{
+        .{ .id = 0, .data = "abc" },
+        .{ .id = 8, .data = "g" },
+        .{ .id = 7, .data = "abc" },
+        .{ .id = 6, .data = "abc" },
+        .{ .id = 5, .data = "abc" },
+        .{ .id = 4, .data = "abc" },
+        .{ .id = 3, .data = "abc" },
+        .{ .id = 2, .data = "abc" },
+        .{ .id = 1, .data = "abc" },
+    };
+    for (order) |response| {
+        try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, response);
+    }
+
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    try runPull(peer.written(), temporary.dir, &sent, test_limits);
+    const contents = try temporary.dir.readFileAlloc(
+        testing.io,
+        "payload.bin",
+        testing.allocator,
+        .limited(64),
+    );
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("abcabcabcabcabcabcabcabcg", contents);
+    try expectClientExchange(sent.written(), 9);
+}
+
+test "pull rejects a duplicate response ID without publishing" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try appendPeerHello(&peer);
+    try appendMutualConfig(&peer);
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{test_multi_block_file},
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 0, .data = "abc" });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 0, .data = "abc" });
+
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    try testing.expectError(
+        error.ResponseIdMismatch,
+        runPull(peer.written(), temporary.dir, &sent, test_limits),
+    );
+    try expectClientExchange(sent.written(), 3);
+    try testing.expectError(
+        error.FileNotFound,
+        temporary.dir.statFile(testing.io, "payload.bin", .{ .follow_symlinks = false }),
+    );
+}
+
+test "pull bounds transfer messages without publishing partial data" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try appendPeerHello(&peer);
+    try appendMutualConfig(&peer);
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{test_multi_block_file},
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 0, .data = "abc" });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 1, .data = "def" });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_RESPONSE, bep.Response{ .id = 2, .data = "g" });
+
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var limits = test_limits;
+    limits.transfer_messages = 2;
+    try testing.expectError(
+        error.TooManyMessages,
+        runPull(peer.written(), temporary.dir, &sent, limits),
+    );
+    try expectClientExchange(sent.written(), 3);
+    try testing.expectError(
+        error.FileNotFound,
+        temporary.dir.statFile(testing.io, "payload.bin", .{ .follow_symlinks = false }),
+    );
+}
+
 test "pull rejects a one-sided folder before index or block requests" {
     var temporary = testing.tmpDir(.{ .access_sub_paths = true });
     defer temporary.cleanup();
@@ -657,7 +804,7 @@ test "pull rejects a one-sided folder before index or block requests" {
     );
 }
 
-test "pull rejects an out-of-order response without publishing" {
+test "pull rejects an unknown response ID without publishing" {
     var temporary = testing.tmpDir(.{ .access_sub_paths = true });
     defer temporary.cleanup();
     var peer: Io.Writer.Allocating = .init(testing.allocator);

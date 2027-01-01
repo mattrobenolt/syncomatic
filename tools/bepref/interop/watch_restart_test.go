@@ -50,18 +50,18 @@ func TestWatchCrashResume(t *testing.T) {
 		t.Fatalf("watch emitted %d stdout events before the crash pause, want none", got)
 	}
 
-	// The marker proves that one complete block arrived. Independently inspect
-	// the private stage and public trees to prove that this is only a partial
-	// transfer and that no truncated destination became visible.
+	// The marker proves that one complete verified block arrived. Replies may
+	// arrive in any order, so any of the four blocks, including the short final
+	// block, can be the first one staged at its positional offset. Independently
+	// inspect the private stage and public trees to prove that exactly that one
+	// block is present and that no truncated destination became visible.
 	staged, err := os.ReadFile(filepath.Join(s.state, "incoming"))
 	if err != nil {
 		t.Fatalf("read partially staged incoming file: %v", err)
 	}
-	if len(staged) != syncTestBlockSize {
-		t.Fatalf("partial incoming length = %d, want exactly one %d-byte block", len(staged), syncTestBlockSize)
-	}
-	if !bytes.Equal(staged, payload[:syncTestBlockSize]) {
-		t.Fatal("partial incoming block differs from the remote payload prefix")
+	if _, err := watchCrashStageBlock(staged, payload); err != nil {
+		t.Fatalf("crash pause stage is not exactly one positional verified block: %v (staged %d bytes, payload %d bytes)",
+			err, len(staged), len(payload))
 	}
 	treeRequireTree(t, s.local, treeModel{})
 	treeRequireTree(t, s.remote, want)
@@ -100,6 +100,78 @@ func TestWatchCrashResume(t *testing.T) {
 		t.Fatalf("stock PID changed during crash resume: got %d, want %d", got, stockPID)
 	}
 	s.daemon.assertRunning(t)
+}
+
+// watchCrashStageBlock validates the private staging file after the first
+// network block. The pipeline writes each accepted block at its own offset, so
+// the stage is exactly zero holes before one verified block and ends at that
+// block. Any payload block, including the short final block, may be first.
+func watchCrashStageBlock(staged, payload []byte) (int, error) {
+	for index, offset := 0, 0; offset < len(payload); index, offset = index+1, offset+syncTestBlockSize {
+		end := min(offset+syncTestBlockSize, len(payload))
+		if len(staged) != end {
+			continue
+		}
+		if bytes.Count(staged[:offset], []byte{0}) != offset {
+			return -1, fmt.Errorf("bytes before block %d (offset %d) are not zero holes", index, offset)
+		}
+		if !bytes.Equal(staged[offset:end], payload[offset:end]) {
+			return -1, fmt.Errorf("block %d bytes at offset %d differ from the remote payload", index, offset)
+		}
+		return index, nil
+	}
+	return -1, fmt.Errorf("staged %d bytes matches no payload block end (payload %d bytes, block size %d)",
+		len(staged), len(payload), syncTestBlockSize)
+}
+
+func TestWatchCrashStageBlock(t *testing.T) {
+	payload := syncTestBytes(3*syncTestBlockSize+53, 149)
+	stage := func(first int) []byte {
+		offset := first * syncTestBlockSize
+		end := min(offset+syncTestBlockSize, len(payload))
+		staged := make([]byte, end)
+		copy(staged[offset:], payload[offset:end])
+		return staged
+	}
+	corrupt := func(data []byte, at int) []byte {
+		cloned := bytes.Clone(data)
+		cloned[at] ^= 0xff
+		return cloned
+	}
+	twoBlocks := stage(3)
+	copy(twoBlocks, stage(0))
+	tests := []struct {
+		name   string
+		staged []byte
+		want   int
+	}{
+		{"first block 0", stage(0), 0},
+		{"first block 1 behind zero hole", stage(1), 1},
+		{"first block 2 behind zero hole", stage(2), 2},
+		{"short final block first", stage(3), 3},
+		{"empty stage", nil, -1},
+		{"partial first block", stage(0)[:syncTestBlockSize-1], -1},
+		{"partial short tail", stage(3)[:len(payload)-1], -1},
+		{"garbage in hole", corrupt(stage(2), 17), -1},
+		{"garbage block bytes", corrupt(stage(1), syncTestBlockSize+9), -1},
+		{"block 0 at block 1 offset", append(make([]byte, syncTestBlockSize), payload[:syncTestBlockSize]...), -1},
+		{"two adjacent blocks", append(stage(0), payload[syncTestBlockSize:2*syncTestBlockSize]...), -1},
+		{"two blocks around hole", twoBlocks, -1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := watchCrashStageBlock(test.staged, payload)
+			if test.want < 0 {
+				if err == nil {
+					t.Fatalf("staged %d bytes accepted as block %d, want rejection", len(test.staged), got)
+				}
+				return
+			}
+			if err != nil || got != test.want {
+				t.Fatalf("staged %d bytes = block %d, error %v; want block %d", len(test.staged), got, err, test.want)
+			}
+		})
+	}
 }
 
 func watchCrashWaitPaused(ctx context.Context, t *testing.T, h *watchHarness, pausedPath string) {

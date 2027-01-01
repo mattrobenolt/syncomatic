@@ -1,10 +1,12 @@
-//! Verified, sequential block transfer into one atomically published basename.
+//! Verified, pipelined block transfer into one atomically published basename.
 //!
 //! The caller keeps the folder and file metadata alive and unchanged for the
-//! transfer's lifetime. Each response is checked against the current request
-//! before its bytes are written. The destination appears only after every block
-//! and the final file length have been verified, and publication never replaces
-//! an existing entry.
+//! transfer's lifetime. The shared request window bounds and tracks issued
+//! requests, in any response order, without retaining payloads. Each response
+//! is checked against its issued block before its bytes are written. The
+//! destination appears only after every block has been issued and verified and
+//! the final file length matches, and publication never replaces an existing
+//! entry.
 
 const std = @import("std");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -18,6 +20,8 @@ const BlockInfo = bep.messages.BlockInfo;
 const FileInfo = bep.messages.FileInfo;
 const pb = @import("protobuf");
 const testingx = @import("testingx");
+
+const Window = @import("request_window.zig").Window;
 
 const max_response_size: i32 = 16 * 1024 * 1024;
 // Reserve protobuf field tags, a four-byte data length, and the largest ID.
@@ -33,6 +37,7 @@ pub const Transfer = struct {
     atomic: Io.File.Atomic,
     folder: []const u8,
     file: *const FileInfo,
+    window: Window,
     next_block: u32,
     phase: Phase,
 
@@ -61,6 +66,7 @@ pub const Transfer = struct {
             .atomic = atomic,
             .folder = folder,
             .file = file,
+            .window = .empty,
             .next_block = 0,
             .phase = .receiving,
         };
@@ -71,20 +77,33 @@ pub const Transfer = struct {
         self.* = undefined;
     }
 
-    /// Return the only request currently in flight.
-    pub fn request(self: *const Transfer) bep.Request {
-        assert(self.phase == .receiving);
-        const block_no: i32 = @intCast(self.next_block);
-        const block = self.currentBlock();
+    /// Issue the next block request that fits the shared window.
+    ///
+    /// Returns null when every block has been issued or while the window
+    /// cannot take another request until an outstanding response is accepted.
+    pub fn nextRequest(self: *Transfer) ?bep.Request {
+        if (self.phase != .receiving) return null;
+        const block_count: u32 = @intCast(self.file.blocks.len);
+        if (self.next_block >= block_count) return null;
+        const block_no = self.next_block;
+        const index: usize = @intCast(block_no);
+        const block = &self.file.blocks[index];
+        if (!self.window.canIssue(block.size)) return null;
+
+        const id: i32 = @intCast(block_no);
+        // Validated block sizes and sequential block numbers satisfy the
+        // window's admission checks once canIssue has admitted the size.
+        self.window.issue(id, block_no, block.size) catch unreachable;
+        self.next_block += 1;
         return .{
-            .id = block_no,
+            .id = id,
             .folder = self.folder,
             .name = self.file.name,
             .offset = block.offset,
             .size = block.size,
             .hash = block.hash,
             .from_temporary = false,
-            .block_no = block_no,
+            .block_no = id,
         };
     }
 
@@ -94,7 +113,7 @@ pub const Transfer = struct {
         if (self.phase == .failed) return error.TransferFailed;
         assert(self.phase == .receiving);
 
-        return self.acceptCurrent(response) catch |err| {
+        return self.acceptResponse(response) catch |err| {
             // A bad response is not a retryable slot: accepting a later good
             // response would hide the peer's protocol or integrity failure.
             self.phase = .failed;
@@ -102,12 +121,14 @@ pub const Transfer = struct {
         };
     }
 
-    fn acceptCurrent(self: *Transfer, response: *const bep.Response) !bool {
-        const expected_id: i32 = @intCast(self.next_block);
-        if (response.id != expected_id) return error.ResponseIdMismatch;
+    fn acceptResponse(self: *Transfer, response: *const bep.Response) !bool {
+        const block_no = try self.window.take(response.id);
         if (response.code != .ERROR_CODE_NO_ERROR) return error.ResponseCodeError;
 
-        const block = self.currentBlock();
+        const block_count: u32 = @intCast(self.file.blocks.len);
+        if (block_no >= block_count) return error.ResponseIdMismatch;
+        const index: usize = @intCast(block_no);
+        const block = &self.file.blocks[index];
         const expected_len: usize = @intCast(block.size);
         if (response.data.len != expected_len) return error.ResponseLengthMismatch;
 
@@ -117,13 +138,11 @@ pub const Transfer = struct {
 
         const offset: u64 = @intCast(block.offset);
         try self.atomic.file.writePositionalAll(self.io, response.data, offset);
-        const index: usize = @intCast(self.next_block);
-        if (index + 1 == self.file.blocks.len) {
+
+        if (self.next_block == block_count and !self.window.pending()) {
             try self.publish();
             return true;
         }
-
-        self.next_block += 1;
         return false;
     }
 
@@ -137,12 +156,6 @@ pub const Transfer = struct {
         // an existing destination symlink is an error, not an overwrite target.
         try self.atomic.link(self.io);
         self.phase = .complete;
-    }
-
-    fn currentBlock(self: *const Transfer) *const BlockInfo {
-        const index: usize = @intCast(self.next_block);
-        assert(index < self.file.blocks.len);
-        return &self.file.blocks[index];
     }
 };
 
@@ -232,6 +245,25 @@ const multi_block_file: FileInfo = .{
     .size = 7,
     .block_size = 3,
     .blocks = &multi_block_map,
+};
+
+const ten_block_map = [_]BlockInfo{
+    .{ .offset = 0, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 3, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 6, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 9, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 12, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 15, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 18, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 21, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 24, .size = 3, .hash = testingx.hex(abc_hash) },
+    .{ .offset = 27, .size = 1, .hash = testingx.hex(g_hash) },
+};
+const ten_block_file: FileInfo = .{
+    .name = "payload.bin",
+    .size = 28,
+    .block_size = 3,
+    .blocks = &ten_block_map,
 };
 
 fn expectInitError(dir: Io.Dir, file: *const FileInfo, expected: anyerror) !void {
@@ -440,6 +472,8 @@ fn expectResponseRejected(response: *const bep.Response, expected: anyerror) !vo
             &one_block_file,
         );
         defer transfer.deinit();
+        const request = transfer.nextRequest() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(i32, 0), request.id);
         try testing.expectError(expected, transfer.accept(response));
         try testing.expectError(error.TransferFailed, transfer.accept(response));
         try testing.expectError(error.FileNotFound, temporary.dir.statFile(
@@ -480,7 +514,7 @@ test "valid multi-block transfer publishes the exact bytes" {
         );
         defer transfer.deinit();
 
-        const first = transfer.request();
+        const first = transfer.nextRequest() orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(i32, 0), first.id);
         try testing.expectEqual(@as(i32, 0), first.block_no);
         try testing.expectEqual(@as(i64, 0), first.offset);
@@ -489,19 +523,23 @@ test "valid multi-block transfer publishes the exact bytes" {
         try testing.expectEqualStrings("payload.bin", first.name);
         try testing.expectEqualSlices(u8, multi_block_map[0].hash, first.hash);
         try testing.expect(!first.from_temporary);
-        var response: bep.Response = .{ .id = first.id, .data = "abc" };
-        try testing.expect(!try transfer.accept(&response));
 
-        const second = transfer.request();
+        const second = transfer.nextRequest() orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(i32, 1), second.id);
+        try testing.expectEqual(@as(i32, 1), second.block_no);
         try testing.expectEqual(@as(i64, 3), second.offset);
-        response = .{ .id = second.id, .data = "def" };
-        try testing.expect(!try transfer.accept(&response));
 
-        const last = transfer.request();
+        const last = transfer.nextRequest() orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(i32, 2), last.id);
+        try testing.expectEqual(@as(i32, 2), last.block_no);
         try testing.expectEqual(@as(i32, 1), last.size);
         try testing.expectEqual(@as(i64, 6), last.offset);
+        try testing.expect(transfer.nextRequest() == null);
+
+        var response: bep.Response = .{ .id = first.id, .data = "abc" };
+        try testing.expect(!try transfer.accept(&response));
+        response = .{ .id = second.id, .data = "def" };
+        try testing.expect(!try transfer.accept(&response));
         response = .{ .id = last.id, .data = "g" };
         try testing.expect(try transfer.accept(&response));
         try testing.expectError(error.TransferComplete, transfer.accept(&response));
@@ -525,8 +563,184 @@ test "deinit removes verified partial data without publishing" {
             &multi_block_file,
         );
         defer transfer.deinit();
+        _ = transfer.nextRequest() orelse return error.TestUnexpectedResult;
         const response: bep.Response = .{ .id = 0, .data = "abc" };
         try testing.expect(!try transfer.accept(&response));
+        try testing.expectError(error.FileNotFound, temporary.dir.statFile(
+            testing.io,
+            "payload.bin",
+            .{ .follow_symlinks = false },
+        ));
+    }
+    try expectEntryCount(temporary.dir, 0);
+}
+
+test "reverse partial tail first publishes only after every block verifies" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    {
+        var transfer: Transfer = try .init(
+            testing.io,
+            temporary.dir,
+            "interop",
+            &multi_block_file,
+        );
+        defer transfer.deinit();
+        while (transfer.nextRequest()) |_| {}
+
+        const tail: bep.Response = .{ .id = 2, .data = "g" };
+        try testing.expect(!try transfer.accept(&tail));
+        try testing.expectError(error.FileNotFound, temporary.dir.statFile(
+            testing.io,
+            "payload.bin",
+            .{ .follow_symlinks = false },
+        ));
+
+        const first: bep.Response = .{ .id = 0, .data = "abc" };
+        try testing.expect(!try transfer.accept(&first));
+        try testing.expectError(error.FileNotFound, temporary.dir.statFile(
+            testing.io,
+            "payload.bin",
+            .{ .follow_symlinks = false },
+        ));
+
+        const middle: bep.Response = .{ .id = 1, .data = "def" };
+        try testing.expect(try transfer.accept(&middle));
+    }
+    try expectFileContents(temporary.dir, "payload.bin", "abcdefg");
+    try expectEntryCount(temporary.dir, 1);
+}
+
+test "fills eight requests and refills with the partial tail after each acceptance" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    {
+        var transfer: Transfer = try .init(
+            testing.io,
+            temporary.dir,
+            "interop",
+            &ten_block_file,
+        );
+        defer transfer.deinit();
+
+        var issued: u32 = 0;
+        while (issued < 8) : (issued += 1) {
+            const request = transfer.nextRequest() orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(@as(i32, @intCast(issued)), request.id);
+            try testing.expectEqual(@as(i32, @intCast(issued)), request.block_no);
+        }
+        try testing.expect(transfer.nextRequest() == null);
+
+        const seventh: bep.Response = .{ .id = 7, .data = "abc" };
+        try testing.expect(!try transfer.accept(&seventh));
+        const eighth = transfer.nextRequest() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(i32, 8), eighth.id);
+        try testing.expect(transfer.nextRequest() == null);
+
+        const eighth_response: bep.Response = .{ .id = 8, .data = "abc" };
+        try testing.expect(!try transfer.accept(&eighth_response));
+        const tail = transfer.nextRequest() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(i32, 9), tail.id);
+        try testing.expectEqual(@as(i64, 27), tail.offset);
+        try testing.expectEqual(@as(i32, 1), tail.size);
+        try testing.expect(transfer.nextRequest() == null);
+
+        const tail_response: bep.Response = .{ .id = 9, .data = "g" };
+        try testing.expect(!try transfer.accept(&tail_response));
+        const order = [_]i32{ 6, 5, 4, 3, 2, 1, 0 };
+        for (order, 0..) |response_id, position| {
+            const response: bep.Response = .{ .id = response_id, .data = "abc" };
+            const published = try transfer.accept(&response);
+            const last = position + 1 == order.len;
+            try testing.expectEqual(last, published);
+            if (!last) {
+                try testing.expectError(error.FileNotFound, temporary.dir.statFile(
+                    testing.io,
+                    "payload.bin",
+                    .{ .follow_symlinks = false },
+                ));
+            }
+        }
+    }
+    try expectFileContents(temporary.dir, "payload.bin", "abcabcabcabcabcabcabcabcabcg");
+    try expectEntryCount(temporary.dir, 1);
+}
+
+test "unknown and duplicate response IDs fail terminally without publishing" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    {
+        var unknown: Transfer = try .init(
+            testing.io,
+            temporary.dir,
+            "interop",
+            &multi_block_file,
+        );
+        defer unknown.deinit();
+        while (unknown.nextRequest()) |_| {}
+        const ghost: bep.Response = .{ .id = 99, .data = "abc" };
+        try testing.expectError(error.ResponseIdMismatch, unknown.accept(&ghost));
+        const valid: bep.Response = .{ .id = 0, .data = "abc" };
+        try testing.expectError(error.TransferFailed, unknown.accept(&valid));
+    }
+    try expectEntryCount(temporary.dir, 0);
+    {
+        var duplicate: Transfer = try .init(
+            testing.io,
+            temporary.dir,
+            "interop",
+            &multi_block_file,
+        );
+        defer duplicate.deinit();
+        while (duplicate.nextRequest()) |_| {}
+        const first: bep.Response = .{ .id = 0, .data = "abc" };
+        try testing.expect(!try duplicate.accept(&first));
+        try testing.expectError(error.ResponseIdMismatch, duplicate.accept(&first));
+        const next: bep.Response = .{ .id = 1, .data = "def" };
+        try testing.expectError(error.TransferFailed, duplicate.accept(&next));
+        try testing.expectError(error.FileNotFound, temporary.dir.statFile(
+            testing.io,
+            "payload.bin",
+            .{ .follow_symlinks = false },
+        ));
+    }
+    try expectEntryCount(temporary.dir, 0);
+}
+
+test "corrupt response after partial writes never publishes" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    {
+        var transfer: Transfer = try .init(
+            testing.io,
+            temporary.dir,
+            "interop",
+            &multi_block_file,
+        );
+        defer transfer.deinit();
+        while (transfer.nextRequest()) |_| {}
+        const tail: bep.Response = .{ .id = 2, .data = "g" };
+        try testing.expect(!try transfer.accept(&tail));
+        const corrupt: bep.Response = .{ .id = 0, .data = "abd" };
+        try testing.expectError(error.BlockHashMismatch, transfer.accept(&corrupt));
+        const valid: bep.Response = .{ .id = 1, .data = "def" };
+        try testing.expectError(error.TransferFailed, transfer.accept(&valid));
         try testing.expectError(error.FileNotFound, temporary.dir.statFile(
             testing.io,
             "payload.bin",
@@ -592,6 +806,7 @@ fn expectDestinationPreserved(kind: ExistingKind) !void {
             &one_block_file,
         );
         defer transfer.deinit();
+        _ = transfer.nextRequest() orelse return error.TestUnexpectedResult;
         const response: bep.Response = .{ .id = 0, .data = "abc" };
         try testing.expectError(error.PathAlreadyExists, transfer.accept(&response));
     }

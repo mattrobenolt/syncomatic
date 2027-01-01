@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const assert = std.debug.assert;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const math = std.math;
@@ -24,6 +25,7 @@ const testingx = @import("testingx");
 const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");
+const Window = @import("request_window.zig").Window;
 const scan = @import("scan.zig");
 const wire = @import("wire.zig");
 
@@ -87,22 +89,22 @@ pub const Channel = struct {
 
         const output = try createPrivateFile(io, state, "incoming");
         defer output.close(io);
-        var source_handle: ?Io.File = null;
-        defer if (source_handle) |file| file.close(io);
+        var pipeline: Pipeline = .{
+            .channel = self,
+            .messages = &messages,
+            .io = io,
+            .share = share,
+            .state = state,
+            .output = output,
+            .source = source,
+            .target = &target,
+            .source_handle = null,
+            .window = .empty,
+            .next_block = 0,
+        };
+        defer pipeline.close();
 
-        for (target.blocks, 0..) |block, index| {
-            if (block.size == 0) continue;
-            if (matchingBlock(source, &block)) |source_block| {
-                if (source_handle == null) {
-                    const info = source.?;
-                    source_handle = try openRegular(io, share, info.name, info.size);
-                }
-                try self.writeReused(io, output, source_handle.?, &source_block, &block);
-            } else {
-                try self.fetch(&messages, io, state, output, &target, &block, @intCast(index));
-            }
-        }
-
+        try pipeline.run();
         const expected_size: u64 = @intCast(target.size);
         if (try output.length(io) != expected_size) return error.TransferLengthMismatch;
         try output.sync(io);
@@ -207,21 +209,19 @@ pub const Channel = struct {
         self.stats.reused += @intCast(target_block.size);
     }
 
-    fn fetch(
+    fn issueRequest(
         self: *Channel,
-        messages: *ArenaAllocator,
-        io: Io,
-        state: Io.Dir,
-        output: Io.File,
-        target: *const FileInfo,
+        window: *Window,
+        name: []const u8,
         block: *const BlockInfo,
         block_no: u32,
     ) !void {
         const request_id = try self.takeRequestId();
+        try window.issue(request_id, block_no, block.size);
         try wire.send(self.writer, .MESSAGE_TYPE_REQUEST, bep.Request{
             .id = request_id,
             .folder = self.folder,
-            .name = target.name,
+            .name = name,
             .offset = block.offset,
             .size = block.size,
             .hash = block.hash,
@@ -229,60 +229,6 @@ pub const Channel = struct {
             .block_no = @intCast(block_no),
         });
         self.stats.requested += @intCast(block.size);
-
-        var remaining = max_messages_per_block;
-        while (remaining > 0) {
-            remaining -= 1;
-            _ = messages.reset(.retain_capacity);
-            const message_allocator = messages.allocator();
-            const message = if (self.receive_hook) |hook|
-                try hook.receive(hook.context, message_allocator)
-            else
-                try wire.receive(self.reader, message_allocator);
-            switch (message.kind) {
-                .MESSAGE_TYPE_RESPONSE => {
-                    const response = try decodeBody(
-                        bep.Response,
-                        message_allocator,
-                        message.body,
-                    );
-                    try self.writeNetwork(
-                        io,
-                        state,
-                        output,
-                        block,
-                        request_id,
-                        &response,
-                    );
-                    return;
-                },
-                .MESSAGE_TYPE_PING, .MESSAGE_TYPE_DOWNLOAD_PROGRESS => {},
-                .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
-                else => return error.UnexpectedMessage,
-            }
-        }
-        return error.TooManyMessages;
-    }
-
-    fn writeNetwork(
-        self: *Channel,
-        io: Io,
-        state: Io.Dir,
-        output: Io.File,
-        block: *const BlockInfo,
-        request_id: i32,
-        response: *const bep.Response,
-    ) !void {
-        if (response.id != request_id) return error.ResponseIdMismatch;
-        if (response.code != .ERROR_CODE_NO_ERROR) return error.ResponseCodeError;
-        const expected_len: usize = @intCast(block.size);
-        if (response.data.len != expected_len) return error.ResponseLengthMismatch;
-        try verifyHash(response.data, block.hash);
-
-        const offset: u64 = @intCast(block.offset);
-        try output.writePositionalAll(io, response.data, offset);
-        self.network_blocks += 1;
-        if (self.network_blocks == 1) try pauseAfterFirstBlock(io, state);
     }
 
     fn takeRequestId(self: *Channel) !i32 {
@@ -292,6 +238,152 @@ pub const Channel = struct {
         return id;
     }
 };
+
+/// Stage local reuse before issuing requests, then fill and refill a bounded
+/// request window. Local errors cannot escape with replies outstanding, so a
+/// watch retry never leaves stale responses on the connection.
+const Pipeline = struct {
+    channel: *Channel,
+    messages: *ArenaAllocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    output: Io.File,
+    source: ?FileInfo,
+    target: *const FileInfo,
+    source_handle: ?Io.File,
+    window: Window,
+    next_block: u32,
+
+    fn close(self: *Pipeline) void {
+        if (self.source_handle) |file| file.close(self.io);
+    }
+
+    fn run(self: *Pipeline) !void {
+        try self.stageReused();
+        while (true) {
+            try self.fill();
+            if (!self.window.pending()) return;
+            const response = try self.receive();
+            try self.accept(&response);
+        }
+    }
+
+    fn stageReused(self: *Pipeline) !void {
+        for (self.target.blocks) |*block| {
+            if (block.size == 0) continue;
+            if (matchingBlock(self.source, block)) |source_block| {
+                try self.writeReused(&source_block, block);
+            }
+        }
+    }
+
+    fn fill(self: *Pipeline) !void {
+        const block_count: u32 = @intCast(self.target.blocks.len);
+        while (self.next_block < block_count) {
+            const index: usize = @intCast(self.next_block);
+            const block = &self.target.blocks[index];
+            if (block.size == 0) {
+                self.next_block += 1;
+                continue;
+            }
+            if (matchingBlock(self.source, block) != null) {
+                self.next_block += 1;
+                continue;
+            }
+            if (!self.window.canIssue(block.size)) {
+                assert(self.window.pending());
+                return;
+            }
+            try self.channel.issueRequest(&self.window, self.target.name, block, self.next_block);
+            self.next_block += 1;
+        }
+    }
+
+    /// Read one response, allowing keepalives up to the per-response bound.
+    /// The arena retains at most the current message and its decoded strings.
+    fn receive(self: *Pipeline) !bep.Response {
+        var remaining = max_messages_per_block;
+        while (remaining > 0) {
+            remaining -= 1;
+            _ = self.messages.reset(.retain_capacity);
+            const message_allocator = self.messages.allocator();
+            const message = if (self.channel.receive_hook) |hook|
+                try hook.receive(hook.context, message_allocator)
+            else
+                try wire.receive(self.channel.reader, message_allocator);
+            switch (message.kind) {
+                .MESSAGE_TYPE_RESPONSE => return decodeBody(
+                    bep.Response,
+                    message_allocator,
+                    message.body,
+                ),
+                .MESSAGE_TYPE_PING, .MESSAGE_TYPE_DOWNLOAD_PROGRESS => {},
+                .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
+                else => return error.UnexpectedMessage,
+            }
+        }
+        return error.TooManyMessages;
+    }
+
+    fn accept(self: *Pipeline, response: *const bep.Response) !void {
+        const block_no = try self.window.take(response.id);
+        if (response.code != .ERROR_CODE_NO_ERROR) {
+            try self.drain();
+            return error.ResponseCodeError;
+        }
+        const block = try self.blockFor(block_no);
+        try validatePayload(response.data, block);
+        const offset: u64 = @intCast(block.offset);
+        try self.output.writePositionalAll(self.io, response.data, offset);
+        self.channel.network_blocks += 1;
+        if (self.channel.network_blocks == 1) {
+            try pauseAfterFirstBlock(self.io, self.state);
+        }
+    }
+
+    /// Stop issuing and consume every outstanding reply before a watch retry.
+    fn drain(self: *Pipeline) !void {
+        while (self.window.pending()) {
+            const response = try self.receive();
+            const block_no = try self.window.take(response.id);
+            if (response.code != .ERROR_CODE_NO_ERROR) continue;
+            const block = try self.blockFor(block_no);
+            try validatePayload(response.data, block);
+        }
+    }
+
+    fn writeReused(
+        self: *Pipeline,
+        source_block: *const BlockInfo,
+        target_block: *const BlockInfo,
+    ) !void {
+        if (self.source_handle == null) {
+            const info = self.source.?;
+            self.source_handle = try openRegular(self.io, self.share, info.name, info.size);
+        }
+        try self.channel.writeReused(
+            self.io,
+            self.output,
+            self.source_handle.?,
+            source_block,
+            target_block,
+        );
+    }
+
+    fn blockFor(self: *Pipeline, block_no: u32) !*const BlockInfo {
+        const block_count: u32 = @intCast(self.target.blocks.len);
+        if (block_no >= block_count) return error.ResponseIdMismatch;
+        const index: usize = @intCast(block_no);
+        return &self.target.blocks[index];
+    }
+};
+
+fn validatePayload(data: []const u8, block: *const BlockInfo) !void {
+    const expected_len: usize = @intCast(block.size);
+    if (data.len != expected_len) return error.ResponseLengthMismatch;
+    try verifyHash(data, block.hash);
+}
 
 fn matchingBlock(source: ?FileInfo, target: *const BlockInfo) ?BlockInfo {
     const info = source orelse return null;
@@ -1212,4 +1304,8 @@ test "block stage and serve reject directory and symlink records" {
         ));
         try testing.expectEqual(@as(usize, 0), sent.written().len);
     }
+}
+
+test {
+    _ = @import("pipeline_test.zig");
 }

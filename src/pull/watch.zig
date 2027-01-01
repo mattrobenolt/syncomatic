@@ -52,7 +52,17 @@ const stock_batch_files: u32 = 1000;
 const stock_batch_blocks: u32 = 5000;
 
 const PassKind = enum { ready, tick };
-const ResponseMode = enum { ignore, deliver };
+const ResponseMode = enum {
+    reject,
+    deliver,
+
+    fn dispatch(self: ResponseMode, message: wire.Message) !?wire.Message {
+        return switch (self) {
+            .deliver => message,
+            .reject => error.ResponseIdMismatch,
+        };
+    }
+};
 
 const Counts = struct {
     received: u64 = 0,
@@ -304,7 +314,7 @@ const Session = struct {
 
     fn serviceOne(self: *Session) !bool {
         const message = try self.nextMessage() orelse return false;
-        _ = try self.handleMessage(message, .ignore);
+        _ = try self.handleMessage(message, .reject);
         return true;
     }
 
@@ -371,7 +381,7 @@ const Session = struct {
             },
             .MESSAGE_TYPE_PING => _ = try session.decodeBody(bep.Ping, decode, message.body),
             .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
-            .MESSAGE_TYPE_RESPONSE => if (mode == .deliver) return message,
+            .MESSAGE_TYPE_RESPONSE => return mode.dispatch(message),
             .MESSAGE_TYPE_DOWNLOAD_PROGRESS => {},
         }
         return null;
@@ -485,9 +495,20 @@ pub fn run(
 fn fetchReceive(context: *anyopaque, gpa: Allocator) anyerror!wire.Message {
     _ = gpa;
     const self: *Session = @ptrCast(@alignCast(context));
+    const started: Timestamp = .now(self.io, .awake);
     while (true) {
-        if (try self.receiveOne(.deliver)) |message| return message;
+        const response = try self.receiveOne(.deliver);
+        const now: Timestamp = .now(self.io, .awake);
+        try checkResponseDeadline(started, now);
+        if (response) |message| return message;
     }
+}
+
+/// Non-response traffic keeps last_message fresh, so the next response needs
+/// its own monotonic budget to bound an otherwise open-ended wait.
+fn checkResponseDeadline(started: Timestamp, now: Timestamp) !void {
+    if (started.durationTo(now).toSeconds() < peer_stall_seconds) return;
+    return error.PeerStalled;
 }
 
 test "borrowed pass storage survives reset and arena deinit" {
@@ -520,6 +541,32 @@ test "stock-sized batches extend draining until a later frame or quiet" {
     try testing.expect(batchMayContinue(&full_blocks));
     const partial_blocks = [_]FileInfo{.{ .blocks = block_storage[0 .. stock_batch_blocks - 1] }};
     try testing.expect(!batchMayContinue(&partial_blocks));
+}
+
+test "unsolicited responses are rejected outside fetchReceive" {
+    const message: wire.Message = .{
+        .kind = .MESSAGE_TYPE_RESPONSE,
+        .body = "abc",
+    };
+    const delivered = (try ResponseMode.deliver.dispatch(message)) orelse {
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(.MESSAGE_TYPE_RESPONSE, delivered.kind);
+    try testing.expectEqualStrings("abc", delivered.body);
+    try testing.expectError(error.ResponseIdMismatch, ResponseMode.reject.dispatch(message));
+}
+
+test "response wait deadline expires at peer_stall_seconds despite traffic" {
+    const started: Timestamp = .zero;
+    try checkResponseDeadline(started, started.addDuration(.fromSeconds(peer_stall_seconds - 1)));
+    try testing.expectError(
+        error.PeerStalled,
+        checkResponseDeadline(started, started.addDuration(.fromSeconds(peer_stall_seconds))),
+    );
+    try testing.expectError(
+        error.PeerStalled,
+        checkResponseDeadline(started, started.addDuration(.fromSeconds(peer_stall_seconds + 1))),
+    );
 }
 
 test {
