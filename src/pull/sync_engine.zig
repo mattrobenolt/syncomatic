@@ -21,7 +21,6 @@ const builtin = @import("builtin");
 const bep = @import("bep");
 const BlockInfo = bep.messages.BlockInfo;
 const Counter = bep.messages.Counter;
-const FileInfo = bep.messages.FileInfo;
 const Vector = bep.messages.Vector;
 const testingx = @import("testingx");
 
@@ -29,6 +28,7 @@ const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
 const ignore = @import("ignore.zig");
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const mirror = @import("mirror.zig");
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");

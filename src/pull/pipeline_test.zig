@@ -13,10 +13,10 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const pb = @import("protobuf");
 
 const blocks = @import("blocks.zig");
+const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 const wire = @import("wire.zig");
 

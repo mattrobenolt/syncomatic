@@ -10,10 +10,8 @@ const mem = std.mem;
 const posix = std.posix;
 const testing = std.testing;
 
-const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
-
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const paths = @import("paths.zig");
 const scan = @import("scan.zig");
 

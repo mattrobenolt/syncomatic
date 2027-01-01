@@ -13,9 +13,10 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 
 const History = @import("history.zig").History;
+const metadata = @import("metadata.zig");
+const FileInfo = metadata.FileInfo;
 const mirror = @import("mirror.zig");
 const session = @import("session.zig");
 const sync_session = @import("sync_session.zig");
@@ -389,16 +390,19 @@ fn encodeBatch(
 ) !wire.Message {
     var encoded: Io.Writer.Allocating = .init(testing.allocator);
     defer encoded.deinit();
+    const wire_storage = try testing.allocator.alloc(bep.messages.FileInfo, files.len);
+    defer testing.allocator.free(wire_storage);
+    const wire_files = metadata.toBatch(wire_storage, files);
     if (kind == .MESSAGE_TYPE_INDEX) {
         try wire.send(&encoded.writer, kind, bep.Index{
             .folder = "interop",
-            .files = files,
+            .files = wire_files,
             .last_sequence = last,
         });
     } else {
         try wire.send(&encoded.writer, kind, bep.IndexUpdate{
             .folder = "interop",
-            .files = files,
+            .files = wire_files,
             .prev_sequence = previous,
             .last_sequence = last,
         });

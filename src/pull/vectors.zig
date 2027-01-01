@@ -14,10 +14,10 @@ const testing = std.testing;
 
 const bep = @import("bep");
 const Counter = bep.messages.Counter;
-const FileInfo = bep.messages.FileInfo;
 const Vector = bep.messages.Vector;
 const testingx = @import("testingx");
 
+const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 
 const max_counters = 64;

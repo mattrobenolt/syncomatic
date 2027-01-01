@@ -17,13 +17,14 @@ const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const stdio = @import("stdx").stdio;
 const testingx = @import("testingx");
 
 const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
 const max_files = @import("limits.zig").max_files;
+const metadata = @import("metadata.zig");
+const FileInfo = metadata.FileInfo;
 const scan = @import("scan.zig");
 const session = @import("session.zig");
 const sync_engine = @import("sync_engine.zig");
@@ -327,18 +328,20 @@ fn receiveRemote(
 pub fn decodeIndex(message: wire.Message, gpa: Allocator) !IndexView {
     if (message.kind == .MESSAGE_TYPE_INDEX) {
         const index = try session.decodeBody(bep.Index, gpa, message.body);
+        if (index.files.len > max_batch_files) return error.BatchTooLarge;
         return .{
             .folder = index.folder,
-            .files = index.files,
+            .files = try metadata.fromBatch(gpa, index.files),
             .previous_sequence = 0,
             .last_sequence = index.last_sequence,
         };
     }
     assert(message.kind == .MESSAGE_TYPE_INDEX_UPDATE);
     const index = try session.decodeBody(bep.IndexUpdate, gpa, message.body);
+    if (index.files.len > max_batch_files) return error.BatchTooLarge;
     return .{
         .folder = index.folder,
-        .files = index.files,
+        .files = try metadata.fromBatch(gpa, index.files),
         .previous_sequence = index.prev_sequence,
         .last_sequence = index.last_sequence,
     };
@@ -462,20 +465,22 @@ pub fn sendBatches(
 
     var start: usize = 0;
     var sent_sequence = previous_sequence;
+    var wire_files: [max_batch_files]bep.messages.FileInfo = undefined;
     while (start < files.len) {
         const end = announceBatchEnd(files, start);
         const batch = files[start..end];
+        const wire_batch = metadata.toBatch(wire_files[0..batch.len], batch);
         const last_sequence = batch[batch.len - 1].sequence;
         if (full and start == 0) {
             try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{
                 .folder = folder,
-                .files = batch,
+                .files = wire_batch,
                 .last_sequence = last_sequence,
             });
         } else {
             try wire.send(writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
                 .folder = folder,
-                .files = batch,
+                .files = wire_batch,
                 .prev_sequence = sent_sequence,
                 .last_sequence = last_sequence,
             });
@@ -503,6 +508,7 @@ fn announceBatchEnd(files: []const FileInfo, start: usize) usize {
         end += 1;
     }
     assert(end > start);
+    assert(end - start <= max_batch_files);
     return end;
 }
 
@@ -693,12 +699,12 @@ test "remote index spans batches, permits holes, and normalizes blocks hash" {
     try wire.send(&peer.writer, .MESSAGE_TYPE_PING, bep.Ping{});
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{first},
+        .files = &.{first.toWire()},
         .last_sequence = 1,
     });
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testTombstone("b", 3)},
+        .files = &.{testTombstone("b", 3).toWire()},
         .prev_sequence = 1,
         .last_sequence = 3,
     });
@@ -732,7 +738,7 @@ test "remote index preserves stock directory and symlink metadata" {
     defer peer.deinit();
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{ directory, link },
+        .files = &.{ directory.toWire(), link.toWire() },
         .last_sequence = 2,
     });
 
@@ -770,18 +776,18 @@ test "remote index filters invalid rows without trusting their metadata" {
     defer peer.deinit();
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{ ignored, invalid_delete },
+        .files = &.{ ignored.toWire(), invalid_delete.toWire() },
         .prev_sequence = 1,
         .last_sequence = 3,
     });
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testTombstone("b", 4)},
+        .files = &.{testTombstone("b", 4).toWire()},
         .prev_sequence = 3,
         .last_sequence = 4,
     });
@@ -814,18 +820,18 @@ test "remote index treats empty-vector tombstones as unknown" {
     defer peer.deinit();
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{unknown},
+        .files = &.{unknown.toWire()},
         .prev_sequence = 1,
         .last_sequence = 2,
     });
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testTombstone("b", 3)},
+        .files = &.{testTombstone("b", 3).toWire()},
         .prev_sequence = 2,
         .last_sequence = 3,
     });
@@ -855,7 +861,7 @@ test "remote index rejects wrong folder and update ordering" {
     defer wrong_folder.deinit();
     try wire.send(&wrong_folder.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "other",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try expectRemoteError(wrong_folder.written(), 1, 1, error.UnexpectedFolder);
@@ -864,7 +870,7 @@ test "remote index rejects wrong folder and update ordering" {
     defer update_first.deinit();
     try wire.send(&update_first.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try expectRemoteError(update_first.written(), 1, 1, error.ExpectedIndex);
@@ -873,12 +879,12 @@ test "remote index rejects wrong folder and update ordering" {
     defer bad_previous.deinit();
     try wire.send(&bad_previous.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try wire.send(&bad_previous.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testFile("b", 2)},
+        .files = &.{testFile("b", 2).toWire()},
         .prev_sequence = 0,
         .last_sequence = 2,
     });
@@ -890,7 +896,7 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     defer beyond.deinit();
     try wire.send(&beyond.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 2)},
+        .files = &.{testFile("a", 2).toWire()},
         .last_sequence = 2,
     });
     try expectRemoteError(beyond.written(), 1, 1, error.SequenceBeyondAdvertised);
@@ -899,7 +905,7 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     defer duplicate.deinit();
     try wire.send(&duplicate.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{ testFile("a", 1), testFile("a", 2) },
+        .files = &.{ testFile("a", 1).toWire(), testFile("a", 2).toWire() },
         .last_sequence = 2,
     });
     try expectRemoteError(duplicate.written(), 2, 1, error.DuplicateName);
@@ -912,7 +918,7 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     defer invalid_duplicate.deinit();
     try wire.send(&invalid_duplicate.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{ invalid_file, invalid_tombstone },
+        .files = &.{ invalid_file.toWire(), invalid_tombstone.toWire() },
         .last_sequence = 2,
     });
     try expectRemoteError(invalid_duplicate.written(), 2, 1, error.DuplicateName);
@@ -923,7 +929,7 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     defer unknown_name.deinit();
     try wire.send(&unknown_name.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{ testTombstone("a", 1), unknown_duplicate },
+        .files = &.{ testTombstone("a", 1).toWire(), unknown_duplicate.toWire() },
         .last_sequence = 2,
     });
     try expectRemoteError(unknown_name.written(), 2, 1, error.DuplicateName);
@@ -935,7 +941,7 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     defer hash_peer.deinit();
     try wire.send(&hash_peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{bad_hash},
+        .files = &.{bad_hash.toWire()},
         .last_sequence = 1,
     });
     try expectRemoteError(hash_peer.written(), 1, 1, error.InvalidBlockMap);
@@ -1014,6 +1020,28 @@ test "remote index enforces batch and message bounds" {
         validateBatch(view, 0, @intCast(files.len)),
     );
 
+    const wire_files = try testing.allocator.alloc(bep.messages.FileInfo, files.len);
+    defer testing.allocator.free(wire_files);
+    _ = metadata.toBatch(wire_files, &files);
+    var too_large: Io.Writer.Allocating = .init(testing.allocator);
+    defer too_large.deinit();
+    try wire.send(&too_large.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = wire_files,
+        .last_sequence = @intCast(files.len),
+    });
+    try expectRemoteError(too_large.written(), @intCast(files.len), 1, error.BatchTooLarge);
+
+    // Oversized input is rejected before folder validation and projection.
+    var wrong_folder: Io.Writer.Allocating = .init(testing.allocator);
+    defer wrong_folder.deinit();
+    try wire.send(&wrong_folder.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "other",
+        .files = wire_files,
+        .last_sequence = @intCast(files.len),
+    });
+    try expectRemoteError(wrong_folder.written(), @intCast(files.len), 1, error.BatchTooLarge);
+
     var pings: Io.Writer.Allocating = .init(testing.allocator);
     defer pings.deinit();
     try wire.send(&pings.writer, .MESSAGE_TYPE_PING, bep.Ping{});
@@ -1046,7 +1074,7 @@ test "remote receive uses bounded round and per-message storage" {
     defer peer.deinit();
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
 
@@ -1113,7 +1141,7 @@ test "maximum tree round trips through stock batches with sequence holes" {
     var start: usize = 0;
     while (start < files.len) {
         const message = try wire.receive(&reader, decode_arena.allocator());
-        var batch_files: []const FileInfo = undefined;
+        var batch_files: []const bep.messages.FileInfo = undefined;
         var last_sequence: i64 = undefined;
         if (start == 0) {
             try testing.expectEqual(.MESSAGE_TYPE_INDEX, message.kind);
@@ -1183,12 +1211,12 @@ test "remote index rejects malformed sequence boundaries across batches" {
     defer bad_last.deinit();
     try wire.send(&bad_last.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 1)},
+        .files = &.{testFile("a", 1).toWire()},
         .last_sequence = 1,
     });
     try wire.send(&bad_last.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testFile("b", 2)},
+        .files = &.{testFile("b", 2).toWire()},
         .prev_sequence = 1,
         .last_sequence = 3,
     });
@@ -1198,12 +1226,12 @@ test "remote index rejects malformed sequence boundaries across batches" {
     defer regression.deinit();
     try wire.send(&regression.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
-        .files = &.{testFile("a", 2)},
+        .files = &.{testFile("a", 2).toWire()},
         .last_sequence = 2,
     });
     try wire.send(&regression.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{ testFile("b", 1), testFile("c", 3) },
+        .files = &.{ testFile("b", 1).toWire(), testFile("c", 3).toWire() },
         .prev_sequence = 2,
         .last_sequence = 3,
     });
@@ -1231,7 +1259,7 @@ test "serve ignores sane updates, answers requests, and stops at close" {
     try wire.send(&peer.writer, .MESSAGE_TYPE_PING, bep.Ping{});
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{testTombstone("b", 2)},
+        .files = &.{testTombstone("b", 2).toWire()},
         .prev_sequence = 1,
         .last_sequence = 2,
     });
@@ -1284,7 +1312,7 @@ test "serve accepts filtered index updates without applying them" {
     defer peer.deinit();
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = &.{ ignored, unknown },
+        .files = &.{ ignored.toWire(), unknown.toWire() },
         .prev_sequence = 1,
         .last_sequence = 3,
     });

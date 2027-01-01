@@ -30,7 +30,6 @@ const testing = std.testing;
 const builtin = @import("builtin");
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const stdio = @import("stdx").stdio;
 const testingx = @import("testingx");
 
@@ -42,6 +41,8 @@ const history_mod = @import("history.zig");
 const History = history_mod.History;
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
+const metadata = @import("metadata.zig");
+const FileInfo = metadata.FileInfo;
 const mirror = @import("mirror.zig");
 const monitor_mod = @import("monitor.zig");
 const Plan = monitor_mod.Plan;
@@ -723,9 +724,11 @@ fn encodeWatchUpdate(
 ) !wire.Message {
     var encoded: Io.Writer.Allocating = .init(testing.allocator);
     defer encoded.deinit();
+    const wire_storage = try testing.allocator.alloc(bep.messages.FileInfo, files.len);
+    defer testing.allocator.free(wire_storage);
     try wire.send(&encoded.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
         .folder = "interop",
-        .files = files,
+        .files = metadata.toBatch(wire_storage, files),
         .prev_sequence = previous,
         .last_sequence = last,
     });

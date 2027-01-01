@@ -12,11 +12,11 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const testingx = @import("testingx");
 
 const History = @import("history.zig").History;
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const mirror = @import("mirror.zig");
 
 const test_local_id: [32]u8 = testingx.hex(

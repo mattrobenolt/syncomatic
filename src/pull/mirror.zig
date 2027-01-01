@@ -13,13 +13,13 @@ const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const index = @import("index");
 const Cursor = @import("index").Cursor;
 const testingx = @import("testingx");
 
 const History = @import("history.zig").History;
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 
 const local_slot: u8 = 0;

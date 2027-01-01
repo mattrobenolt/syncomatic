@@ -18,11 +18,11 @@ const builtin = @import("builtin");
 
 const bep = @import("bep");
 const BlockInfo = bep.messages.BlockInfo;
-const FileInfo = bep.messages.FileInfo;
 const pb = @import("protobuf");
 const testingx = @import("testingx");
 
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");
 const Window = @import("request_window.zig").Window;

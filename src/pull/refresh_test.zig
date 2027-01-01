@@ -7,11 +7,10 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
 
-const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const testingx = @import("testingx");
 
 const ignore = @import("ignore.zig");
+const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 
 const max_file_size: u64 = 8 * 1024 * 1024;

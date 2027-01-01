@@ -15,11 +15,11 @@ const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const directory_type = bep.messages.FileInfoType.FILE_INFO_TYPE_DIRECTORY;
 const testingx = @import("testingx");
 
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const paths = @import("paths.zig");
 const scan = @import("scan.zig");
 

@@ -17,7 +17,6 @@ const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
-const FileInfo = bep.messages.FileInfo;
 const index = @import("index");
 const pb = @import("protobuf");
 const testingx = @import("testingx");
@@ -25,6 +24,7 @@ const testingx = @import("testingx");
 const collect = @import("collect.zig");
 const max_files = @import("limits.zig").max_files;
 const pass_bytes = @import("limits.zig").pass_bytes;
+const FileInfo = @import("metadata.zig").FileInfo;
 const pack_mod = @import("pack.zig");
 const watch_memory = @import("watch_memory.zig");
 
@@ -332,13 +332,14 @@ pub const History = struct {
     /// Append the object without syncing; sync the pack before committing it.
     pub fn stageObject(self: *History, file: FileInfo) !index.Entry {
         const sequence = try validateFile(file);
+        const wire_file = file.toWire();
         const options: pb.EncodeOptions = .{ .write_defaults = false };
-        const encoded_size = pb.encodedSize(FileInfo, file, options);
+        const encoded_size = pb.encodedSize(bep.messages.FileInfo, wire_file, options);
         if (encoded_size > object_size_max) return error.ObjectTooLarge;
 
         const bytes = try self.encodeBytes(encoded_size);
         var writer: Io.Writer = .fixed(bytes);
-        try pb.encode(FileInfo, file, options, &writer);
+        try pb.encode(bep.messages.FileInfo, wire_file, options, &writer);
         assert(writer.buffered().len == bytes.len);
 
         const digest = try self.pack.put(bytes);
@@ -382,7 +383,8 @@ pub const History = struct {
         // Reuse the encoded-object buffer across rows, so decoded strings and bytes must be copied.
         var reader: Io.Reader = .fixed(bytes);
         const options: pb.DecodeOptions = .{ .validate_utf8 = true };
-        const file = try pb.decodeLeaky(FileInfo, self.arena, &reader, options);
+        const decoded = try pb.decodeLeaky(bep.messages.FileInfo, self.arena, &reader, options);
+        const file: FileInfo = try .fromWire(self.arena, decoded);
         if (!mem.eql(u8, file.name, path)) return error.ObjectNameMismatch;
         const sequence = try validateFile(file);
         if (sequence != entry.sequence) return error.SequenceMismatch;
@@ -702,7 +704,7 @@ fn validateLocalScan(arena: Allocator, files: []const FileInfo) !void {
         const sequence = try validateFile(file);
         if (sequence <= previous) return error.NonIncreasingSequence;
         previous = sequence;
-        if (pb.encodedSize(FileInfo, file, options) > object_size_max) {
+        if (pb.encodedSize(bep.messages.FileInfo, file.toWire(), options) > object_size_max) {
             return error.ObjectTooLarge;
         }
         const entry = try names.getOrPut(file.name);
@@ -1199,7 +1201,17 @@ test "reopen preserves full objects, tombstones, and pending transitions" {
     var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const live = testFile("alpha.txt", 1);
+    const platform: bep.messages.PlatformData = .{
+        .unix = .{ .uid = 1000, .gid = 1001 },
+    };
+    const unknown = [_]pb.Unknown.Record{.{
+        .varint = .{ .number = 2000, .value = 99 },
+    }};
+    var live = testFile("alpha.txt", 1);
+    live.invalid = true;
+    live.local_flags = 17;
+    live.platform = &platform;
+    live.unknown = .{ .records = &unknown };
     var tombstone = testFile("gone.txt", 2);
     tombstone.deleted = true;
     tombstone.size = 0;
@@ -1244,6 +1256,11 @@ test "reopen preserves full objects, tombstones, and pending transitions" {
         try testing.expect(files[1].deleted);
         try testing.expectEqual(@as(u64, 9), files[0].version.?.counters[0].value);
         try testing.expectEqualSlices(u8, test_blocks[0].hash, files[0].blocks[0].hash);
+        try testing.expect(files[0].invalid);
+        try testing.expectEqual(@as(u32, 17), files[0].local_flags);
+        try testing.expectEqual(@as(i32, 1001), files[0].platform.?.unix.?.gid);
+        try testing.expectEqual(@as(usize, 1), files[0].unknown.records.len);
+        try testing.expect(files[1].platform == null);
         try testing.expectEqualStrings("pending.txt", (try history.pending()).?.name);
         try testing.expectError(error.PendingConflict, history.prepare(testFile("other.txt", 4)));
         try history.save(pending_file);
@@ -1537,8 +1554,8 @@ test "scan verifies payloads again after a successful scan" {
     try testing.expectEqual(@as(usize, 2), (try history.load()).len);
 
     const first_size: u64 = @intCast(pb.encodedSize(
-        FileInfo,
-        first,
+        bep.messages.FileInfo,
+        first.toWire(),
         .{ .write_defaults = false },
     ));
     const second_payload = pack_test_header_size + first_size + pack_test_header_size;
@@ -2068,10 +2085,12 @@ test "readObject rejects malformed, oversized, and inconsistent input" {
 
     var invalid = testFile("invalid.txt", 1);
     invalid.size = -1;
+    const invalid_wire = invalid.toWire();
     const options: pb.EncodeOptions = .{ .write_defaults = false };
-    const invalid_bytes = try gpa.alloc(u8, pb.encodedSize(FileInfo, invalid, options));
+    const invalid_size = pb.encodedSize(bep.messages.FileInfo, invalid_wire, options);
+    const invalid_bytes = try gpa.alloc(u8, invalid_size);
     var writer: Io.Writer = .fixed(invalid_bytes);
-    try pb.encode(FileInfo, invalid, options, &writer);
+    try pb.encode(bep.messages.FileInfo, invalid_wire, options, &writer);
     const invalid_entry = try addReadObject(&history, invalid_bytes);
     try testing.expectError(
         error.InvalidFile,
@@ -2201,5 +2220,6 @@ test "fresh open rejects and preserves interrupted transfer files" {
 }
 
 test {
+    _ = @import("metadata.zig");
     _ = @import("scan_batch_test.zig");
 }

@@ -13,11 +13,11 @@ const sort = std.sort;
 
 const bep = @import("bep");
 const BlockInfo = bep.messages.BlockInfo;
-const FileInfo = bep.messages.FileInfo;
 const testingx = @import("testingx");
 
 const idle = @import("idle.zig");
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 
 const hash_length: u32 = 32;

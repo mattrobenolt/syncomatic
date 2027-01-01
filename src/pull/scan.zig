@@ -19,12 +19,12 @@ const time = std.time;
 
 const bep = @import("bep");
 const BlockInfo = bep.messages.BlockInfo;
-const FileInfo = bep.messages.FileInfo;
 const FileInfoType = bep.messages.FileInfoType;
 const testingx = @import("testingx");
 
 const ignore = @import("ignore.zig");
 const max_files = @import("limits.zig").max_files;
+const FileInfo = @import("metadata.zig").FileInfo;
 const paths = @import("paths.zig");
 
 const marker_name = ".stfolder";
