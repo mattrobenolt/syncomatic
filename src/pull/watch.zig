@@ -8,15 +8,15 @@
 //! uncooperative writers are not supported.
 //!
 //! A native monitor gates idle passes. Quiet ticks skip the scan; path hints
-//! refresh their prefixes in the spare arena, while ticks with full demand
-//! run a complete exact scan. A scoped pass opens a fresh History under the
+//! refresh their prefixes, while ticks with full demand run a complete exact
+//! scan in the scratch arena. A scoped pass opens a fresh History under the
 //! same held lock and falls back to a full reconcile when its scope or remote
 //! actions are ambiguous. Unchanged scans keep the open History and advertised
-//! snapshot; only changed observations reopen it. Two fixed pass arenas retain
-//! the previous advertised snapshot while the next snapshot is built; one
-//! borrows the Folder's offline storage because offline scans and connected
-//! sessions never overlap. Receive and decode scratch remain separate during
-//! interleaved block-fetch traffic.
+//! snapshot; only changed observations reopen it. One work arena borrows the
+//! Folder's offline storage for every History open, reconcile, and retry. The
+//! independent advertised snapshot survives work resets and failed passes.
+//! Receive and decode scratch remain separate during interleaved block-fetch
+//! traffic.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -34,12 +34,12 @@ const FileInfo = bep.messages.FileInfo;
 const stdio = @import("stdx").stdio;
 const testingx = @import("testingx");
 
+const advertised_mod = @import("advertised.zig");
 const blocks = @import("blocks.zig");
 const collect = @import("collect.zig");
 const Folder = @import("folder.zig").Folder;
 const history_mod = @import("history.zig");
 const History = history_mod.History;
-const idle = @import("idle.zig");
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
 const pass_bytes = @import("limits.zig").pass_bytes;
@@ -123,8 +123,8 @@ const Session = struct {
     gpa: Allocator,
     io: Io,
     owner: *Folder,
-    arenas: [2]PassArena,
-    arena_index: u1,
+    work: PassArena,
+    scratch: PassArena,
     inbox_storage: []u8,
     decode_storage: []u8,
     inbox: Inbox,
@@ -133,8 +133,7 @@ const Session = struct {
     locked: bool,
     link: watch_protocol.Link,
     local_generation: u64,
-    advertised: []const FileInfo,
-    current_is_advertised: bool,
+    advertised: advertised_mod.Snapshot,
     full_batch_pending: bool,
     counts: Counts,
     dirty: bool,
@@ -148,9 +147,9 @@ const Session = struct {
         writer: *Io.Writer,
         owner: *Folder,
     ) !Session {
-        var first: PassArena = try .init(gpa);
-        errdefer first.deinit(gpa);
-        const second: PassArena = .borrow(owner.offline_storage);
+        var scratch: PassArena = try .init(gpa);
+        errdefer scratch.deinit(gpa);
+        const work: PassArena = .borrow(owner.offline_storage);
         const inbox_storage = try gpa.alloc(u8, message_memory_size);
         errdefer gpa.free(inbox_storage);
         const decode_storage = try gpa.alloc(u8, message_memory_size);
@@ -159,8 +158,8 @@ const Session = struct {
             .gpa = gpa,
             .io = io,
             .owner = owner,
-            .arenas = .{ first, second },
-            .arena_index = 0,
+            .work = work,
+            .scratch = scratch,
             .inbox_storage = inbox_storage,
             .decode_storage = decode_storage,
             .inbox = undefined,
@@ -169,8 +168,7 @@ const Session = struct {
             .locked = false,
             .link = undefined,
             .local_generation = 0,
-            .advertised = &.{},
-            .current_is_advertised = false,
+            .advertised = .empty,
             .full_batch_pending = false,
             .counts = .{},
             .dirty = false,
@@ -184,10 +182,11 @@ const Session = struct {
         self.inbox.deinit();
         self.closeHistory();
         self.releaseLock();
+        self.advertised.deinit(self.gpa);
         self.gpa.free(self.decode_storage);
         self.gpa.free(self.inbox_storage);
-        self.arenas[1].deinit(self.gpa);
-        self.arenas[0].deinit(self.gpa);
+        self.scratch.deinit(self.gpa);
+        self.work.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -216,10 +215,8 @@ const Session = struct {
 
     fn resetHistoryArena(self: *Session) void {
         self.closeHistory();
-        if (self.current_is_advertised) self.arena_index ^= 1;
-        self.current_is_advertised = false;
-        // A failed pass reuses its arena; the other retains the live snapshot.
-        self.arenas[self.arena_index].reset();
+        // The independent advertised snapshot remains live across every retry.
+        self.work.reset();
     }
 
     fn renewHistory(self: *Session) !void {
@@ -242,6 +239,8 @@ const Session = struct {
         _ = try collect.sweep(self.arena(), self.io, self.currentHistory());
         // A blocked peer must not exclude cooperative local writers.
         self.releaseLock();
+        var candidate: advertised_mod.Snapshot = try .init(self.gpa, files);
+        errdefer candidate.deinit(self.gpa);
         const sent = try watch_protocol.announce(
             &self.link,
             self.channel.writer,
@@ -249,8 +248,9 @@ const Session = struct {
             files,
         );
         self.counts.sent = @intCast(sent);
-        self.advertised = files;
-        self.current_is_advertised = true;
+        var retired = self.advertised;
+        self.advertised = candidate;
+        retired.deinit(self.gpa);
     }
 
     fn reconcileInput(self: *Session, input: ReconcileInput, remote: []const FileInfo) ![]FileInfo {
@@ -319,14 +319,13 @@ const Session = struct {
     }
 
     fn tickAt(self: *Session, now: Timestamp) !void {
-        assert(self.current_is_advertised);
+        assert(self.history != null);
         try self.acquirePass();
         errdefer self.releaseLock();
-        const spare_index = self.arena_index ^ 1;
-        self.arenas[spare_index].reset();
-        const spare = self.arenas[spare_index].allocator();
+        self.scratch.reset();
+        const scratch = self.scratch.allocator();
         try history_mod.checkBinding(
-            spare,
+            scratch,
             self.io,
             self.owner.state,
             self.owner.local_id,
@@ -335,7 +334,7 @@ const Session = struct {
             self.owner.share,
         );
         const plan: Plan = if (self.owner.monitor) |*monitor|
-            try monitor.plan(spare, now)
+            try monitor.plan(scratch, now)
         else
             .full;
         switch (plan) {
@@ -344,15 +343,15 @@ const Session = struct {
                     self.releaseLock();
                     return;
                 }
-                try self.scopedPass(spare_index, &.{}, now);
+                try self.scopedPass(&.{}, now);
             },
-            .paths => |prefixes| try self.scopedPass(spare_index, prefixes, now),
+            .paths => |prefixes| try self.scopedPass(prefixes, now),
             .full => {
                 if (self.dirty) {
                     try self.dirtyFullPass(now);
                     return;
                 }
-                try self.fullPass(spare_index, now);
+                try self.fullPass(now);
             },
         }
     }
@@ -366,33 +365,25 @@ const Session = struct {
         if (self.owner.monitor) |*monitor| monitor.scanned(now);
     }
 
-    fn fullPass(self: *Session, spare_index: u1, now: Timestamp) !void {
-        const spare = self.arenas[spare_index].allocator();
-        const observed = try scan.snapshot(spare, self.io, self.owner.share);
+    fn fullPass(self: *Session, now: Timestamp) !void {
+        const observed = try scan.snapshot(self.scratch.allocator(), self.io, self.owner.share);
         if (self.owner.monitor) |*monitor| monitor.scanned(now);
-        if (try idle.unchanged(spare, self.advertised, observed)) {
+        if (try self.advertised.unchanged(observed)) {
             self.releaseLock();
             return;
         }
-        // The scan already lives in the spare arena; open the next History
-        // there and reconcile it under this same lock.
-        self.arena_index = spare_index;
-        self.current_is_advertised = false;
-        self.closeHistory();
-        self.history = try self.owner.openHistory(spare);
+        // Reuse the complete scratch observation after resetting only work.
+        self.resetHistoryArena();
+        self.history = try self.owner.openHistory(self.arena());
         try self.reconcileWithRetry(observed);
     }
 
     fn scopedPass(
         self: *Session,
-        spare_index: u1,
         prefixes: []const []const u8,
         now: Timestamp,
     ) !void {
-        // Invalidate and switch before any path that may release edit.lock.
-        self.arena_index = spare_index;
-        self.current_is_advertised = false;
-        self.closeHistory();
+        self.resetHistoryArena();
         self.history = try self.owner.openHistory(self.arena());
         self.reconcilePass(.{ .scoped = prefixes }) catch |err| switch (err) {
             error.FullScanRequired => {
@@ -503,11 +494,20 @@ const Session = struct {
             },
             .MESSAGE_TYPE_REQUEST => {
                 const request = try session.decodeBody(bep.Request, decode, message.body);
+                var block_storage: [64]bep.messages.BlockInfo = undefined;
+                var selected: [1]FileInfo = undefined;
+                const files: []const FileInfo = if (self.advertised.find(
+                    request.name,
+                    &block_storage,
+                )) |file| blk: {
+                    selected[0] = file;
+                    break :blk &selected;
+                } else &.{};
                 try self.channel.serveWatch(
                     decode,
                     self.io,
                     self.owner.share,
-                    self.advertised,
+                    files,
                     request,
                 );
             },
@@ -571,7 +571,7 @@ const Session = struct {
     }
 
     fn arena(self: *Session) Allocator {
-        return self.arenas[self.arena_index].allocator();
+        return self.work.allocator();
     }
 };
 
@@ -702,7 +702,7 @@ fn initTestOwner(owner: *Folder, state: Io.Dir, share: Io.Dir) !void {
     errdefer edit_file.close(testing.io);
     const folder = try testing.allocator.dupe(u8, "interop");
     errdefer testing.allocator.free(folder);
-    const offline_storage = try testing.allocator.alloc(u8, 64);
+    const offline_storage = try testing.allocator.alloc(u8, test_pass_storage_size);
     errdefer testing.allocator.free(offline_storage);
     owner.* = .{
         .gpa = testing.allocator,
@@ -736,11 +736,12 @@ fn writeTestFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
     });
 }
 
-fn findAdvertisedRow(rows: []const FileInfo, name: []const u8) !FileInfo {
-    for (rows) |row| {
-        if (mem.eql(u8, row.name, name)) return row;
-    }
-    return error.TestUnexpectedResult;
+fn findAdvertisedRow(
+    snapshot: *const advertised_mod.Snapshot,
+    name: []const u8,
+    block_storage: *[64]bep.messages.BlockInfo,
+) !FileInfo {
+    return snapshot.find(name, block_storage) orelse error.TestUnexpectedResult;
 }
 
 fn requireLinux() !void {
@@ -753,7 +754,7 @@ const TestWatch = struct {
     owner: Folder,
     reader: Io.Reader,
     writer: Io.Writer.Allocating,
-    arena_storage: [2][]u8,
+    scratch_storage: []u8,
     inbox_storage: []u8,
     decode_storage: []u8,
     session: Session,
@@ -769,10 +770,8 @@ const TestWatch = struct {
         self.reader = .fixed("");
         self.writer = .init(testing.allocator);
         errdefer self.writer.deinit();
-        self.arena_storage[0] = try testing.allocator.alloc(u8, test_pass_storage_size);
-        errdefer testing.allocator.free(self.arena_storage[0]);
-        self.arena_storage[1] = try testing.allocator.alloc(u8, test_pass_storage_size);
-        errdefer testing.allocator.free(self.arena_storage[1]);
+        self.scratch_storage = try testing.allocator.alloc(u8, test_pass_storage_size);
+        errdefer testing.allocator.free(self.scratch_storage);
         self.inbox_storage = try testing.allocator.alloc(u8, test_scratch_size);
         errdefer testing.allocator.free(self.inbox_storage);
         self.decode_storage = try testing.allocator.alloc(u8, test_scratch_size);
@@ -781,19 +780,12 @@ const TestWatch = struct {
             .gpa = testing.allocator,
             .io = testing.io,
             .owner = &self.owner,
-            .arenas = .{
-                .{
-                    .storage = self.arena_storage[0],
-                    .fixed = .init(self.arena_storage[0]),
-                    .ownership = .owned,
-                },
-                .{
-                    .storage = self.arena_storage[1],
-                    .fixed = .init(self.arena_storage[1]),
-                    .ownership = .owned,
-                },
+            .work = .borrow(self.owner.offline_storage),
+            .scratch = .{
+                .storage = self.scratch_storage,
+                .fixed = .init(self.scratch_storage),
+                .ownership = .owned,
             },
-            .arena_index = 0,
             .inbox_storage = self.inbox_storage,
             .decode_storage = self.decode_storage,
             .inbox = undefined,
@@ -810,8 +802,7 @@ const TestWatch = struct {
                 .full_snapshot = false,
             },
             .local_generation = 0,
-            .advertised = &.{},
-            .current_is_advertised = false,
+            .advertised = .empty,
             .full_batch_pending = false,
             .counts = .{},
             .dirty = false,
@@ -840,32 +831,10 @@ const TestWatch = struct {
     fn prepareFirstPass(self: *TestWatch) !void {
         const active = &self.session;
         active.history = try self.owner.openHistory(active.arena());
-        const files = blk: {
-            try self.owner.lock_file.lock(testing.io, .exclusive);
-            defer self.owner.lock_file.unlock(testing.io);
-            active.local_generation = try self.owner.generation();
-            const rows = try sync_engine.reconcileObserved(
-                active.arena(),
-                testing.io,
-                self.owner.share,
-                self.owner.state,
-                active.currentHistory(),
-                &active.channel,
-                self.owner.local_id,
-                &.{},
-                null,
-            );
-            _ = try collect.sweep(active.arena(), testing.io, active.currentHistory());
-            break :blk rows;
-        };
-        _ = try watch_protocol.announce(
-            &active.link,
-            &self.writer.writer,
-            self.owner.folder,
-            files,
-        );
-        active.advertised = files;
-        active.current_is_advertised = true;
+        try self.owner.lock_file.lock(testing.io, .exclusive);
+        active.locked = true;
+        active.local_generation = try self.owner.generation();
+        try active.reconcilePass(.{ .full = null });
         active.counts = .{};
     }
 
@@ -876,7 +845,7 @@ const TestWatch = struct {
         const writer_length = self.writer.written().len;
         try self.session.tickAt(now);
         try testing.expect(!self.session.locked);
-        try testing.expect(self.session.current_is_advertised);
+        try testing.expect(self.session.history != null);
         try testing.expectEqual(writer_length, self.writer.written().len);
     }
 
@@ -884,19 +853,16 @@ const TestWatch = struct {
     fn expectQuietTick(self: *TestWatch, now: Timestamp) !void {
         const active = &self.session;
         const writer_length = self.writer.written().len;
-        const advertised = active.advertised;
-        const arena_index = active.arena_index;
-        const history_end = active.arenas[arena_index].fixed.end_index;
+        const advertised_count = active.advertised.count();
+        const history_end = active.work.fixed.end_index;
         const counts = active.counts;
         const last_scan = if (active.owner.monitor) |*monitor| monitor.last_scan else null;
         try active.tickAt(now);
         try testing.expect(!active.locked);
-        try testing.expect(active.current_is_advertised);
         try testing.expect(active.history != null);
-        try testing.expectEqual(arena_index, active.arena_index);
         try testing.expectEqual(writer_length, self.writer.written().len);
-        try testing.expectEqual(advertised.ptr, active.advertised.ptr);
-        try testing.expectEqual(history_end, active.arenas[arena_index].fixed.end_index);
+        try testing.expectEqual(advertised_count, active.advertised.count());
+        try testing.expectEqual(history_end, active.work.fixed.end_index);
         try testing.expectEqual(counts, active.counts);
         const after_scan = if (active.owner.monitor) |*monitor| monitor.last_scan else null;
         try testing.expect(last_scan != null);
@@ -905,60 +871,58 @@ const TestWatch = struct {
     }
 };
 
-test "unchanged idle tick keeps history arena and resets spare next use" {
+test "unchanged idle tick keeps history and resets scratch for each scan" {
     var harness: TestWatch = undefined;
     try harness.init();
     defer harness.deinit();
     try writeTestFile(harness.share.dir, "file.txt", "same");
     try harness.prepareFirstPass();
     const active = &harness.session;
-    const history_end = active.arenas[0].fixed.end_index;
+    const history_end = active.work.fixed.end_index;
     const writer_length = harness.writer.written().len;
-    const advertised = active.advertised;
+    const advertised_count = active.advertised.count();
 
     try active.tick();
     try testing.expect(!active.locked);
-    try testing.expectEqual(@as(u1, 0), active.arena_index);
-    try testing.expect(active.current_is_advertised);
     try testing.expect(active.history != null);
-    try testing.expectEqual(history_end, active.arenas[0].fixed.end_index);
-    try testing.expect(active.arenas[1].fixed.end_index > 0);
+    try testing.expectEqual(history_end, active.work.fixed.end_index);
+    try testing.expect(active.scratch.fixed.end_index > 0);
     try testing.expectEqual(writer_length, harness.writer.written().len);
-    try testing.expectEqual(advertised.ptr, active.advertised.ptr);
-    try testing.expectEqual(advertised.len, active.advertised.len);
+    try testing.expectEqual(advertised_count, active.advertised.count());
     try testing.expectEqual(Counts{}, active.counts);
 
-    const spare_end = active.arenas[1].fixed.end_index;
+    const scratch_end = active.scratch.fixed.end_index;
     try active.tick();
-    try testing.expectEqual(spare_end, active.arenas[1].fixed.end_index);
-    try testing.expectEqual(history_end, active.arenas[0].fixed.end_index);
+    try testing.expectEqual(scratch_end, active.scratch.fixed.end_index);
+    try testing.expectEqual(history_end, active.work.fixed.end_index);
     try testing.expectEqual(writer_length, harness.writer.written().len);
 }
 
-test "changed local tick reuses observed in spare and keeps old advertised arena" {
+test "changed local tick reuses scratch observation and replaces the snapshot" {
     var harness: TestWatch = undefined;
     try harness.init();
     defer harness.deinit();
     try writeTestFile(harness.share.dir, "file.txt", "same");
     try harness.prepareFirstPass();
     const active = &harness.session;
-    const old_advertised = active.advertised;
+    var old_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old = try findAdvertisedRow(&active.advertised, "file.txt", &old_blocks);
+    try testing.expectEqual(@as(i64, 1), old.sequence);
     const writer_length = harness.writer.written().len;
     try writeTestFile(harness.share.dir, "file.txt", "diff");
 
     try active.tick();
     try testing.expect(!active.locked);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
-    try testing.expect(active.current_is_advertised);
-    try testing.expect(active.arenas[0].fixed.end_index > 0);
-    try testing.expectEqualStrings("file.txt", old_advertised[0].name);
-    try testing.expectEqual(@as(i64, 1), old_advertised[0].sequence);
-    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expect(active.history != null);
+    try testing.expect(active.work.fixed.end_index > 0);
+    try testing.expect(active.scratch.fixed.end_index > 0);
     try testing.expect(harness.writer.written().len > writer_length);
-    try testing.expectEqual(@as(usize, 1), active.advertised.len);
-    try testing.expectEqualStrings("file.txt", active.advertised[0].name);
-    try testing.expectEqual(@as(i64, 4), active.advertised[0].size);
-    try testing.expectEqual(@as(i64, 2), active.advertised[0].sequence);
+    try testing.expectEqual(@as(usize, 1), active.advertised.count());
+    var new_blocks: [64]bep.messages.BlockInfo = undefined;
+    const current = try findAdvertisedRow(&active.advertised, "file.txt", &new_blocks);
+    try testing.expectEqualStrings("file.txt", current.name);
+    try testing.expectEqual(@as(i64, 4), current.size);
+    try testing.expectEqual(@as(i64, 2), current.sequence);
     try testing.expectEqual(@as(i64, 2), active.link.sent_through);
     try testing.expectEqual(@as(u64, 1), active.counts.sent);
     try testing.expectEqual(@as(u64, 0), active.counts.received);
@@ -973,18 +937,18 @@ test "dirty remote tick stays on the normal path" {
     try writeTestFile(harness.share.dir, "file.txt", "same");
     try harness.prepareFirstPass();
     const active = &harness.session;
-    const old_advertised = active.advertised;
     const writer_length = harness.writer.written().len;
     active.dirty = true;
 
     try active.tick();
     try testing.expect(!active.locked);
     try testing.expect(!active.dirty);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
-    try testing.expect(active.current_is_advertised);
-    try testing.expect(active.arenas[0].fixed.end_index > 0);
-    try testing.expectEqualStrings("file.txt", old_advertised[0].name);
-    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expect(active.history != null);
+    try testing.expect(active.work.fixed.end_index > 0);
+    var blocks_storage: [64]bep.messages.BlockInfo = undefined;
+    const current = try findAdvertisedRow(&active.advertised, "file.txt", &blocks_storage);
+    try testing.expectEqualStrings("file.txt", current.name);
+    try testing.expectEqual(@as(i64, 1), current.sequence);
     try testing.expectEqual(writer_length, harness.writer.written().len);
     try testing.expectEqual(@as(u64, 0), active.counts.sent);
 }
@@ -1007,7 +971,12 @@ test "dirty quiet tick reconciles scoped empty without postponing periodic" {
     const active = &harness.session;
     const baseline: Timestamp = .now(testing.io, .awake);
     try harness.startBaseline(baseline);
-    const advertised = try findAdvertisedRow(active.advertised, "linked.txt");
+    var advertised_blocks: [64]bep.messages.BlockInfo = undefined;
+    const advertised = try findAdvertisedRow(
+        &active.advertised,
+        "linked.txt",
+        &advertised_blocks,
+    );
     const first_hash: [32]u8 = advertised.blocks[0].hash[0..32].*;
     const writer_length = harness.writer.written().len;
 
@@ -1018,19 +987,24 @@ test "dirty quiet tick reconciles scoped empty without postponing periodic" {
     try active.tickAt(baseline.addDuration(.fromSeconds(2)));
     try testing.expect(!active.locked);
     try testing.expect(!active.dirty);
-    try testing.expect(active.current_is_advertised);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
+    try testing.expect(active.history != null);
     try testing.expectEqual(writer_length, harness.writer.written().len);
     try testing.expectEqual(@as(u64, 0), active.counts.sent);
-    const quiet = try findAdvertisedRow(active.advertised, "linked.txt");
+    var quiet_blocks: [64]bep.messages.BlockInfo = undefined;
+    const quiet = try findAdvertisedRow(&active.advertised, "linked.txt", &quiet_blocks);
     try testing.expectEqualSlices(u8, &first_hash, quiet.blocks[0].hash);
     try testing.expectEqual(@as(i64, 1), quiet.sequence);
 
     // The scoped acknowledgement does not postpone the baseline + 300 s scan.
     try active.tickAt(baseline.addDuration(.fromSeconds(301)));
     try testing.expect(!active.locked);
-    try testing.expect(active.current_is_advertised);
-    const refreshed = try findAdvertisedRow(active.advertised, "linked.txt");
+    try testing.expect(active.history != null);
+    var refreshed_blocks: [64]bep.messages.BlockInfo = undefined;
+    const refreshed = try findAdvertisedRow(
+        &active.advertised,
+        "linked.txt",
+        &refreshed_blocks,
+    );
     try testing.expect(!mem.eql(u8, &first_hash, refreshed.blocks[0].hash));
     try testing.expectEqual(@as(i64, 2), refreshed.sequence);
     try testing.expect(harness.writer.written().len > writer_length);
@@ -1048,9 +1022,8 @@ test "idle tick propagates binding errors and releases the lock" {
 
     try testing.expectError(error.FileNotFound, active.tick());
     try testing.expect(!active.locked);
-    try testing.expectEqual(@as(u1, 0), active.arena_index);
     try testing.expect(active.history != null);
-    try testing.expect(active.current_is_advertised);
+    try testing.expectEqual(@as(usize, 1), active.advertised.count());
 }
 
 test "changed tick propagates History reopen errors after releasing the lock" {
@@ -1071,8 +1044,60 @@ test "changed tick propagates History reopen errors after releasing the lock" {
     try testing.expectError(error.FileNotFound, active.tick());
     try testing.expect(!active.locked);
     try testing.expect(active.history == null);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
-    try testing.expect(!active.current_is_advertised);
+    var blocks_storage: [64]bep.messages.BlockInfo = undefined;
+    const previous = try findAdvertisedRow(&active.advertised, "file.txt", &blocks_storage);
+    try testing.expectEqual(@as(i64, 1), previous.sequence);
+    try testing.expectEqual(@as(i64, 4), previous.size);
+}
+
+test "snapshot survives retry reset and failed announcement until replacement" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    var old_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old = try findAdvertisedRow(&active.advertised, "file.txt", &old_blocks);
+    const old_hash: [32]u8 = old.blocks[0].hash[0..32].*;
+    try testing.expectEqual(@as(i64, 1), old.sequence);
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+
+    // A retry may deterministically overwrite every work byte. The announced
+    // view must remain searchable until a complete replacement announcement.
+    active.resetHistoryArena();
+    @memset(active.work.storage, 0xa5);
+    var reset_blocks: [64]bep.messages.BlockInfo = undefined;
+    const after_reset = try findAdvertisedRow(&active.advertised, "file.txt", &reset_blocks);
+    try testing.expectEqualStrings("file.txt", after_reset.name);
+    try testing.expectEqual(@as(i64, 1), after_reset.sequence);
+    try testing.expectEqual(@as(i64, 4), after_reset.size);
+    try testing.expectEqualSlices(u8, &old_hash, after_reset.blocks[0].hash);
+
+    try active.renewHistory();
+    const saved_link = active.link;
+    active.link.full_send = false;
+    active.link.sent_through = -1;
+    const writer_length = harness.writer.written().len;
+    try testing.expectError(error.InvalidSequence, active.reconcilePass(.{ .full = null }));
+    active.link = saved_link;
+    try testing.expect(!active.locked);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+    var failed_blocks: [64]bep.messages.BlockInfo = undefined;
+    const after_failure = try findAdvertisedRow(&active.advertised, "file.txt", &failed_blocks);
+    try testing.expectEqual(@as(i64, 1), after_failure.sequence);
+    try testing.expectEqual(@as(i64, 4), after_failure.size);
+    try testing.expectEqualSlices(u8, &old_hash, after_failure.blocks[0].hash);
+
+    try active.renewHistory();
+    try active.reconcileWithRetry(null);
+    try testing.expect(!active.locked);
+    try testing.expect(harness.writer.written().len > writer_length);
+    var current_blocks: [64]bep.messages.BlockInfo = undefined;
+    const current = try findAdvertisedRow(&active.advertised, "file.txt", &current_blocks);
+    try testing.expectEqual(@as(i64, 2), current.sequence);
+    try testing.expectEqual(@as(i64, 9), current.size);
+    try testing.expect(!mem.eql(u8, &old_hash, current.blocks[0].hash));
 }
 
 test "quiet tick skips a missed hardlink write until the periodic rescan" {
@@ -1093,7 +1118,12 @@ test "quiet tick skips a missed hardlink write until the periodic rescan" {
     const active = &harness.session;
     const baseline: Timestamp = .now(testing.io, .awake);
     try harness.startBaseline(baseline);
-    const advertised = try findAdvertisedRow(active.advertised, "linked.txt");
+    var advertised_blocks: [64]bep.messages.BlockInfo = undefined;
+    const advertised = try findAdvertisedRow(
+        &active.advertised,
+        "linked.txt",
+        &advertised_blocks,
+    );
     try testing.expectEqual(@as(usize, 32), advertised.blocks[0].hash.len);
     const first_hash: [32]u8 = advertised.blocks[0].hash[0..32].*;
     const writer_length = harness.writer.written().len;
@@ -1102,14 +1132,20 @@ test "quiet tick skips a missed hardlink write until the periodic rescan" {
     // watched directory, so only the periodic rescan can observe it.
     try writeTestFile(external.dir, "target.txt", "other");
     try harness.expectQuietTick(baseline.addDuration(.fromSeconds(2)));
-    const quiet = try findAdvertisedRow(active.advertised, "linked.txt");
+    var quiet_blocks: [64]bep.messages.BlockInfo = undefined;
+    const quiet = try findAdvertisedRow(&active.advertised, "linked.txt", &quiet_blocks);
     try testing.expectEqualSlices(u8, &first_hash, quiet.blocks[0].hash);
     try testing.expectEqual(@as(i64, 1), quiet.sequence);
 
     try active.tickAt(baseline.addDuration(.fromSeconds(301)));
     try testing.expect(!active.locked);
-    try testing.expect(active.current_is_advertised);
-    const refreshed = try findAdvertisedRow(active.advertised, "linked.txt");
+    try testing.expect(active.history != null);
+    var refreshed_blocks: [64]bep.messages.BlockInfo = undefined;
+    const refreshed = try findAdvertisedRow(
+        &active.advertised,
+        "linked.txt",
+        &refreshed_blocks,
+    );
     try testing.expect(!mem.eql(u8, &first_hash, refreshed.blocks[0].hash));
     try testing.expectEqual(@as(i64, 2), refreshed.sequence);
     try testing.expect(harness.writer.written().len > writer_length);
@@ -1126,27 +1162,26 @@ test "hinted edit and delete send scoped rows then a quiet tick" {
     const active = &harness.session;
     const baseline: Timestamp = .now(testing.io, .awake);
     try harness.startBaseline(baseline);
-    const old_advertised = active.advertised;
     const writer_length = harness.writer.written().len;
 
     try writeTestFile(harness.share.dir, "edit.txt", "new!");
     try harness.share.dir.deleteFile(testing.io, "gone.txt");
     try active.tickAt(baseline.addDuration(.fromSeconds(2)));
     try testing.expect(!active.locked);
-    try testing.expect(active.current_is_advertised);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
-    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expect(active.history != null);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 2), active.counts.sent);
-    const edited = try findAdvertisedRow(active.advertised, "edit.txt");
+    var edited_blocks: [64]bep.messages.BlockInfo = undefined;
+    const edited = try findAdvertisedRow(&active.advertised, "edit.txt", &edited_blocks);
     try testing.expectEqual(@as(i64, 4), edited.size);
-    const gone = try findAdvertisedRow(active.advertised, "gone.txt");
+    var gone_blocks: [64]bep.messages.BlockInfo = undefined;
+    const gone = try findAdvertisedRow(&active.advertised, "gone.txt", &gone_blocks);
     try testing.expect(gone.deleted);
 
     try harness.expectQuietTick(baseline.addDuration(.fromSeconds(4)));
 }
 
-test "hinted hardlink edit falls back to full and keeps old advertised memory" {
+test "hinted hardlink edit falls back to full and replaces the snapshot" {
     try requireLinux();
     var harness: TestWatch = undefined;
     try harness.init();
@@ -1162,39 +1197,49 @@ test "hinted hardlink edit falls back to full and keeps old advertised memory" {
     const active = &harness.session;
     const baseline: Timestamp = .now(testing.io, .awake);
     try harness.startBaseline(baseline);
-    const old_advertised = active.advertised;
-    const old_first = try findAdvertisedRow(old_advertised, "first.txt");
-    const old_second = try findAdvertisedRow(old_advertised, "second.txt");
+    var old_first_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old_first = try findAdvertisedRow(
+        &active.advertised,
+        "first.txt",
+        &old_first_blocks,
+    );
+    var old_second_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old_second = try findAdvertisedRow(
+        &active.advertised,
+        "second.txt",
+        &old_second_blocks,
+    );
     try testing.expectEqual(@as(usize, 32), old_first.blocks[0].hash.len);
     const old_hash: [32]u8 = old_first.blocks[0].hash[0..32].*;
+    const old_first_sequence = old_first.sequence;
+    const old_second_sequence = old_second.sequence;
     const writer_length = harness.writer.written().len;
 
     try writeTestFile(harness.share.dir, "first.txt", "changed");
     try active.tickAt(baseline.addDuration(.fromSeconds(2)));
     try testing.expect(!active.locked);
-    try testing.expect(active.current_is_advertised);
-    try testing.expectEqual(@as(u1, 1), active.arena_index);
-    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expect(active.history != null);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 2), active.counts.sent);
 
-    const new_first = try findAdvertisedRow(active.advertised, "first.txt");
-    const new_second = try findAdvertisedRow(active.advertised, "second.txt");
+    var new_first_blocks: [64]bep.messages.BlockInfo = undefined;
+    const new_first = try findAdvertisedRow(
+        &active.advertised,
+        "first.txt",
+        &new_first_blocks,
+    );
+    var new_second_blocks: [64]bep.messages.BlockInfo = undefined;
+    const new_second = try findAdvertisedRow(
+        &active.advertised,
+        "second.txt",
+        &new_second_blocks,
+    );
     try testing.expectEqual(@as(i64, 7), new_first.size);
     try testing.expectEqual(@as(i64, 7), new_second.size);
     try testing.expect(!mem.eql(u8, &old_hash, new_first.blocks[0].hash));
     try testing.expectEqualSlices(u8, new_first.blocks[0].hash, new_second.blocks[0].hash);
-    try testing.expect(new_first.sequence > old_first.sequence);
-    try testing.expect(new_second.sequence > old_second.sequence);
-
-    // The fallback must not reset the old advertised arena before announce.
-    const survived_first = try findAdvertisedRow(old_advertised, "first.txt");
-    const survived_second = try findAdvertisedRow(old_advertised, "second.txt");
-    try testing.expectEqual(@as(i64, 5), survived_first.size);
-    try testing.expectEqual(@as(i64, 5), survived_second.size);
-    try testing.expectEqualSlices(u8, &old_hash, survived_first.blocks[0].hash);
-    try testing.expectEqual(old_first.sequence, survived_first.sequence);
-    try testing.expectEqual(old_second.sequence, survived_second.sequence);
+    try testing.expect(new_first.sequence > old_first_sequence);
+    try testing.expect(new_second.sequence > old_second_sequence);
 
     try harness.expectQuietTick(baseline.addDuration(.fromSeconds(4)));
 }

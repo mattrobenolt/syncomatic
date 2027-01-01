@@ -99,7 +99,7 @@ The Linux-only `--watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR ST
 
 Before the first offline pass the CLI enables `Folder.monitor`, a `Monitor` over the git-pinned `stdx.fswatch` that fails on startup rather than degrading. Every connected tick runs `Monitor.plan` under `edit.lock` after generation and binding-marker checks, draining bounded watcher batches. A `.quiet` plan on a clean session releases `edit.lock` and prints the usual tick line with zero counters. A `.quiet` plan on a dirty session reconciles saved rows with an empty scope and no filesystem scan, falling back to full only when a remote action needs one.
 
-Path and subtree hints become a `.paths` plan of bounded, validated, deduplicated prefixes scanned into the spare arena, retaining unchanged rows outside them. A scoped pass opens a fresh `History` under the held lock and persists local changes only while every remote action stays `keep` and no pending recovery, ignored transition, apply or other ambiguity exists. Otherwise it returns `FullScanRequired` and the caller runs a full scan. Hint overflow or invalid hints, `.rescan`, missing or non-directory ancestors, invalid baseline rows or ignored live rows, overlapping prefixes, missing live parents and any regular file with `nlink > 1` seen during scoped inspection also force a full scan.
+Path and subtree hints become a `.paths` plan of bounded, validated, deduplicated prefixes in the work arena, retaining unchanged rows outside them. A scoped pass opens a fresh `History` under the held lock and persists local changes only while every remote action stays `keep` and no pending recovery, ignored transition, apply or other ambiguity exists. Otherwise it returns `FullScanRequired` and the caller runs a full scan. Hint overflow or invalid hints, `.rescan`, missing or non-directory ancestors, invalid baseline rows or ignored live rows, overlapping prefixes, missing live parents and any regular file with `nlink > 1` seen during scoped inspection also force a full scan.
 
 A `.full` plan runs a full scan, as do the first tick, every 300 s on the monotonic `.awake` clock and `.rebuild` or `ReadFailed` loss, which recreates the watcher before scanning. `.root_changed` is terminal and `Canceled` propagates. Demand stays latched so `scanned` clears a full demand, `refreshed` clears paths only, and an unacknowledged path plan escalates to full.
 
@@ -107,7 +107,7 @@ Offline, initial and retry passes still scan. `Folder.generation` and `openHisto
 
 Per-hint refresh bounds only the filesystem walk and file hashing. It does not avoid O(N) metadata work: the scoped pass reopens `History`, revalidates the packed records and compares full local and remote rows and versions. `mmap` writes or outside-hardlink writes with no watcher event may still wait for the 300 s fallback.
 
-When a full clean scan into the spare arena matches the advertised snapshot, the tick skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
+When a full clean scan in scratch matches the advertised snapshot, the tick skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
 
 The first reconcile per connection prints `watch ready received=N sent=N requested=N reused=N`. Later passes print `watch tick` with the same counters. Counters are decimal totals since connection start or the prior line. `received` and `sent` count index rows. `requested` and `reused` count block bytes. Diagnostics use stderr.
 
@@ -190,6 +190,29 @@ One Linux arm64 run against stock v2.2.0 took 417.77 s. The first column measure
 Both edits used the original connection. The stock edit requested 19 bytes. Restart requested none. Client peak RSS reached 1,114,864 KiB against 114,872 KiB for stock. The two processes did different work. An earlier scratch build with larger arenas reached 2,017,636 KiB through the local edit. This is not a controlled comparison of allocator changes alone.
 
 The local edit took 126,063,693 logical bytes before stock REST readiness and almost as many again for the echo. Profile the repeated pack and index reads before any increase to the ordinary limit. Retain digest checks and full observation before remote publication. The 100k fixture does not cover bulk deletes, conflicts or a stock-originated initial tree.
+
+### Watch memory
+
+The client retains the last successful announcement independently of the reconciliation arena. `advertised.Snapshot` owns sorted 32-byte rows and one pool for names, link targets and hashes. Lookup uses binary search. The caller supplies up to 64 block descriptors. Validated sizes and the fixed block size determine offsets and lengths. The snapshot omits platform data and vectors. It cannot authorize reconciliation or a deletion.
+
+The client prepares the next snapshot before the first announcement write. Only a complete announcement replaces the previous snapshot. The same work arena now serves offline scans and every connected pass. A second arena holds hints, identity checks and full observations across a work reset.
+
+The Linux arm64 baseline `d544d9e` reached 222,600, 647,368 and 1,114,864 KiB peak RSS at 10k, 50k and 100k paths. The smaller fixtures use the same directory fanout and payload frequency as `TestWatchHundredK`. A diagnostic build recorded the fixed allocator cursor at each stage. The cursor measures reserved bytes, not RSS. Each `FileInfo` occupies 528 bytes before variable data.
+
+| 100k local edit on `d544d9e` | Additional arena bytes |
+| --- | ---: |
+| Identity, hints, index and pack open | 107,109,216 |
+| Peer decode | 79,946,368 |
+| Local decode and active rows | 138,251,968 |
+| Peer validation and active rows | 56,076,824 |
+| Scoped refresh | 66,716,532 |
+| Local comparison | 35,261,572 |
+| Preflight | 38,042,056 |
+| Persistence | 104 |
+
+The arena reached 521,404,640 bytes for the local edit and 584,164,392 bytes for the stock edit. Repeated full-size arrays dominate. A slab with individual frees cannot retire the previous pass while the block server borrows its rows. The independent snapshot removes that lifetime dependency.
+
+The same 100k test with independent snapshots reached 681,032 KiB client peak RSS and 117,640 KiB stock peak RSS. The test took 429.56 s. Local edit reads remained high at 249,654,647 logical bytes. These single runs support a memory claim, not a speed claim.
 
 ### Writer contract
 
