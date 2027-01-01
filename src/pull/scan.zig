@@ -43,13 +43,15 @@ const Frame = struct {
     iterator: Io.Dir.Iterator,
     prefix: []const u8,
     depth: u32,
+    owned: bool,
 
-    fn init(dir: Io.Dir, prefix: []const u8, depth: u32) Frame {
+    fn init(dir: Io.Dir, prefix: []const u8, depth: u32, owned: bool) Frame {
         return .{
             .dir = dir,
             .iterator = dir.iterate(),
             .prefix = prefix,
             .depth = depth,
+            .owned = owned,
         };
     }
 };
@@ -77,13 +79,125 @@ pub fn snapshotFiltered(
     return scanTree(arena, io, dir, rules);
 }
 
+/// Return a sorted live view replacing only exact prefix paths and descendants.
+///
+/// Valid live baseline rows outside every prefix are borrowed unchanged. An
+/// empty prefix list returns the live baseline rows. Invalid baseline rows,
+/// missing or unsafe ancestors, overlapping prefixes, and missing live parents
+/// return `error.FullScanRequired`; any error discards the whole pass.
+pub fn refresh(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    rules: *const ignore.Rules,
+    baseline: []const FileInfo,
+    prefixes: []const []const u8,
+) ![]FileInfo {
+    try requireMarker(io, dir);
+    var scanner: Scanner = try .init(arena, io, rules, true);
+    defer scanner.deinit();
+    var prefix_set: StringHashMap(void) = try buildPrefixSet(arena, prefixes);
+    defer prefix_set.deinit();
+    try loadBaseline(&scanner, baseline, &prefix_set);
+    for (prefixes) |prefix| try refreshPrefix(&scanner, dir, prefix);
+    try scanner.validateParents();
+    const result = try scanner.files.toOwnedSlice(arena);
+    mem.sort(FileInfo, result, {}, fileNameLessThan);
+    return result;
+}
+
+fn buildPrefixSet(
+    arena: Allocator,
+    prefixes: []const []const u8,
+) !StringHashMap(void) {
+    var prefix_set: StringHashMap(void) = .init(arena);
+    errdefer prefix_set.deinit();
+    for (prefixes) |prefix| {
+        try validateName(prefix);
+        const entry = try prefix_set.getOrPut(prefix);
+        if (entry.found_existing) return error.FullScanRequired;
+    }
+    for (prefixes) |prefix| {
+        var end = prefix.len;
+        while (mem.findScalarLast(u8, prefix[0..end], '/')) |slash| {
+            if (prefix_set.contains(prefix[0..slash])) return error.FullScanRequired;
+            end = slash;
+        }
+    }
+    return prefix_set;
+}
+
+fn loadBaseline(
+    scanner: *Scanner,
+    baseline: []const FileInfo,
+    prefix_set: *const StringHashMap(void),
+) !void {
+    const arena = scanner.arena;
+    var baseline_rows: StringHashMap(?FileInfoType) = .init(arena);
+    defer baseline_rows.deinit();
+    for (baseline) |file| {
+        validate(file) catch return error.FullScanRequired;
+        if (scanner.rules.matches(file.name)) return error.FullScanRequired;
+        const row_entry = try baseline_rows.getOrPut(file.name);
+        if (row_entry.found_existing) return error.FullScanRequired;
+        row_entry.value_ptr.* = if (file.deleted) null else file.type;
+        if (!file.deleted and !coveredByPrefixes(file.name, prefix_set)) {
+            scanner.appendLive(file) catch |err| switch (err) {
+                error.OutOfMemory, error.TooManyFiles, error.TreeTooLarge => return err,
+                else => return error.FullScanRequired,
+            };
+        } else {
+            paths.addAlias(arena, &scanner.aliases, file.name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.FullScanRequired,
+            };
+        }
+    }
+    for (baseline) |file| {
+        if (file.deleted) continue;
+        const slash = mem.findScalarLast(u8, file.name, '/') orelse continue;
+        const parent = baseline_rows.get(file.name[0..slash]) orelse
+            return error.FullScanRequired;
+        const parent_type = parent orelse return error.FullScanRequired;
+        if (parent_type != .FILE_INFO_TYPE_DIRECTORY) return error.FullScanRequired;
+    }
+}
+
+fn refreshPrefix(scanner: *Scanner, dir: Io.Dir, prefix: []const u8) !void {
+    if (scanner.rules.matches(prefix)) return;
+    const parent = try prefixParent(scanner.io, dir, prefix);
+    defer parent.close(scanner.io);
+    const observed = (try observeEntry(
+        scanner.arena,
+        scanner.io,
+        parent.dir,
+        parent.leaf,
+        prefix,
+        true,
+    )) orelse return;
+    try scanner.appendLive(observed);
+    if (observed.type != .FILE_INFO_TYPE_DIRECTORY) return;
+    const child = parent.dir.openDir(scanner.io, parent.leaf, .{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.FileChanged,
+        else => return err,
+    };
+    const depth: u32 = @intCast(1 + mem.count(u8, prefix, "/"));
+    scanner.frames[0] = .init(child, observed.name, depth, true);
+    scanner.frame_count = 1;
+    try scanner.runFrames();
+}
+
 /// Observe one relative path, returning null only when its leaf is absent.
 pub fn observe(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileInfo {
     try validateName(name);
     try requireMarker(io, dir);
     const parent_handle = try paths.parent(io, dir, name);
     defer parent_handle.close(io);
-    return observeEntry(arena, io, parent_handle.dir, parent_handle.leaf, name);
+    return observeEntry(arena, io, parent_handle.dir, parent_handle.leaf, name, false);
 }
 
 /// Compare type, content, and tracked permissions, ignoring times and versions.
@@ -151,56 +265,165 @@ pub fn blocksHash(blocks: []const BlockInfo) [Sha256.digest_length]u8 {
     return hasher.finalResult();
 }
 
+const Scanner = struct {
+    arena: Allocator,
+    io: Io,
+    rules: *const ignore.Rules,
+    files: ArrayList(FileInfo),
+    live_index: StringHashMap(usize),
+    aliases: StringHashMap([]const u8),
+    total_size: u64,
+    name_buffer: [max_path_length]u8,
+    frames: [max_depth + 1]Frame,
+    frame_count: u32,
+    scoped: bool,
+
+    fn init(
+        arena: Allocator,
+        io: Io,
+        rules: *const ignore.Rules,
+        scoped: bool,
+    ) !Scanner {
+        var live_index: StringHashMap(usize) = .init(arena);
+        errdefer live_index.deinit();
+        if (scoped) try live_index.ensureTotalCapacity(max_files);
+        var aliases: StringHashMap([]const u8) = .init(arena);
+        errdefer aliases.deinit();
+        try aliases.ensureTotalCapacity(max_files);
+        return .{
+            .arena = arena,
+            .io = io,
+            .rules = rules,
+            .files = .empty,
+            .live_index = live_index,
+            .aliases = aliases,
+            .total_size = 0,
+            .name_buffer = undefined,
+            .frames = undefined,
+            .frame_count = 0,
+            .scoped = scoped,
+        };
+    }
+
+    fn deinit(self: *Scanner) void {
+        self.live_index.deinit();
+        self.aliases.deinit();
+        self.* = undefined;
+    }
+
+    fn appendLive(self: *Scanner, file: FileInfo) !void {
+        if (self.files.items.len == max_files) return error.TooManyFiles;
+        try paths.addAlias(self.arena, &self.aliases, file.name);
+        if (self.scoped) {
+            const entry = try self.live_index.getOrPut(file.name);
+            if (entry.found_existing) return error.FullScanRequired;
+            entry.value_ptr.* = self.files.items.len;
+        }
+        if (file.type == .FILE_INFO_TYPE_FILE) {
+            const size: u64 = @intCast(file.size);
+            if (size > max_tree_size - self.total_size) return error.TreeTooLarge;
+            self.total_size += size;
+        }
+        try self.files.append(self.arena, file);
+    }
+
+    fn validateParents(self: *const Scanner) !void {
+        for (self.files.items) |file| {
+            const slash = mem.findScalarLast(u8, file.name, '/') orelse continue;
+            const position = self.live_index.get(file.name[0..slash]) orelse
+                return error.FullScanRequired;
+            if (self.files.items[position].type != .FILE_INFO_TYPE_DIRECTORY) {
+                return error.FullScanRequired;
+            }
+        }
+    }
+
+    fn runFrames(self: *Scanner) !void {
+        defer self.closeFrames();
+        while (self.frame_count > 0) {
+            const frame_index = self.frame_count - 1;
+            const next = try self.frames[frame_index].iterator.next(self.io);
+            if (next == null) {
+                const frame = &self.frames[frame_index];
+                if (frame.owned) frame.dir.close(self.io);
+                self.frame_count -= 1;
+                continue;
+            }
+            const entry = next.?;
+            const name = try joinName(
+                &self.name_buffer,
+                self.frames[frame_index].prefix,
+                entry.name,
+            );
+            if (isInternalPath(name)) continue;
+            try validateName(name);
+            if (self.rules.matches(name)) continue;
+            if (self.files.items.len == max_files) return error.TooManyFiles;
+            // An iterated name that vanishes is an incomplete scan, not a deletion.
+            const file = (try observeEntry(
+                self.arena,
+                self.io,
+                self.frames[frame_index].dir,
+                entry.name,
+                name,
+                self.scoped,
+            )) orelse return error.FileChanged;
+            try self.appendLive(file);
+            if (file.type == .FILE_INFO_TYPE_DIRECTORY) {
+                try pushDirectory(
+                    self.io,
+                    &self.frames,
+                    &self.frame_count,
+                    frame_index,
+                    entry.name,
+                    file.name,
+                );
+            }
+        }
+    }
+
+    fn closeFrames(self: *Scanner) void {
+        var index: u32 = 0;
+        while (index < self.frame_count) : (index += 1) {
+            if (self.frames[index].owned) self.frames[index].dir.close(self.io);
+        }
+        self.frame_count = 0;
+    }
+};
+
 fn scanTree(
     arena: Allocator,
     io: Io,
     dir: Io.Dir,
     rules: *const ignore.Rules,
 ) ![]FileInfo {
-    var files: ArrayList(FileInfo) = .empty;
-    var folded_names: StringHashMap(void) = .init(arena);
-    defer folded_names.deinit();
-    try folded_names.ensureTotalCapacity(max_files);
-    var total_size: u64 = 0;
-    var frames: [max_depth + 1]Frame = undefined;
-    frames[0] = .init(dir, "", 0);
-    var frame_count: u32 = 1;
-    defer closeFrames(io, &frames, frame_count);
-    var name_buffer: [max_path_length]u8 = undefined;
-
-    while (frame_count > 0) {
-        const frame_index = frame_count - 1;
-        const next = try frames[frame_index].iterator.next(io);
-        if (next == null) {
-            if (frame_index > 0) frames[frame_index].dir.close(io);
-            frame_count -= 1;
-            continue;
-        }
-        const entry = next.?;
-        const name = try joinName(&name_buffer, frames[frame_index].prefix, entry.name);
-        if (isInternalPath(name)) continue;
-        try validateName(name);
-        if (rules.matches(name)) continue;
-        if (files.items.len == max_files) return error.TooManyFiles;
-        try validateDistinctName(arena, &folded_names, name);
-
-        // An iterated name that vanishes is an incomplete scan, not a deletion.
-        const file = (try observeEntry(arena, io, frames[frame_index].dir, entry.name, name)) orelse
-            return error.FileChanged;
-        if (file.type == .FILE_INFO_TYPE_FILE) {
-            const file_size: u64 = @intCast(file.size);
-            if (file_size > max_tree_size - total_size) return error.TreeTooLarge;
-            total_size += file_size;
-        }
-        try files.append(arena, file);
-        if (file.type == .FILE_INFO_TYPE_DIRECTORY) {
-            try pushDirectory(io, &frames, &frame_count, frame_index, entry.name, file.name);
-        }
-    }
-
-    const result = try files.toOwnedSlice(arena);
+    var scanner: Scanner = try .init(arena, io, rules, false);
+    defer scanner.deinit();
+    scanner.frames[0] = .init(dir, "", 0, false);
+    scanner.frame_count = 1;
+    try scanner.runFrames();
+    const result = try scanner.files.toOwnedSlice(arena);
     mem.sort(FileInfo, result, {}, fileNameLessThan);
     return result;
+}
+
+fn prefixParent(io: Io, root: Io.Dir, prefix: []const u8) !paths.Parent {
+    return paths.parent(io, root, prefix) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return error.FullScanRequired,
+        else => return err,
+    };
+}
+
+fn coveredByPrefixes(name: []const u8, prefixes: *const StringHashMap(void)) bool {
+    if (prefixes.count() == 0) return false;
+    if (prefixes.contains(name)) return true;
+    var end = name.len;
+    while (mem.findScalarLast(u8, name[0..end], '/')) |slash| {
+        if (prefixes.contains(name[0..slash])) return true;
+        end = slash;
+    }
+    return false;
 }
 
 fn pushDirectory(
@@ -221,13 +444,8 @@ fn pushDirectory(
         if (err == error.FileNotFound) return error.FileChanged;
         return err;
     };
-    frames[frame_count.*] = .init(child, name, depth);
+    frames[frame_count.*] = .init(child, name, depth, true);
     frame_count.* += 1;
-}
-
-fn closeFrames(io: Io, frames: *[max_depth + 1]Frame, count: u32) void {
-    var index: u32 = 1;
-    while (index < count) : (index += 1) frames[index].dir.close(io);
 }
 
 fn joinName(
@@ -277,29 +495,28 @@ fn validateReservedAliases(name: []const u8) !void {
     }
 }
 
-fn validateDistinctName(
-    arena: Allocator,
-    folded_names: *StringHashMap(void),
-    name: []const u8,
-) !void {
-    const folded = try paths.foldKey(arena, name);
-    const entry = try folded_names.getOrPut(folded);
-    if (entry.found_existing) return error.CaseCollision;
-}
-
 fn observeEntry(
     arena: Allocator,
     io: Io,
     dir: Io.Dir,
     leaf: []const u8,
     name: []const u8,
+    scoped: bool,
 ) !?FileInfo {
     const stat = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
     };
     const observed: FileInfo = switch (stat.kind) {
-        .file => (try observeRegular(arena, io, dir, leaf, name, stat)) orelse return null,
+        .file => (try observeRegular(
+            arena,
+            io,
+            dir,
+            leaf,
+            name,
+            stat,
+            scoped,
+        )) orelse return null,
         .directory => try makeDirectoryObservation(arena, name, stat),
         .sym_link => try makeSymlinkObservation(arena, io, dir, leaf, name),
         else => return error.UnsupportedEntry,
@@ -315,6 +532,7 @@ fn observeRegular(
     leaf: []const u8,
     name: []const u8,
     path_stat: Io.File.Stat,
+    scoped: bool,
 ) !?FileInfo {
     if (path_stat.size > max_file_size) return error.FileTooLarge;
     const file = dir.openFile(io, leaf, .{
@@ -327,13 +545,17 @@ fn observeRegular(
         .follow_symlinks = false,
         .resolve_beneath = true,
     }) catch |err| {
-        if (err == error.FileNotFound) return null;
+        if (err == error.FileNotFound) {
+            if (scoped) return error.FileChanged;
+            return null;
+        }
         return err;
     };
     defer file.close(io);
 
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.UnsupportedEntry;
+    if (scoped and stat.nlink > 1) return error.FullScanRequired;
     if (stat.size > max_file_size) return error.FileTooLarge;
     const observation = try makeFileObservation(arena, io, file, name, stat);
     return observation;

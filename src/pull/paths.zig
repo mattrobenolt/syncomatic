@@ -13,6 +13,7 @@ const Io = std.Io;
 const path = Io.Dir.path;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 const unicode = std.unicode;
 
@@ -131,6 +132,36 @@ pub fn foldKey(arena: Allocator, input: []const u8) ![]const u8 {
     }
     assert(offset == key.len);
     return key;
+}
+
+/// Add every ancestor byte prefix of `name` to a folded alias map.
+/// `name` must stay valid for the map's lifetime; values borrow its slices.
+pub fn addAlias(
+    arena: Allocator,
+    aliases: *StringHashMap([]const u8),
+    name: []const u8,
+) !void {
+    const folded = try foldKey(arena, name);
+    var name_offset: usize = 0;
+    var folded_offset: usize = 0;
+    while (true) {
+        const name_end = mem.findScalarPos(u8, name, name_offset, '/') orelse name.len;
+        const folded_end = mem.findScalarPos(u8, folded, folded_offset, '/') orelse folded.len;
+        const exact_prefix = name[0..name_end];
+        const entry = try aliases.getOrPut(folded[0..folded_end]);
+        if (entry.found_existing) {
+            if (!mem.eql(u8, entry.value_ptr.*, exact_prefix)) return error.CaseCollision;
+        } else {
+            entry.value_ptr.* = exact_prefix;
+        }
+        if (name_end == name.len) {
+            assert(folded_end == folded.len);
+            break;
+        }
+        assert(folded_end < folded.len);
+        name_offset = name_end + 1;
+        folded_offset = folded_end + 1;
+    }
 }
 
 /// Open the existing parent without following links or creating directories.

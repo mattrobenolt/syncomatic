@@ -45,6 +45,7 @@ const pause_interval_ms = 50;
 const Publication = enum { create, replace };
 const Sentinel = enum { absent, present };
 const Reload = enum { skip, perform };
+const LoadMode = enum { normal, scoped };
 const Recovery = struct {
     saved: []FileInfo,
     reload: Reload,
@@ -126,7 +127,7 @@ const Engine = struct {
             .skip => recovery.saved,
             .perform => try self.history.load(),
         };
-        try self.load(saved);
+        try self.load(saved, .normal);
     }
 
     fn observe(self: *Engine, observed: ?[]const FileInfo) !void {
@@ -168,7 +169,7 @@ const Engine = struct {
         return .{ .saved = saved, .reload = reload };
     }
 
-    fn load(self: *Engine, saved: []const FileInfo) !void {
+    fn load(self: *Engine, saved: []const FileInfo, mode: LoadMode) !void {
         if (saved.len > max_files) return error.TooManyFiles;
         var saved_index: NameIndex = .init(self.arena);
         defer saved_index.deinit();
@@ -181,16 +182,19 @@ const Engine = struct {
             saved_entry.value_ptr.* = saved_position;
             if (file.sequence > self.last_sequence) self.last_sequence = file.sequence;
             if (self.rules.matches(file.name)) {
-                self.ignored_count += 1;
-                if (!file.invalid) {
+                if (mode == .scoped) {
+                    if (!file.invalid) return error.FullScanRequired;
+                } else if (!file.invalid) {
                     var ignored = file;
                     ignored.invalid = true;
                     // A later failed round must not erase the evidence that an
                     // offline absence or edit happened while this row was ignored.
                     try self.history.save(ignored);
                 }
+                self.ignored_count += 1;
                 continue;
             }
+            if (mode == .scoped and file.invalid) return error.FullScanRequired;
             const active = if (file.deleted) clearedTombstone(file) else file;
             const row_position = self.rows.items.len;
             try self.rows.append(self.arena, active);
@@ -381,6 +385,20 @@ const Engine = struct {
         if (self.rows.items.len + self.ignored_count > max_files) return error.TooManyFiles;
         try validateLiveBudget(self.rows.items);
         _ = try tree_plan.order(self.arena, self.rows.items, &.{}, self.rows.items);
+    }
+
+    fn requireScopedKeep(self: *Engine) !void {
+        for (self.remote) |remote| {
+            const local = self.localNamed(remote.name) orelse return error.FullScanRequired;
+            const action = vectors.decide(local.*, remote) catch return error.FullScanRequired;
+            if (action != .keep) return error.FullScanRequired;
+        }
+    }
+
+    fn preflightScoped(self: *Engine) !void {
+        if (self.rows.items.len + self.ignored_count > max_files) return error.TooManyFiles;
+        try validateLiveBudget(self.rows.items);
+        _ = try tree_plan.order(self.arena, self.rows.items, self.remote, self.rows.items);
     }
 
     fn persistLocalChanges(self: *Engine) !void {
@@ -795,6 +813,52 @@ pub fn reconcileObserved(
     return engine.finish();
 }
 
+/// Persist one scoped local observation when every remote action stays `keep`.
+///
+/// The caller holds edit.lock and a fresh History after a successful pass.
+/// Pending recovery, ignored transitions, remote applies, and share mutations
+/// require the full path, so encountering one returns `error.FullScanRequired`
+/// before any durable change.
+pub fn reconcileScoped(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    channel: *blocks.Channel,
+    local_id: [32]u8,
+    remote: []const FileInfo,
+    prefixes: []const []const u8,
+) ![]FileInfo {
+    if (try history.pending() != null) return error.FullScanRequired;
+    try requireNoRecovery(io, state);
+    var engine: Engine = undefined;
+    try engine.init(arena, io, share, state, history, channel, local_id, remote);
+    defer engine.deinit();
+    const saved = try history.load();
+    try engine.load(saved, .scoped);
+    try engine.validateRemote();
+    try engine.requireScopedKeep();
+    const observed = try scan.refresh(
+        arena,
+        io,
+        share,
+        &engine.rules,
+        engine.rows.items,
+        prefixes,
+    );
+    try engine.observe(observed);
+    try engine.requireScopedKeep();
+    try engine.preflightScoped();
+    try engine.persistLocalChanges();
+    return engine.finish();
+}
+
+fn requireNoRecovery(io: Io, state: Io.Dir) !void {
+    if (try sentinelStatus(io, state, "incoming") != .absent) return error.FullScanRequired;
+    if (try sentinelStatus(io, state, "removed") != .absent) return error.FullScanRequired;
+}
+
 fn requireMarker(io: Io, share: Io.Dir) !void {
     const marker = share.statFile(io, ".stfolder", .{
         .follow_symlinks = false,
@@ -1109,6 +1173,31 @@ fn reconcileObservedWithoutPeer(
     );
 }
 
+fn reconcileScopedWithoutPeer(
+    arena: Allocator,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    remote: []const FileInfo,
+    prefixes: []const []const u8,
+) ![]FileInfo {
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+    return reconcileScoped(
+        arena,
+        testing.io,
+        share,
+        state,
+        history,
+        &channel,
+        test_local_id,
+        remote,
+        prefixes,
+    );
+}
+
 fn seedObservedTree(
     arena: Allocator,
     share: Io.Dir,
@@ -1206,6 +1295,14 @@ fn expectTestAbsent(dir: Io.Dir, name: []const u8) !void {
         name,
         .{ .follow_symlinks = false },
     ));
+}
+
+fn expectSameSavedRows(expected: []const FileInfo, actual: []const FileInfo) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected) |file| {
+        const match = findConst(actual, file.name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualDeep(file, match);
+    }
 }
 
 fn testCounter(file: FileInfo, id: u64) ?u64 {
@@ -2194,4 +2291,336 @@ test "reconcileObserved rejects a pending intent before recovery" {
     const saved = try history.load();
     try testing.expectEqual(@as(usize, 1), saved.len);
     try testing.expectEqual(@as(i64, 1), saved[0].sequence);
+}
+
+test "reconcileScoped persists prefix local changes and keeps unrelated absence" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try share.dir.createDir(testing.io, "scope", .default_dir);
+    try share.dir.createDir(testing.io, "other", .default_dir);
+    try writeTestFile(share.dir, "scope/a", "old");
+    try writeTestFile(share.dir, "scope/b", "gone");
+    try writeTestFile(share.dir, "other/absent", "kept");
+    try writeTestFile(share.dir, "other/keep", "same");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const baseline = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    const old_a = findConst(baseline, "scope/a") orelse return error.TestUnexpectedResult;
+    const old_absent = findConst(baseline, "other/absent") orelse {
+        return error.TestUnexpectedResult;
+    };
+    const old_keep = findConst(baseline, "other/keep") orelse return error.TestUnexpectedResult;
+    try writeTestFile(share.dir, "scope/a", "changed");
+    try share.dir.deleteFile(testing.io, "scope/b");
+    try writeTestFile(share.dir, "scope/new", "new");
+    try share.dir.deleteFile(testing.io, "other/absent");
+    try writeTestFile(share.dir, "other/new", "outside");
+
+    const rows = try reconcileScopedWithoutPeer(
+        allocator,
+        share.dir,
+        state.dir,
+        &history,
+        baseline,
+        &.{"scope"},
+    );
+    const a = findConst(rows, "scope/a") orelse return error.TestUnexpectedResult;
+    const b = findConst(rows, "scope/b") orelse return error.TestUnexpectedResult;
+    const created = findConst(rows, "scope/new") orelse return error.TestUnexpectedResult;
+    const absent = findConst(rows, "other/absent") orelse {
+        return error.TestUnexpectedResult;
+    };
+    const keep = findConst(rows, "other/keep") orelse return error.TestUnexpectedResult;
+    try testing.expect(!a.deleted);
+    try testing.expectEqual(@as(i64, 7), a.size);
+    try testing.expect(a.sequence > old_a.sequence);
+    const old_counter = testCounter(old_a, test_local_short).?;
+    const new_counter = testCounter(a, test_local_short).?;
+    try testing.expect(new_counter > old_counter);
+    try testing.expect(b.deleted);
+    try testing.expect(b.sequence > old_a.sequence);
+    try testing.expect(!created.deleted);
+    try testing.expectEqual(@as(i64, 3), created.size);
+    try testing.expectEqual(old_absent.sequence, absent.sequence);
+    try testing.expect(!absent.deleted);
+    try testing.expectEqual(old_keep.sequence, keep.sequence);
+    try testing.expect(findConst(rows, "other/new") == null);
+    try expectTestContents(share.dir, "scope/a", "changed");
+    try expectTestAbsent(share.dir, "scope/b");
+    try expectTestContents(share.dir, "scope/new", "new");
+    try expectTestAbsent(share.dir, "other/absent");
+    try expectTestContents(share.dir, "other/new", "outside");
+    const saved = try history.load();
+    try testing.expectEqual(rows.len, saved.len);
+    const saved_a = findConst(saved, "scope/a") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(a.sequence, saved_a.sequence);
+    try testing.expectEqual(@as(i64, 7), saved_a.size);
+    const saved_b = findConst(saved, "scope/b") orelse return error.TestUnexpectedResult;
+    try testing.expect(saved_b.deleted);
+    const saved_new = findConst(saved, "scope/new") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(created.sequence, saved_new.sequence);
+    const saved_absent = findConst(saved, "other/absent") orelse {
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(old_absent.sequence, saved_absent.sequence);
+    try testing.expect((try history.pending()) == null);
+}
+
+test "reconcileScoped with empty prefixes keeps saved rows unchanged" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "changed", "old");
+    try writeTestFile(share.dir, "gone", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const baseline = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    const before = try history.load();
+    const old_changed = findConst(baseline, "changed") orelse return error.TestUnexpectedResult;
+    try writeTestFile(share.dir, "changed", "disk");
+    try share.dir.deleteFile(testing.io, "gone");
+    try writeTestFile(share.dir, "new", "disk-new");
+
+    const rows = try reconcileScopedWithoutPeer(
+        allocator,
+        share.dir,
+        state.dir,
+        &history,
+        baseline,
+        &.{},
+    );
+    try testing.expectEqual(baseline.len, rows.len);
+    const changed = findConst(rows, "changed") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(old_changed.sequence, changed.sequence);
+    try testing.expectEqual(@as(i64, 3), changed.size);
+    const gone = findConst(rows, "gone") orelse return error.TestUnexpectedResult;
+    try testing.expect(!gone.deleted);
+    try testing.expect(findConst(rows, "new") == null);
+    try expectSameSavedRows(before, try history.load());
+    try expectTestContents(share.dir, "changed", "disk");
+    try expectTestAbsent(share.dir, "gone");
+    try expectTestContents(share.dir, "new", "disk-new");
+}
+
+test "reconcileScoped rejects remote overwrite or delete after a missed hardlink" {
+    for ([_]bool{ false, true }) |remote_removes| {
+        var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+        defer share.cleanup();
+        var state = testing.tmpDir(.{ .access_sub_paths = true });
+        defer state.cleanup();
+        var external = testing.tmpDir(.{ .access_sub_paths = true });
+        defer external.cleanup();
+        try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+        try share.dir.createDir(testing.io, "scope", .default_dir);
+        try writeTestFile(external.dir, "target.txt", "first");
+        try external.dir.hardLink(
+            "target.txt",
+            share.dir,
+            "linked.txt",
+            testing.io,
+            .{ .follow_symlinks = false },
+        );
+        try writeTestFile(share.dir, "scope/local", "old");
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var history = try openTestHistory(allocator, state.dir, share.dir);
+        defer history.deinit();
+        const baseline = try reconcileWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+        );
+        const linked = findConst(baseline, "linked.txt") orelse {
+            return error.TestUnexpectedResult;
+        };
+        const before = try history.load();
+        try writeTestFile(external.dir, "target.txt", "other");
+        try writeTestFile(share.dir, "scope/local", "changed");
+        var remote_row = if (remote_removes) clearedTombstone(linked) else linked;
+        remote_row.version = try vectors.advance(
+            allocator,
+            linked.version.?,
+            test_peer_short,
+            9,
+        );
+        remote_row.modified_s = linked.modified_s + 1;
+        const remote = [_]FileInfo{remote_row};
+        try testing.expectError(
+            error.FullScanRequired,
+            reconcileScopedWithoutPeer(
+                allocator,
+                share.dir,
+                state.dir,
+                &history,
+                &remote,
+                &.{"scope"},
+            ),
+        );
+        try expectSameSavedRows(before, try history.load());
+        try expectTestContents(external.dir, "target.txt", "other");
+        try expectTestContents(share.dir, "linked.txt", "other");
+        try expectTestContents(share.dir, "scope/local", "changed");
+        try testing.expect((try history.pending()) == null);
+        try testing.expectEqual(
+            Sentinel.absent,
+            try sentinelStatus(testing.io, state.dir, "incoming"),
+        );
+        try testing.expectEqual(
+            Sentinel.absent,
+            try sentinelStatus(testing.io, state.dir, "removed"),
+        );
+    }
+}
+
+test "reconcileScoped treats unsettled remote decisions as full scans" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "keep", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const baseline = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    const old = findConst(baseline, "keep") orelse return error.TestUnexpectedResult;
+    const before = try history.load();
+    const different_hash = testingx.hex(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    const different_blocks = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = different_hash }};
+    var conflicting = old;
+    conflicting.blocks = &different_blocks;
+    conflicting.blocks_hash = "";
+    const equal_version = [_]FileInfo{conflicting};
+    try testing.expectError(
+        error.FullScanRequired,
+        reconcileScopedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &equal_version,
+            &.{},
+        ),
+    );
+    try expectSameSavedRows(before, try history.load());
+    const concurrent = [_]FileInfo{.{
+        .name = "keep",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o755,
+        .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+    }};
+    try testing.expectError(
+        error.FullScanRequired,
+        reconcileScopedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &concurrent,
+            &.{},
+        ),
+    );
+    try expectSameSavedRows(before, try history.load());
+}
+
+test "reconcileScoped forces full for pending and ignored transitions" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "keep", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const baseline = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    const old = findConst(baseline, "keep") orelse return error.TestUnexpectedResult;
+    const before = try history.load();
+    var pending_row = old;
+    pending_row.sequence = old.sequence + 1;
+    pending_row.version = try vectors.advance(
+        allocator,
+        old.version.?,
+        test_local_short,
+        100,
+    );
+    try history.prepare(pending_row);
+    try testing.expectError(
+        error.FullScanRequired,
+        reconcileScopedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+            &.{},
+        ),
+    );
+    const pending = (try history.pending()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualDeep(pending_row, pending);
+    try expectSameSavedRows(before, try history.load());
+    try history.cancel("keep");
+
+    try writeTestFile(share.dir, ".stignore", "keep\n");
+    try testing.expectError(
+        error.FullScanRequired,
+        reconcileScopedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+            &.{},
+        ),
+    );
+    try expectSameSavedRows(before, try history.load());
+
+    var ignored = old;
+    ignored.invalid = true;
+    try history.save(ignored);
+    const ignored_saved = try history.load();
+    const empty = try reconcileScopedWithoutPeer(
+        allocator,
+        share.dir,
+        state.dir,
+        &history,
+        &.{},
+        &.{},
+    );
+    try testing.expectEqual(@as(usize, 0), empty.len);
+    try expectSameSavedRows(ignored_saved, try history.load());
+
+    try writeTestFile(share.dir, ".stignore", "");
+    try testing.expectError(
+        error.FullScanRequired,
+        reconcileScopedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+            &.{},
+        ),
+    );
+    try expectSameSavedRows(ignored_saved, try history.load());
 }

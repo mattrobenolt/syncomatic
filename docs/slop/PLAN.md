@@ -4,14 +4,14 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
-Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The verified two-way sandbox is current on Linux: one-shot `--sync` and `--listen` modes for one bounded nested two-way round and `--watch` over one persistent connection. The Linux `--watch` clean connected tick gates full scans with the git-pinned `stdx.fswatch` while keeping `edit.lock` and full-scan safety. The sandbox packs complete history records into one append-only file. These pull-client modes are not a daemon.
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The verified two-way sandbox is current on Linux: one-shot `--sync` and `--listen` modes for one bounded nested two-way round and `--watch` over one persistent connection. The Linux `--watch` clean connected tick uses the git-pinned `stdx.fswatch` to skip quiet ticks and refresh hinted paths in place, with full-scan fallback under `edit.lock`. The sandbox packs complete history records into one append-only file. These pull-client modes are not a daemon.
 
 ## Gaps in baskingspot
 
 | Primitive | Proposed home | What proves it works |
 | --- | --- | --- |
 | Path globs | Candidate `glob` library | A compiled match respects separators, `**`, classes, alternatives and escapes. Adversarial patterns stay within a fixed work budget. |
-| Recursive filesystem events | `baskingspot/fswatch` from the git-pinned `stdx` commit, plus the standalone `src/fswatch` Linux reference. | Linux `--watch` uses `stdx.fswatch` as a quiet-scan gate. Path or subtree hints and rescan demand a full scan. Rebuildable loss recreates the watcher before scanning. Root changes are terminal. A 300 s monotonic tick scans unconditionally. The local Linux reference keeps its own disposable-tree tests and benchmark. The pinned `stdx` commit includes a macOS backend, but no macOS runtime has run. |
+| Recursive filesystem events | `baskingspot/fswatch` from the git-pinned `stdx` commit, plus the standalone `src/fswatch` Linux reference. | Linux `--watch` skips quiet ticks and scopes hinted refreshes with `stdx.fswatch`, with full-scan fallback on ambiguity, rescan or loss. The local Linux reference keeps its own disposable-tree tests and benchmark. The pinned `stdx` commit includes a macOS backend, but no macOS runtime has run. |
 
 Two earlier gaps are closed in the pinned dependencies. `stdx` is git-pinned to `ecaf7db` (not a release) and packages the unpadded RFC 4648 Base32 codec as `stdx.base32.rfc4648`: 32 bytes produce 52 uppercase symbols and decode rejects nonzero tail bits. Syncomatic's device ID parser uses it and owns the four check digits and display groups.
 
@@ -19,13 +19,7 @@ The same pin provides `stdx.fswatch`. `src/fswatch` remains a standalone Linux r
 
 `stdx` `ecaf7db`, `tls` `000b427` and `compress` `558c453` are git-pinned in `build.zig.zon`. `compress` needs the pin because its raw LZ4 block decoder is not in a release tag. `tls` uses its default native crypto backend and exposes `leaf_fingerprint` identity for client and server roles. This is the SHA-256 of the exact leaf DER after proof of key possession. The pull proof uses the client policy to pin its peer before exchanging BEP. Syncomatic owns the allowlist. Discovery HTTPS still needs its own server trust policy. `compress` supplies the raw LZ4 block decoder for BEP metadata.
 
-The watcher reports hints, not an exact change log. On a clean connected `--watch` tick, after generation and binding checks under `edit.lock`, `Monitor.needsScan` drains bounded `stdx.fswatch` batches before the tick may skip a full scan.
-
-Any path or subtree hint, or `.rescan`, demands a full scan. `.rebuild` or `ReadFailed` deinitializes and rebuilds the watcher before scanning. `.root_changed` is terminal and `Canceled` propagates. Demand stays latched until `scanned` records a successful clean-tick snapshot. Reconcile passes do not clear it and a scan does not drain new batches.
-
-The first tick and every 300 s on the monotonic `.awake` clock scan unconditionally. Offline, dirty, initial and retry passes always scan. `Folder.generation` and `openHistory` check that the current path and borrowed share still match the pinned root.
-
-The pinned `stdx` commit includes a macOS backend, but no macOS runtime has run. Syncomatic owns debounce, ignore rules, scan schedules and reconciliation. The glob library knows nothing about `.stignore` precedence or directory pruning.
+The watcher reports hints, not an exact change log. Syncomatic owns debounce, ignore rules, scan schedules and reconciliation. The glob library knows nothing about `.stignore` precedence or directory pruning.
 
 Isolated Linux arm64 Neoverse V3 `fast` baseline over a disposable 1011-directory, 1000-file tree for the standalone local Linux reference (`src/fswatch`): registration plus teardown 19.16 ms, drained `next` 319 ns, and overwriting 64 distinct files plus drain and validation 1.044 ms. Reproduce with `zig build watch-bench -Doptimize=fast && zig-out/bin/watch-bench`. These measure the local reference only, not the pinned `stdx.fswatch` backend used by `--watch`. They make no sync performance claim.
 
@@ -79,7 +73,7 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
    - **Negative cases:** Tests use a Go TLS peer, not stock Syncthing. A wrong device ID fails with `PeerMismatch` before any BEP bytes. A corrupted tail block fails with `BlockHashMismatch`. Neither leaves final or temporary files.
    - **Limits:** The Go harness bounds each pull process (45 s stock, 15 s negative) and fake-peer I/O (10 s). Standalone `syncomatic-pull` sets socket timeout `.none` and has no session deadline.
 2. **Two-way sync in a sandbox (current, verified).** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
-3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, incremental filesystem events checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test that also compares the packed history.
+3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, incremental metadata updates checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test that also compares the packed history.
    - **Folder state:** `--watch` folder state outlives TLS sessions. `Folder` in `src/pull/folder.zig` borrows the share and state handles, owns the locks and identity, and opens `History` for offline passes before dial and between retries while stock is unavailable. Those passes persist offline revisions and tombstones, hold `edit.lock` across scans and publication, keep generation rules consistent and never reconcile stale peer rows offline. The CLI enables `Folder.monitor` from the git-pinned `stdx.fswatch` before the first offline pass. `--sync`, `--listen` and pull remain one-shot without a watcher.
 4. **Performance/runtime, WAN and migration (later).** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
 
@@ -103,9 +97,17 @@ On Linux, `syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SH
 
 The Linux-only `--watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` mode dials stock Syncthing v2.2.0 on loopback `127.0.0.1`. It uses TLS with a pinned leaf and `bep/1.0` ALPN. It keeps one PID and one TLS connection across local changes and remote updates. A pass waits 1 s when dirty or 2 s otherwise, unless full stock batches continue arriving. Between passes, 1 s receive polls and 30 s pings watch for messages. A silent peer fails after 180 s, and each block response wait has its own 180 s deadline even while other traffic arrives.
 
-Before the first offline pass the CLI enables `Folder.monitor`, a `Monitor` over the git-pinned `stdx.fswatch`. Startup failure returns an error rather than degrading. On a clean connected tick only, under `edit.lock` after generation and binding-marker checks, `Monitor.needsScan` drains bounded watcher batches. Any path or subtree hint, or `.rescan`, triggers a full exact scan. `.rebuild` or `ReadFailed` rebuilds the watcher before scanning. `.root_changed` is terminal. `Canceled` propagates. Without a hint, the first tick and every 300 s monotonic `.awake` interval still scan unconditionally. Demand stays latched until `scanned` records a successful clean-tick snapshot. Reconcile passes do not clear it and a scan does not drain new batches. Offline, dirty, initial and retry passes always scan. `Folder.generation` and `openHistory` fail `RootChanged` when the watched path or borrowed share no longer matches the pinned root.
+Before the first offline pass the CLI enables `Folder.monitor`, a `Monitor` over the git-pinned `stdx.fswatch` that fails on startup rather than degrading. Every connected tick runs `Monitor.plan` under `edit.lock` after generation and binding-marker checks, draining bounded watcher batches. A `.quiet` plan on a clean session releases `edit.lock` and prints the usual tick line with zero counters. A `.quiet` plan on a dirty session reconciles saved rows with an empty scope and no filesystem scan, falling back to full only when a remote action needs one.
 
-If no scan is needed, the tick releases `edit.lock` and prints the usual tick line with zero counters. When a clean tick scans into a spare arena and matches the advertised snapshot, it skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
+Path and subtree hints become a `.paths` plan of bounded, validated, deduplicated prefixes scanned into the spare arena, retaining unchanged rows outside them. A scoped pass opens a fresh `History` under the held lock and persists local changes only while every remote action stays `keep` and no pending recovery, ignored transition, apply or other ambiguity exists. Otherwise it returns `FullScanRequired` and the caller runs a full scan. Hint overflow or invalid hints, `.rescan`, missing or non-directory ancestors, invalid baseline rows or ignored live rows, overlapping prefixes, missing live parents and any regular file with `nlink > 1` seen during scoped inspection also force a full scan.
+
+A `.full` plan runs a full scan, as do the first tick, every 300 s on the monotonic `.awake` clock and `.rebuild` or `ReadFailed` loss, which recreates the watcher before scanning. `.root_changed` is terminal and `Canceled` propagates. Demand stays latched so `scanned` clears a full demand, `refreshed` clears paths only, and an unacknowledged path plan escalates to full.
+
+Offline, initial and retry passes still scan. `Folder.generation` and `openHistory` fail `RootChanged` when the watched path or borrowed share no longer matches the pinned root.
+
+Per-hint refresh bounds only the filesystem walk and file hashing. It does not avoid O(N) metadata work: the scoped pass reopens `History`, revalidates the packed records and compares full local and remote rows and versions. `mmap` writes or outside-hardlink writes with no watcher event may still wait for the 300 s fallback.
+
+When a full clean scan into the spare arena matches the advertised snapshot, the tick skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
 
 The first reconcile per connection prints `watch ready received=N sent=N requested=N reused=N`. Later passes print `watch tick` with the same counters. Counters are decimal totals since connection start or the prior line. `received` and `sent` count index rows. `requested` and `reused` count block bytes. Diagnostics use stderr.
 
@@ -124,16 +126,32 @@ SYNCOMATIC_LATENCY=1 SYNCOMATIC_PULL=/absolute/path/to/binary go test -v -count=
 
 Run against either fast binary. These fixed-loopback measurements under an injected delay make no WAN claim.
 
-Idle watch cost was measured on Linux arm64 with a `-Doptimize=fast` build against stock Syncthing v2.2.0. The fixture held 1500 files of 10 KiB each (1516 paths including directories). One run each of baseline `916494e` and this change recorded five quiet ticks, about 10 s per run. Baseline `916494e` ran the unchanged-tick path that still performed a full exact scan on every quiet tick.
+Idle watch cost was measured on Linux arm64 with a `-Doptimize=fast` build against stock Syncthing v2.2.0. The fixture held 1500 files of 10 KiB each (1516 paths including directories). One run each of baseline `916494e` and quiet-gate `5df6769` recorded five quiet ticks, about 10 s per run. Baseline `916494e` still performed a full exact scan on every quiet tick.
 
-Client `/proc` counters from baseline `916494e` to this change: `rchar` 76,801,240 to 1,230, `syscr` 15,015 to 20, `utime`+`stime` 9 to 0 ticks, and VmHWM 39,400 to 39,848 KiB. `rchar` and `syscr` are process I/O counters, not physical disk reads. VmHWM is a peak resident high-water mark, not an RSS improvement. This is one run each, not a distribution.
+Client `/proc` counters from baseline `916494e` to `5df6769`: `rchar` 76,801,240 to 1,230, `syscr` 15,015 to 20, `utime`+`stime` 9 to 0 ticks, and VmHWM 39,400 to 39,848 KiB. `rchar` and `syscr` are process I/O counters, not physical disk reads. VmHWM is a peak resident high-water mark, not an RSS improvement. This is one run each, not a distribution.
 
-Reproduce in each checkout with the same command and that checkout's `tools/bepref` harness. Build each binary with `-Doptimize=fast`. The new harness fails when five quiet ticks read 1 MiB or more of `rchar`.
+Reproduce by building each checkout with `-Doptimize=fast` and running the harness from `5df6769` against either binary. That guard fails when five quiet ticks read 1 MiB or more of `rchar`.
 
 ```sh
 cd tools/bepref
 SYNCOMATIC_IDLE=1 SYNCOMATIC_PULL=/absolute/path/to/binary \
   go test -v -count=1 -run '^TestWatchIdleCost$' ./interop
+```
+
+Worktree churn was measured on Linux arm64 with a `-Doptimize=fast` build against stock Syncthing v2.2.0. The disposable fixture seeded stock with a 16 MiB unrelated tree (16 files of 1 MiB in one directory), a 600-file worktree in 6 subdirectories (607 tracked paths including the worktree root), and a 1024-byte editable file. Under one `edit.lock` window the harness deleted the 607 worktree paths and edited that file, then repeated the measurement for a single edit of the same file. One run each of baseline `5df6769` and this change used the identical new `TestWatchWorktreeChurn` harness, summing client `/proc` counters and elapsed time through two quiet ticks.
+
+The harness checks sent row counts, zero client payload bytes and under 8 MiB `rchar` per round. It intentionally fails baseline `5df6769` after logging because a full scan reads the 16 MiB unrelated tree.
+
+Worktree delete plus edit: `rchar` 35,740,104 to 2,190,576, `syscr` 24,215 to 23,895, elapsed 8570 to 8578 ms, 608 rows sent and 608 received, with no requested or reused bytes. Next single edit: `rchar` 34,945,181 to 1,399,473, `syscr` 15,332 to 15,042, elapsed 8313 to 8298 ms.
+
+`rchar` and `syscr` are process I/O counters, not physical disk reads. These are one run each, not a distribution, and elapsed time did not improve while `syscr` fell only slightly, so this makes no latency or physical disk claim. The `rchar` drop reflects skipped full-tree walks and file hashing. Per-hint metadata work remains O(N): the scoped pass reopens `History`, revalidates the pack and compares full rows.
+
+Reproduce by building each checkout with `-Doptimize=fast` and running the same harness from this change against each binary:
+
+```sh
+cd tools/bepref
+SYNCOMATIC_CHURN=1 SYNCOMATIC_PULL=/absolute/path/to/binary \
+  go test -v -count=1 -run '^TestWatchWorktreeChurn$' ./interop
 ```
 
 External local edits are allowed between reconciliation passes only under `STATE_DIR/edit.lock`. The client creates this file after its first `History.open`. A writer opens the existing file and holds an exclusive advisory flock across local edits and forced stock scan. The client holds the same lock across generation check, offline scan, reconciliation and incoming transfers. Between passes it serves requests without the lock. It may also serve while waiting for `edit.lock` and interleaved during block transfer. Concurrent uncooperative writers are unsupported. The watch harness edits under the lock and forces stock scans through loopback REST. Watch shares the sandbox limits and assumptions below. macOS sandbox coverage is TODO.
@@ -165,7 +183,9 @@ The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just in
 
 Watch tests edit shares under `edit.lock` and force stock scans through loopback REST. They require exact trees, stock idle and two consecutive quiet ticks. They assert one client PID and one `watch ready` line per connection. Tests cover stock restart, client restart, ignore-rule reconnects, clean resume, crash resume, edits after quiet ticks, moved trees and marker removal. They parse canonical stdout lines and keep stderr as diagnostics.
 
-`SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`. `SYNCOMATIC_IDLE=1` opts into `TestWatchIdleCost`, the idle fixture above. `SYNCOMATIC_HISTORY_MEASURE=1` enables `TestOfflineHistoryFootprint`. The 4096-path packed-history result and reproduction are in the [storage decision](STORAGE.md), and a 100k-tree comparison remains a future goal.
+Zig tests compare scoped refresh against full-snapshot oracles on disposable trees, exercise monitor hint and fallback cases, and cover scoped reconcile restrictions.
+
+`SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations` and `TestWatchSoak`. `SYNCOMATIC_IDLE=1` and `SYNCOMATIC_CHURN=1` opt into `TestWatchIdleCost` and `TestWatchWorktreeChurn`, the idle and churn fixtures above. `SYNCOMATIC_HISTORY_MEASURE=1` enables `TestOfflineHistoryFootprint`. The 4096-path packed-history result and reproduction are in the [storage decision](STORAGE.md), and a 100k-tree comparison remains a future goal.
 
 `TestSyncMultiBatch` covers multi-batch sync, sparse edits and deletes, then an unchanged restart. The unchanged restart requires zero payload bytes and exact trees. `SYNCOMATIC_SCALE=1` expands it and enables `TestWatchRemoteSubtreeDeleteScale`. `TestWatchSoak` repeats seeded create, update, delete and rename rounds over 4096 paths. It requires `SYNCOMATIC_SOAK_ROUNDS=N`. Its internal timeout is 8 minutes plus 1 minute per round. Set the Go timeout above that.
 
@@ -190,7 +210,7 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 | --- | --- | --- |
 | `src/pull/history.zig` packs whole `FileInfo` protobuf records into one append-only file, and `open` verifies every record and payload digest ([storage decision](STORAGE.md)). | Packing is measured only at the 4096-path sandbox bound; version vectors and block lists are not interned, and reopen still reads every payload. | On the same 100k tree, compare inode count, peak RSS, cold start and warm restart against the `9d904ad` per-file baseline. |
 | `edit.lock` is cooperative and reconciliation still needs the watch session ([storage decision](STORAGE.md)). | Uncooperative writers are unsupported and full folder decoupling is unfinished. | Concurrent-writer tests pass without `edit.lock` and reconciliation runs without a watch session. |
-| `--watch` uses `stdx.fswatch` as a quiet-scan gate only. Hints, periodic 300 s ticks and offline, dirty, initial and retry passes still run full scans. | Full-scan CPU still scales with tree size on changes and periodic ticks, and each scanning tick holds `edit.lock`. | Incremental scans on the 100k tree, with macOS and multi-peer evidence. |
+| `--watch` hint refresh bounds only the filesystem scan. Each hinted pass reopens `History`, revalidates the whole pack and compares full local and remote rows, while periodic ticks and ambiguous or lossy events still run full scans. | Per-hint metadata cost and `edit.lock` hold time still scale with the tree, and the measured single-edit run showed no elapsed improvement. | Revisit when a hinted single edit on a disposable 100k-path tree avoids the full pack reopen or full-row compare, or runs in less elapsed time than the full-scan baseline. Retire periodic full scans when incremental events pass the 100k-path macOS and multi-peer tests. |
 | `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
 | History state is version 3 and disposable; it rejects v2 scratch state with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
 

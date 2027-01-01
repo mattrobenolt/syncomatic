@@ -127,33 +127,7 @@ fn addAliasRows(
     aliases: *StringHashMap([]const u8),
     rows: []const FileInfo,
 ) !void {
-    for (rows) |file| {
-        const folded = try paths.foldKey(arena, file.name);
-        var name_offset: usize = 0;
-        var folded_offset: usize = 0;
-        while (true) {
-            const name_end = mem.findScalarPos(u8, file.name, name_offset, '/') orelse
-                file.name.len;
-            const folded_end = mem.findScalarPos(u8, folded, folded_offset, '/') orelse
-                folded.len;
-            const exact_prefix = file.name[0..name_end];
-            const entry = try aliases.getOrPut(folded[0..folded_end]);
-            if (entry.found_existing) {
-                if (!mem.eql(u8, entry.value_ptr.*, exact_prefix)) {
-                    return error.CaseCollision;
-                }
-            } else {
-                entry.value_ptr.* = exact_prefix;
-            }
-            if (name_end == file.name.len) {
-                assert(folded_end == folded.len);
-                break;
-            }
-            assert(folded_end < folded.len);
-            name_offset = name_end + 1;
-            folded_offset = folded_end + 1;
-        }
-    }
+    for (rows) |file| try paths.addAlias(arena, aliases, file.name);
 }
 
 fn validateFinalTopology(final: []const FileInfo, index: *const StringHashMap(usize)) !void {
