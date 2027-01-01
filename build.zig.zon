@@ -22,6 +22,16 @@
             .url = "https://baskingspot.dev/protobuf/v0.3.0.tar.gz",
             .hash = "protobuf-0.3.0-cwbb_dIEAwDjSyKKCWVhO__A_tFKCsT1Ww4hWfLDMEid",
         },
+        // TLS 1.3 with the current native crypto backend and std.Io transport.
+        .tls = .{
+            .url = "git+https://github.com/baskingspot/tls#000b427e8086546fbc5a80545b1b19e86fd9f6bb",
+            .hash = "tls-0.13.0-nf2MKJm7owBA0w63g2ylJVYqmP1dsKB89sreXJlruyOr",
+        },
+        // Raw LZ4 blocks used by BEP metadata compression.
+        .compress = .{
+            .url = "git+https://github.com/baskingspot/compress#558c453d68a94b058a49081930240c91d5a2c070",
+            .hash = "compress-0.4.0-VxR1Ws7eawBqzHpnlBjddQy_lNbNx1xCCWbr98qW5A8p",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

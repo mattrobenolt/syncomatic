@@ -29,6 +29,11 @@ test:
 test-go:
     cd tools/bepref && go test ./...
 
+# Build the pull client and run its disposable Syncthing interop tests
+interop:
+    zig build pull
+    cd tools/bepref && SYNCOMATIC_PULL="{{ absolute_path("zig-out/bin/syncomatic-pull") }}" go test -v -count=1 ./interop
+
 # Build the Lean model in proofs
 lean-build:
     lake -d proofs build

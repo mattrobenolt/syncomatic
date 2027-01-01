@@ -63,6 +63,7 @@ pub fn build(b: *std.Build) void {
 
     addStoreCheck(b, target, optimize, index, testingx_mod, runner, test_step);
     if (target.query.isNative()) {
+        addPull(b, target, optimize, bep, protobuf_mod, cli, stdx, testingx_mod, runner, test_step);
         addIndex(b, optimize, testingx_mod, stdx, cli, runner, test_step);
         addPeerCursor(b, optimize, &.{
             .{ .name = "bep", .module = bep },
@@ -71,6 +72,54 @@ pub fn build(b: *std.Build) void {
             .{ .name = "testingx", .module = testingx_mod },
         }, runner, test_step);
     }
+}
+
+fn addPull(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    bep: *std.Build.Module,
+    protobuf: *std.Build.Module,
+    cli: *std.Build.Module,
+    stdx: *std.Build.Module,
+    testingx: *std.Build.Module,
+    runner: std.Build.Step.Compile.TestRunner,
+    test_step: *std.Build.Step,
+) void {
+    const options = .{ .target = target, .optimize = optimize };
+    const tls = b.dependency("tls", options);
+    const compress = b.dependency("compress", options).module("compress");
+    const pull = b.createModule(.{
+        .root_source_file = b.path("src/pull/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "bep", .module = bep },
+            .{ .name = "protobuf", .module = protobuf },
+            .{ .name = "cli", .module = cli },
+            .{ .name = "stdx", .module = stdx },
+            .{ .name = "testingx", .module = testingx },
+            .{ .name = "compress", .module = compress },
+            .{ .name = "tls", .module = tls.module("tls") },
+            .{ .name = "tls_std", .module = tls.module("tls_std") },
+        },
+    });
+    const executable = b.addExecutable(.{
+        .name = "syncomatic-pull",
+        .root_module = pull,
+    });
+    const install = b.addInstallArtifact(executable, .{});
+    b.step("pull", "Build the standalone BEP pull client").dependOn(&install.step);
+
+    const tests = b.addTest(.{
+        .name = "pull-test",
+        .root_module = pull,
+        .test_runner = runner,
+    });
+    const run_tests = b.addRunArtifact(tests);
+    run_tests.addPassthruArgs();
+    test_step.dependOn(&run_tests.step);
+    b.step("pull-test", "Run only the pull client tests").dependOn(&run_tests.step);
 }
 
 fn addStoreCheck(

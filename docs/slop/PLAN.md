@@ -4,32 +4,30 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof against stock Syncthing v2.2.0 on Linux over loopback TCP.
+
 ## Gaps in baskingspot
 
 | Primitive | Proposed home | What proves it works |
 | --- | --- | --- |
-| RFC 4648 Base32 | `stdx` | A 32-byte digest produces 52 unpadded uppercase symbols. The decoder rejects nonzero tail bits. Existing Crockford users see no change. |
-| Peer certificate identity | `tls` | Both TLS roles expose the SHA-256 fingerprint of the exact leaf DER after proof of key possession. A different certificate with the same key produces a different identity. |
 | Path globs | Candidate `glob` library | A compiled match respects separators, `**`, classes, alternatives and escapes. Adversarial patterns stay within a fixed work budget. |
 | Recursive filesystem events | Candidate `watch` library | Linux inotify and macOS FSEvents report dirty paths or subtrees. Queue overflow, event loss and root replacement trigger an explicit rescan signal. |
 
-`stdx/src/base32.zig` uses lowercase Crockford symbols and requires whole groups of five bytes. Neither constraint fits a Syncthing device ID. Syncomatic owns the check digits and display groups.
+Two earlier gaps are closed in the pinned dependencies. `stdx` 0.12.0 packages the unpadded RFC 4648 Base32 codec as `stdx.base32.rfc4648`: 32 bytes produce 52 uppercase symbols and decode rejects nonzero tail bits. Syncomatic's device ID parser uses it and owns the four check digits and display groups.
 
-`tls` already exposes `ClientHandshake.peerCertificateChain()` and `ServerHandshake.clientCertificateDer()` with caller-supplied storage. The gap is a supported self-signed peer policy without the test-only trust bypass. Syncomatic owns the allowlist and certificate name checks. Only Hello can pass before peer authorization. Discovery HTTPS needs its own server trust policy.
+`tls` `000b427` and `compress` `558c453` are git-pinned in `build.zig.zon`. `compress` needs the pin because its raw LZ4 block decoder is not in a release tag. `tls` uses its default native crypto backend and exposes `leaf_fingerprint` identity for client and server roles. This is the SHA-256 of the exact leaf DER after proof of key possession. The pull proof uses the client policy to pin its peer before exchanging BEP. Syncomatic owns the allowlist. Discovery HTTPS still needs its own server trust policy. `compress` supplies the raw LZ4 block decoder for BEP metadata.
 
 The watcher reports hints, not an exact change log. Syncomatic owns debounce, scan schedules and recovery. The glob library knows nothing about `.stignore` precedence or directory pruning.
 
 ### No new library yet
 
 - **Storage:** Use the [grouped index with sparse checkpoints](STORAGE.md) for three-device metadata. SQLite remains a test control. Peer cursors commit with the corresponding rows. Full BEP records and persistent device slot assignments remain open.
-- **Self-signed certificates:** `syncthing generate` supplies disposable test identities. Native issuance needs a library API, not a call to `scute`.
-- **Codecs:** `protobuf`, `compress.lz4`, `crypto.sha2` and `text.normalize` cover the underlying formats. Interop tests must prove the combinations.
-
-Upstream issues: [Base32](https://github.com/baskingspot/stdx/issues/68), [peer identity](https://github.com/baskingspot/tls/issues/280) and [certificate creation](https://github.com/baskingspot/crypto/issues/68).
+- **Self-signed certificates:** The pinned `crypto` `343f719` exposes `x509.selfSignedDer` (`src/x509.zig`). Syncomatic has not integrated it yet. The pull proof reads disposable identities from `syncthing generate`.
+- **Codecs:** `protobuf`, `compress.lz4` from `compress` `558c453`, `crypto.sha2` and `text.normalize` cover the underlying formats. The pull proof exercises protobuf framing and raw-LZ4 metadata decode. Other combinations remain unproven.
 
 ## Transport and I/O targets
 
-Linux and macOS are the only targets. Prefer `baskingspot/quic` for direct BEP when both peers support it. Keep TCP with `baskingspot/tls` for interoperability and fallback. The fixed TCP proof isolates the wire format from transport work. An early independent QUIC test must prove peer identity and bidirectional block exchange with stock Syncthing in both connection roles.
+Linux and macOS are the only targets. Prefer `baskingspot/quic` for direct BEP when both peers support it. Keep TCP with `baskingspot/tls` for interoperability and fallback. The verified fixed-loopback TCP proof isolates the wire format from transport work. An early independent QUIC test must prove peer identity and bidirectional block exchange with stock Syncthing in both connection roles.
 
 Discovery includes local IPv4 broadcast, local IPv6 multicast and global HTTPS queries and announcements. Relay pool discovery and relay sessions provide a separate fallback. NAT traversal needs separate tests because discovery alone does not establish reachability.
 
@@ -65,14 +63,17 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
 
 ### Milestones and exit tests
 
-1. **Proof of concept: pull one file from stock Syncthing.** Two fresh identities share one disposable folder over a fixed loopback TCP address. Syncomatic dials with TLS 1.3. Both sides exchange Hello, authenticate the peer and exchange ClusterConfig and indexes. Syncomatic requests a multi-block file with a short final block, verifies each hash and renames a temporary file. The output matches the source byte for byte. A wrong device ID yields no folder metadata. A corrupt response leaves no final file. No database, watcher, discovery or live credentials enter this test.
+1. **Verified proof of concept: pull one file from stock Syncthing.** Two fresh `syncthing generate` identities share one disposable send-only folder over fixed loopback TCP `127.0.0.1`. Syncomatic keeps no persistent database. The stock daemon uses a temporary home with watching, discovery and relays disabled. Syncomatic dials TLS 1.3, pins the peer leaf SHA-256 and `bep/1.0` ALPN, then exchanges Hello, ClusterConfig and Index. It verifies every block hash and final length before a non-overwriting publish.
+   - **Scope:** one nonempty printable ASCII basename and a nonempty file up to 1 GiB. Interop exercised 262181 bytes. Payload sizes above that, non-ASCII names, subpaths, empty files, macOS, other transports and session controls are untested.
+   - **Evidence:** On Linux, six consecutive `just interop` runs pulled the same 262181-byte file (two 128 KiB blocks plus a 37-byte tail) from stock Syncthing v2.2.0 byte for byte. No temporary leftovers remained. A second pull over an existing destination failed with `PathAlreadyExists` and preserved it.
+   - **Negative cases:** Tests use a Go TLS peer, not stock Syncthing. A wrong device ID fails with `PeerMismatch` before any BEP bytes. A corrupted tail block fails with `BlockHashMismatch`. Neither leaves final or temporary files.
+   - **Limits:** The Go harness bounds each pull process (45 s stock, 15 s negative) and fake-peer I/O (10 s). Standalone `syncomatic-pull` sets socket timeout `.none` and has no session deadline.
 2. **Two-way sync in a sandbox.** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
 3. **Linux and Mac working trees.** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares.
 4. **Replacement rehearsal.** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
 
 ### Decisions before implementation expands
 
-- **First transfer:** The proposal pulls a file. A sender-first proof instead tests our scanner and block server without any remote writes to our tree.
 - **State and migration:** The sandbox starts with fresh test identities. Identity reuse and history import need a separate cutover design.
 - **WAN:** The replacement rehearsal needs tests for direct QUIC, TCP fallback, discovery and relay access.
 - **Operations:** A native config and CLI are enough for the sandbox. The replacement needs an inventory of callers that depend on Syncthing XML, REST or service conventions.
