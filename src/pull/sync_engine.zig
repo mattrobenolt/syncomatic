@@ -44,6 +44,11 @@ const pause_interval_ms = 50;
 
 const Publication = enum { create, replace };
 const Sentinel = enum { absent, present };
+const Reload = enum { skip, perform };
+const Recovery = struct {
+    saved: []FileInfo,
+    reload: Reload,
+};
 const ConflictDisposition = enum { bind, create };
 const ConflictSelection = struct {
     name: []const u8,
@@ -114,16 +119,22 @@ const Engine = struct {
     }
 
     fn recoverAndLoad(self: *Engine) !void {
-        try self.recover();
-        try self.load();
+        const recovery = try self.recover();
+        // Recovery already decoded and validated local rows. Reload only when
+        // it committed a pending intent into the local slot.
+        const saved = switch (recovery.reload) {
+            .skip => recovery.saved,
+            .perform => try self.history.load(),
+        };
+        try self.load(saved);
     }
 
-    fn observe(self: *Engine) !void {
+    fn observe(self: *Engine, observed: ?[]const FileInfo) !void {
         self.now = try unixSeconds(self.io);
-        try self.scanLocal();
+        try self.scanLocal(observed);
     }
 
-    fn recover(self: *Engine) !void {
+    fn recover(self: *Engine) !Recovery {
         const saved = try self.history.load();
         if (saved.len > max_files) return error.TooManyFiles;
         for (saved) |file| try validateSaved(file);
@@ -131,11 +142,13 @@ const Engine = struct {
         const incoming = try sentinelStatus(self.io, self.state, "incoming");
         const removed = try sentinelStatus(self.io, self.state, "removed");
         if (incoming == .present and removed == .present) return error.InvalidSentinel;
+        var reload: Reload = .skip;
         if (try self.history.pending()) |pending| {
             try validateSaved(pending);
             if (pending.deleted) {
                 if (removed == .present) {
                     try self.history.save(pending);
+                    reload = .perform;
                 } else {
                     try self.history.cancel(pending.name);
                 }
@@ -146,15 +159,16 @@ const Engine = struct {
                     // Rename evidence commits the prepared baseline. The scan,
                     // not a replayed chmod, owns any offline directory edit.
                     try self.history.save(pending);
+                    reload = .perform;
                 }
             }
         }
         try publication.clear(self.io, self.state, "incoming");
         try publication.clear(self.io, self.state, "removed");
+        return .{ .saved = saved, .reload = reload };
     }
 
-    fn load(self: *Engine) !void {
-        const saved = try self.history.load();
+    fn load(self: *Engine, saved: []const FileInfo) !void {
         if (saved.len > max_files) return error.TooManyFiles;
         var saved_index: NameIndex = .init(self.arena);
         defer saved_index.deinit();
@@ -206,8 +220,11 @@ const Engine = struct {
         self.remote = try active.toOwnedSlice(self.arena);
     }
 
-    fn scanLocal(self: *Engine) !void {
-        const observed = try scan.snapshotFiltered(self.arena, self.io, self.share, &self.rules);
+    fn scanLocal(self: *Engine, provided: ?[]const FileInfo) !void {
+        const observed = if (provided) |complete|
+            complete
+        else
+            try scan.snapshotFiltered(self.arena, self.io, self.share, &self.rules);
         if (observed.len > max_files) return error.TooManyFiles;
         try tree_plan.validateAliases(self.arena, self.rows.items, observed, self.remote);
         // A complete, valid live topology must precede every derived absence.
@@ -713,7 +730,7 @@ pub fn recordLocal(
     try engine.init(arena, io, share, state, history, null, local_id, &.{});
     defer engine.deinit();
     try engine.recoverAndLoad();
-    try engine.observe();
+    try engine.observe(null);
     try engine.preflightLocal();
     try engine.persistLocalChanges();
 }
@@ -729,12 +746,45 @@ pub fn reconcile(
     local_id: [32]u8,
     remote: []const FileInfo,
 ) ![]FileInfo {
+    return reconcileObserved(
+        arena,
+        io,
+        share,
+        state,
+        history,
+        channel,
+        local_id,
+        remote,
+        null,
+    );
+}
+
+/// Reconcile using an observation captured under the caller's edit lock.
+///
+/// The caller must own edit.lock and have completed a previous successful pass
+/// without a pending intent. A non-null `observed` is a complete `scan.snapshot`
+/// view; a pending intent rejects it before recovery. A null observation falls
+/// back to `scan.snapshotFiltered`.
+pub fn reconcileObserved(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    channel: *blocks.Channel,
+    local_id: [32]u8,
+    remote: []const FileInfo,
+    observed: ?[]const FileInfo,
+) ![]FileInfo {
+    if (observed != null) {
+        if (try history.pending() != null) return error.PendingIntent;
+    }
     var engine: Engine = undefined;
     try engine.init(arena, io, share, state, history, channel, local_id, remote);
     defer engine.deinit();
     try engine.recoverAndLoad();
     try engine.validateRemote();
-    try engine.observe();
+    try engine.observe(observed);
     try engine.plan();
     try engine.preflight();
     try engine.persistLocalChanges();
@@ -1029,6 +1079,50 @@ fn reconcileWithoutPeer(
         test_local_id,
         remote,
     );
+}
+
+fn reconcileObservedWithoutPeer(
+    arena: Allocator,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    remote: []const FileInfo,
+    observed: ?[]const FileInfo,
+) ![]FileInfo {
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+    return reconcileObserved(
+        arena,
+        testing.io,
+        share,
+        state,
+        history,
+        &channel,
+        test_local_id,
+        remote,
+        observed,
+    );
+}
+
+fn seedObservedTree(
+    arena: Allocator,
+    share: Io.Dir,
+    state: Io.Dir,
+) !history_mod.History {
+    try share.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share, "local", "same");
+    var history = try openTestHistory(arena, state, share);
+    errdefer history.deinit();
+    var local = (try scan.observe(arena, testing.io, share, "local")).?;
+    local.sequence = 1;
+    local.modified_by = test_local_short;
+    local.modified_s = 42;
+    local.modified_ns = 0;
+    local.version = .{ .counters = &.{.{ .id = test_local_short, .value = 6 }} };
+    try history.save(local);
+    return history;
 }
 
 fn recordTestLocal(
@@ -1837,4 +1931,163 @@ test "remote symlink tombstones tolerate but never publish residual targets" {
     try testing.expect(rows[0].deleted);
     try testing.expectEqual(@as(usize, 0), rows[0].symlink_target.len);
     try expectTestAbsent(share.dir, "link");
+}
+
+test "reconcileObserved matches the scanning fallback" {
+    var share_observed = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share_observed.cleanup();
+    var state_observed = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state_observed.cleanup();
+    var share_fallback = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share_fallback.cleanup();
+    var state_fallback = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state_fallback.cleanup();
+    var arena_observed: ArenaAllocator = .init(testing.allocator);
+    defer arena_observed.deinit();
+    var arena_fallback: ArenaAllocator = .init(testing.allocator);
+    defer arena_fallback.deinit();
+    const observed_alloc = arena_observed.allocator();
+    const fallback_alloc = arena_fallback.allocator();
+    var observed_history = try seedObservedTree(
+        observed_alloc,
+        share_observed.dir,
+        state_observed.dir,
+    );
+    defer observed_history.deinit();
+    var fallback_history = try seedObservedTree(
+        fallback_alloc,
+        share_fallback.dir,
+        state_fallback.dir,
+    );
+    defer fallback_history.deinit();
+    const remote = [_]FileInfo{.{
+        .name = "remote",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o755,
+        .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+    }};
+    const observed = try scan.snapshot(observed_alloc, testing.io, share_observed.dir);
+    const observed_rows = try reconcileObservedWithoutPeer(
+        observed_alloc,
+        share_observed.dir,
+        state_observed.dir,
+        &observed_history,
+        &remote,
+        observed,
+    );
+    const fallback_rows = try reconcileWithoutPeer(
+        fallback_alloc,
+        share_fallback.dir,
+        state_fallback.dir,
+        &fallback_history,
+        &remote,
+    );
+    try testing.expectEqual(fallback_rows.len, observed_rows.len);
+    try testing.expectEqualDeep(fallback_rows, observed_rows);
+    const observed_saved = try observed_history.load();
+    const fallback_saved = try fallback_history.load();
+    try testing.expectEqual(fallback_saved.len, observed_saved.len);
+    for (fallback_saved) |file| {
+        const actual = findConst(observed_saved, file.name) orelse {
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqualDeep(file, actual);
+    }
+    try expectTestContents(share_observed.dir, "local", "same");
+    try expectTestContents(share_fallback.dir, "local", "same");
+    try expectTestMode(share_observed.dir, "remote", 0o755);
+    try expectTestMode(share_fallback.dir, "remote", 0o755);
+}
+
+test "reconcileObserved consumes the supplied view and falls back when null" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try seedObservedTree(allocator, share.dir, state.dir);
+    defer history.deinit();
+    try writeTestFile(share.dir, "local", "changed");
+    const observed = try scan.snapshot(allocator, testing.io, share.dir);
+    try writeTestFile(share.dir, "late", "new");
+
+    const reused = try reconcileObservedWithoutPeer(
+        allocator,
+        share.dir,
+        state.dir,
+        &history,
+        &.{},
+        observed,
+    );
+    try testing.expectEqual(@as(usize, 1), reused.len);
+    try testing.expectEqualStrings("local", reused[0].name);
+    try testing.expectEqual(@as(i64, 2), reused[0].sequence);
+    try testing.expectEqual(@as(i64, 7), reused[0].size);
+    try testing.expect(testCounter(reused[0], test_local_short).? > 6);
+    try testing.expect(findConst(reused, "late") == null);
+    try testing.expectEqual(@as(usize, 1), (try history.load()).len);
+
+    const rescanned = try reconcileObservedWithoutPeer(
+        allocator,
+        share.dir,
+        state.dir,
+        &history,
+        &.{},
+        null,
+    );
+    try testing.expectEqual(@as(usize, 2), rescanned.len);
+    const late = findConst(rescanned, "late") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, 3), late.sequence);
+    try testing.expectEqual(@as(i64, 3), late.size);
+}
+
+test "reconcileObserved rejects a pending intent before recovery" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "a", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const old = try observeTestRow(allocator, share.dir, "a", 1, 6);
+    try history.save(old);
+    try writeTestFile(share.dir, "a", "new");
+    const intended = try observeTestRow(allocator, share.dir, "a", 2, 7);
+    try history.prepare(intended);
+    const observed = try scan.snapshot(allocator, testing.io, share.dir);
+
+    try testing.expectError(
+        error.PendingIntent,
+        reconcileObservedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+            observed,
+        ),
+    );
+    const duplicate = [_]FileInfo{ .{ .name = "dup" }, .{ .name = "dup" } };
+    try testing.expectError(
+        error.PendingIntent,
+        reconcileObservedWithoutPeer(
+            allocator,
+            share.dir,
+            state.dir,
+            &history,
+            &.{},
+            &duplicate,
+        ),
+    );
+    const pending = (try history.pending()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, 2), pending.sequence);
+    const saved = try history.load();
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqual(@as(i64, 1), saved[0].sequence);
 }

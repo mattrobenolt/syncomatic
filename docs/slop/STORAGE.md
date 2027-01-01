@@ -100,9 +100,11 @@ The local generation is a checksummed nonzero ID in `STATE_DIR/local-index-gener
 
 Slot 1 commits each validated batch and its cursor atomically before the in-memory cursor advances. A replacement uses `Store.replace`. Later batches use `Store.update` with the exact previous sequence. An empty full index commits cursor zero. Later rows still arrive as a full Index until the first nonempty replacement. Each reconciliation loads the full effective remote view from slot 1. A full send announces all local rows. Later sends include only rows above the last sent sequence.
 
-Invalid peer rows keep only name, type, deletion, invalid marker, version and sequence. They remain durable sequencing evidence, occupy a tracked path and advance the cursor. Effective loads exclude invalid rows and empty-version deleted tombstones. They never drive reconciliation. Every reconciliation reopens `History` in a fresh fixed arena. A successful pass keeps the new advertised snapshot, then the next pass discards the old arena.
+Invalid peer rows keep only name, type, deletion, invalid marker, version and sequence. They remain durable sequencing evidence, occupy a tracked path and advance the cursor. Effective loads exclude invalid rows and empty-version deleted tombstones. They never drive reconciliation.
 
-`collect.sweep` runs under `edit.lock` after a successful watch reconciliation or offline folder pass, and `History.open` runs it before new writes when the pack reaches 16,384 records or 128 MiB. It is not a general quota.
+A watch tick still runs a full exact scan. Under `edit.lock`, it checks the generation and identity. If a remote row is dirty, it takes the normal reopen and reconcile path. Otherwise it scans into a spare arena. An exact match with the advertised snapshot releases the lock and skips `History` reopen, sweep, reconciliation and announce. A local change opens the next `History` in the spare arena and reuses the observed scan for its first reconciliation attempt; a retry rescans. Two pass arenas retain the previous advertised snapshot until a later changed pass replaces it.
+
+`collect.sweep` runs under `edit.lock` after a successful watch reconciliation or offline folder pass, never on an unchanged idle tick. `History.open` runs it before new writes when the pack reaches 16,384 records or 128 MiB. It is not a general quota.
 
 ## What the index must remember
 

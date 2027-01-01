@@ -122,36 +122,23 @@ pub const History = struct {
         folder: []const u8,
         share: Io.Dir,
     ) !History {
-        try requireShareMarker(io, share);
-        const expected = try identityBytes(arena, io, local_id, peer_id, folder, share);
-        const actual = try readOptional(arena, io, state, identity_filename);
-        const initialization = try readOptional(arena, io, state, initialization_filename);
+        const binding = try inspectBinding(arena, io, state, local_id, peer_id, folder, share);
 
-        if (actual) |bytes| {
-            try rejectUnsupportedIdentity(bytes);
-            if (!mem.eql(u8, bytes, expected)) return error.IdentityMismatch;
-            if (initialization) |marker| {
-                try rejectUnsupportedIdentity(marker);
-                if (!mem.eql(u8, marker, expected)) return error.IdentityMismatch;
-            }
+        if (binding.identity != null) {
             var history = try openExisting(arena, io, state);
             errdefer history.deinit();
-            if (initialization != null) {
+            if (binding.initialization != null) {
                 try ensureEmptyStore(&history.store);
                 try finishInitialization(io, state);
             }
             return history;
         }
 
-        if (initialization) |marker| {
-            try rejectUnsupportedIdentity(marker);
-            if (!mem.eql(u8, marker, expected)) return error.IdentityMismatch;
-            return initialize(arena, io, state, expected);
+        if (binding.initialization == null) {
+            try ensureFresh(io, state);
+            try writeImmutable(arena, io, state, initialization_filename, binding.expected);
         }
-
-        try ensureFresh(io, state);
-        try writeImmutable(arena, io, state, initialization_filename, expected);
-        return initialize(arena, io, state, expected);
+        return initialize(arena, io, state, binding.expected);
     }
 
     pub fn deinit(self: *History) void {
@@ -289,6 +276,21 @@ pub const History = struct {
         return file;
     }
 };
+
+/// Verify the marker and durable binding without opening or creating state.
+pub fn checkBinding(
+    arena: Allocator,
+    io: Io,
+    state: Io.Dir,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    folder: []const u8,
+    share: Io.Dir,
+) !void {
+    const binding = try inspectBinding(arena, io, state, local_id, peer_id, folder, share);
+    if (binding.initialization != null) return error.UnfinishedInitialization;
+    if (binding.identity == null) return error.MissingIdentity;
+}
 
 fn openExisting(arena: Allocator, io: Io, state: Io.Dir) !History {
     const objects = try openPrivateDir(io, state, objects_dirname);
@@ -469,6 +471,39 @@ fn requireShareMarker(io: Io, share: Io.Dir) !void {
     if (marker.kind != .directory) return error.InvalidShareMarker;
 }
 
+const Binding = struct {
+    expected: []u8,
+    identity: ?[]u8,
+    initialization: ?[]u8,
+};
+
+fn inspectBinding(
+    arena: Allocator,
+    io: Io,
+    state: Io.Dir,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    folder: []const u8,
+    share: Io.Dir,
+) !Binding {
+    try requireShareMarker(io, share);
+    const expected = try identityBytes(arena, io, local_id, peer_id, folder, share);
+    const identity = try readOptional(arena, io, state, identity_filename);
+    if (identity) |bytes| try verifyIdentity(expected, bytes);
+    const initialization = try readOptional(arena, io, state, initialization_filename);
+    if (initialization) |marker| try verifyIdentity(expected, marker);
+    return .{
+        .expected = expected,
+        .identity = identity,
+        .initialization = initialization,
+    };
+}
+
+fn verifyIdentity(expected: []const u8, actual: []const u8) !void {
+    try rejectUnsupportedIdentity(actual);
+    if (!mem.eql(u8, actual, expected)) return error.IdentityMismatch;
+}
+
 fn identityBytes(
     arena: Allocator,
     io: Io,
@@ -613,6 +648,154 @@ fn expectOpenError(
         return error.TestExpectedError;
     } else |err| {
         try testing.expectEqual(expected, err);
+    }
+}
+
+const BindingFixture = struct {
+    root: testing.TmpDir,
+    state: Io.Dir,
+    share: Io.Dir,
+    arena_state: ArenaAllocator,
+
+    fn init() !BindingFixture {
+        var root = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+        errdefer root.cleanup();
+        try root.dir.createDirPath(testing.io, "state");
+        try root.dir.createDirPath(testing.io, "share/.stfolder");
+        const state = try root.dir.openDir(testing.io, "state", .{ .iterate = true });
+        errdefer state.close(testing.io);
+        const share = try root.dir.openDir(testing.io, "share", .{ .follow_symlinks = true });
+        return .{
+            .root = root,
+            .state = state,
+            .share = share,
+            .arena_state = .init(testing.allocator),
+        };
+    }
+
+    fn deinit(self: *BindingFixture) void {
+        self.share.close(testing.io);
+        self.state.close(testing.io);
+        self.root.cleanup();
+        self.arena_state.deinit();
+        self.* = undefined;
+    }
+
+    fn arena(self: *BindingFixture) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn open(self: *BindingFixture, folder: []const u8) !History {
+        return .open(
+            self.arena(),
+            testing.io,
+            self.state,
+            test_local_id,
+            test_peer_id,
+            folder,
+            self.share,
+        );
+    }
+
+    fn seed(self: *BindingFixture) !void {
+        var history = try self.open("interop");
+        defer history.deinit();
+        try history.save(testFile("kept.txt", 1));
+    }
+
+    fn expectKept(self: *BindingFixture) !void {
+        var history = try self.open("interop");
+        defer history.deinit();
+        const files = try history.load();
+        try testing.expectEqual(@as(usize, 1), files.len);
+        try testing.expectEqualStrings("kept.txt", files[0].name);
+    }
+
+    fn checkOn(self: *BindingFixture, share: Io.Dir, folder: []const u8) !void {
+        return checkBinding(
+            self.arena(),
+            testing.io,
+            self.state,
+            test_local_id,
+            test_peer_id,
+            folder,
+            share,
+        );
+    }
+
+    fn expectErrorOn(
+        self: *BindingFixture,
+        expected: anyerror,
+        share: Io.Dir,
+        folder: []const u8,
+    ) !void {
+        try testing.expectError(expected, self.checkOn(share, folder));
+    }
+
+    fn identity(self: *BindingFixture) ![]u8 {
+        return self.state.readFileAlloc(
+            testing.io,
+            identity_filename,
+            self.arena(),
+            .limited(identity_size_max + 1),
+        );
+    }
+
+    fn writeIdentity(self: *BindingFixture, data: []const u8) !void {
+        try self.state.writeFile(testing.io, .{
+            .sub_path = identity_filename,
+            .data = data,
+        });
+    }
+
+    fn digest(self: *BindingFixture) ![32]u8 {
+        var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+        try hashState(self.arena(), self.state, "", &hasher);
+        var result: [32]u8 = undefined;
+        hasher.final(&result);
+        return result;
+    }
+};
+
+fn hashState(
+    arena: Allocator,
+    dir: Io.Dir,
+    prefix: []const u8,
+    hasher: *std.crypto.hash.sha2.Sha256,
+) !void {
+    var iterator = dir.iterate();
+    var names: ArrayList([]const u8) = .empty;
+    while (try iterator.next(testing.io)) |entry| {
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+            return mem.lessThan(u8, left, right);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const path = if (prefix.len == 0)
+            name
+        else
+            try Io.Dir.path.join(arena, &.{ prefix, name });
+        hasher.update(path);
+        const stat = try dir.statFile(testing.io, name, .{ .follow_symlinks = false });
+        if (stat.kind == .directory) {
+            const child = try dir.openDir(testing.io, name, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            });
+            defer child.close(testing.io);
+            try hashState(arena, child, path, hasher);
+        } else {
+            const bytes = try dir.readFileAlloc(
+                testing.io,
+                name,
+                arena,
+                .limited(object_size_max + 1),
+            );
+            hasher.update(bytes);
+        }
     }
 }
 
@@ -1560,6 +1743,80 @@ test "readObject rejects malformed, oversized, and inconsistent input" {
     const oversized = try gpa.alloc(u8, object_size_max + 1);
     @memset(oversized, 0);
     try testing.expectError(error.ObjectTooLarge, history.pack.put(oversized));
+}
+
+test "checkBinding verifies active state without mutating it" {
+    var fixture: BindingFixture = try .init();
+    defer fixture.deinit();
+    try fixture.seed();
+    const before = try fixture.digest();
+    try fixture.checkOn(fixture.share, "interop");
+    const after = try fixture.digest();
+    try testing.expectEqualSlices(u8, &before, &after);
+    try fixture.expectKept();
+}
+
+test "checkBinding rejects a renamed or replaced share and changed folder" {
+    var fixture: BindingFixture = try .init();
+    defer fixture.deinit();
+    try fixture.seed();
+    try fixture.expectErrorOn(error.IdentityMismatch, fixture.share, "other-folder");
+
+    try fixture.root.dir.rename("share", fixture.root.dir, "moved", testing.io);
+    try fixture.expectErrorOn(error.IdentityMismatch, fixture.share, "interop");
+
+    try fixture.root.dir.createDirPath(testing.io, "share/.stfolder");
+    const replaced = try fixture.root.dir.openDir(testing.io, "share", .{});
+    defer replaced.close(testing.io);
+    try fixture.expectErrorOn(error.IdentityMismatch, replaced, "interop");
+}
+
+test "checkBinding requires the share marker without mutating state" {
+    var fixture: BindingFixture = try .init();
+    defer fixture.deinit();
+    try fixture.seed();
+    try fixture.share.deleteDir(testing.io, ".stfolder");
+    const before = try fixture.digest();
+    try fixture.expectErrorOn(error.FileNotFound, fixture.share, "interop");
+    const after = try fixture.digest();
+    try testing.expectEqualSlices(u8, &before, &after);
+}
+
+test "checkBinding rejects damaged identity while preserving state" {
+    var fixture: BindingFixture = try .init();
+    defer fixture.deinit();
+    try fixture.seed();
+    const arena = fixture.arena();
+    const original = try fixture.identity();
+    const damaged = try arena.dupe(u8, original);
+    damaged[damaged.len - 1] ^= 1;
+    try fixture.writeIdentity(damaged);
+    const before = try fixture.digest();
+    try fixture.expectErrorOn(error.IdentityMismatch, fixture.share, "interop");
+    const after = try fixture.digest();
+    try testing.expectEqualSlices(u8, &before, &after);
+
+    try fixture.writeIdentity(try oldIdentityBytes(arena, fixture.share));
+    try fixture.expectErrorOn(error.UnsupportedHistoryVersion, fixture.share, "interop");
+    try fixture.writeIdentity(original);
+    try fixture.checkOn(fixture.share, "interop");
+    try fixture.expectKept();
+}
+
+test "checkBinding rejects missing identity and unfinished initialization" {
+    var fresh: BindingFixture = try .init();
+    defer fresh.deinit();
+    try fresh.expectErrorOn(error.MissingIdentity, fresh.share, "interop");
+    var iterator = fresh.state.iterate();
+    try testing.expect((try iterator.next(testing.io)) == null);
+    try writeInitializationMarker(fresh.arena(), fresh.state, fresh.share);
+    try fresh.expectErrorOn(error.UnfinishedInitialization, fresh.share, "interop");
+
+    var active: BindingFixture = try .init();
+    defer active.deinit();
+    try active.seed();
+    try writeInitializationMarker(active.arena(), active.state, active.share);
+    try active.expectErrorOn(error.UnfinishedInitialization, active.share, "interop");
 }
 
 test "fresh open rejects and preserves interrupted transfer files" {

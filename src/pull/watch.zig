@@ -7,11 +7,12 @@
 //! incoming transfers, but never while waiting for transport. Concurrent
 //! uncooperative writers are not supported.
 //!
-//! One History remains open between passes so idle updates persist without a
-//! reopen per request. Two fixed pass arenas retain the previous advertised
-//! snapshot while the next snapshot is built; one borrows the Folder's offline
-//! storage because offline scans and connected sessions never overlap. Receive
-//! and decode scratch remain separate during interleaved block-fetch traffic.
+//! Unchanged idle passes keep the open History and advertised snapshot after a
+//! full exact scan in the spare arena; only changed observations reopen it.
+//! Two fixed pass arenas retain the previous advertised snapshot while the
+//! next snapshot is built; one borrows the Folder's offline storage because
+//! offline scans and connected sessions never overlap. Receive and decode
+//! scratch remain separate during interleaved block-fetch traffic.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,14 +26,18 @@ const testing = std.testing;
 const bep = @import("bep");
 const FileInfo = bep.messages.FileInfo;
 const stdio = @import("stdx").stdio;
+const testingx = @import("testingx");
 
 const blocks = @import("blocks.zig");
 const collect = @import("collect.zig");
 const Folder = @import("folder.zig").Folder;
-const History = @import("history.zig").History;
+const history_mod = @import("history.zig");
+const History = history_mod.History;
+const idle = @import("idle.zig");
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
 const mirror = @import("mirror.zig");
+const scan = @import("scan.zig");
 const session = @import("session.zig");
 const sync_engine = @import("sync_engine.zig");
 const sync_session = @import("sync_session.zig");
@@ -206,7 +211,7 @@ const Session = struct {
         try self.acquirePass();
     }
 
-    fn reconcilePass(self: *Session) !void {
+    fn reconcilePass(self: *Session, observed: ?[]const FileInfo) !void {
         defer self.releaseLock();
         self.dirty = false;
         const remote = try watch_protocol.effective(self.currentHistory());
@@ -216,7 +221,7 @@ const Session = struct {
             self.counts.requested += self.channel.stats.requested - requested_before;
             self.counts.reused += self.channel.stats.reused - reused_before;
         }
-        const files = try sync_engine.reconcile(
+        const files = try sync_engine.reconcileObserved(
             self.arena(),
             self.io,
             self.owner.share,
@@ -225,6 +230,7 @@ const Session = struct {
             &self.channel,
             self.owner.local_id,
             remote,
+            observed,
         );
         _ = try collect.sweep(self.arena(), self.io, self.currentHistory());
         // A blocked peer must not exclude cooperative local writers.
@@ -240,10 +246,13 @@ const Session = struct {
         self.current_is_advertised = true;
     }
 
-    fn reconcileWithRetry(self: *Session) !void {
+    fn reconcileWithRetry(self: *Session, observed: ?[]const FileInfo) !void {
+        var reuse = observed;
         var retry_deadline: ?Timestamp = null;
         while (true) {
-            self.reconcilePass() catch |err| {
+            self.reconcilePass(reuse) catch |err| {
+                // Never carry an arena view across History renewal and retry.
+                reuse = null;
                 if (!isPassRetryable(err)) return err;
                 const now: Timestamp = .now(self.io, .awake);
                 if (retry_deadline == null) {
@@ -261,6 +270,44 @@ const Session = struct {
             };
             return;
         }
+    }
+
+    /// Run one pass after a successful pass on a clean session. Unchanged exact
+    /// scans skip History reopen, sweep, announce and reconcile.
+    fn tick(self: *Session) !void {
+        assert(self.current_is_advertised);
+        try self.acquirePass();
+        errdefer self.releaseLock();
+        if (self.dirty) {
+            self.releaseLock();
+            try self.renewHistory();
+            try self.reconcileWithRetry(null);
+            return;
+        }
+        const spare_index = self.arena_index ^ 1;
+        self.arenas[spare_index].reset();
+        const spare = self.arenas[spare_index].allocator();
+        try history_mod.checkBinding(
+            spare,
+            self.io,
+            self.owner.state,
+            self.owner.local_id,
+            self.owner.peer_id,
+            self.owner.folder,
+            self.owner.share,
+        );
+        const observed = try scan.snapshot(spare, self.io, self.owner.share);
+        if (try idle.unchanged(spare, self.advertised, observed)) {
+            self.releaseLock();
+            return;
+        }
+        // The scan already lives in the spare arena; open the next History
+        // there and reconcile it under this same lock.
+        self.arena_index = spare_index;
+        self.current_is_advertised = false;
+        self.closeHistory();
+        self.history = try self.owner.openHistory(spare);
+        try self.reconcileWithRetry(observed);
     }
 
     fn waitForRetry(self: *Session, retry_deadline: Timestamp) !void {
@@ -479,13 +526,12 @@ pub fn run(
         _ = try watch.serviceOne();
     }
     try watch.acquirePass();
-    try watch.reconcileWithRetry();
+    try watch.reconcileWithRetry(null);
     watch.emit(.ready);
 
     while (true) {
         try watch.drainBetweenPasses();
-        try watch.renewHistory();
-        try watch.reconcileWithRetry();
+        try watch.tick();
         watch.emit(.tick);
     }
 }
@@ -528,7 +574,310 @@ test "only stale responses and incomplete remote views retry" {
     try testing.expect(isPassRetryable(error.DeletedParent));
     try testing.expect(isPassRetryable(error.MissingParent));
     try testing.expect(!isPassRetryable(error.BlockHashMismatch));
+    try testing.expect(!isPassRetryable(error.PendingIntent));
     try testing.expect(!isPassRetryable(error.OutOfMemory));
+}
+
+const test_local_id: [32]u8 = testingx.hex(
+    "0101010101010101010101010101010101010101010101010101010101010101",
+)[0..32].*;
+const test_peer_id: [32]u8 = testingx.hex(
+    "0202020202020202020202020202020202020202020202020202020202020202",
+)[0..32].*;
+const test_pass_storage_size: u32 = 8 * 1024 * 1024;
+const test_scratch_size: u32 = 1024;
+
+fn lockFileOptions() Io.Dir.CreateFileOptions {
+    return .{
+        .read = true,
+        .truncate = false,
+        .exclusive = false,
+        .lock = .none,
+        .lock_nonblocking = false,
+        .permissions = .default_file,
+        .resolve_beneath = true,
+    };
+}
+
+fn initTestOwner(owner: *Folder, state: Io.Dir, share: Io.Dir) !void {
+    const watch_file = try state.createFile(testing.io, "watch.lock", lockFileOptions());
+    errdefer watch_file.close(testing.io);
+    if (!try watch_file.tryLock(testing.io, .exclusive)) return error.WatchLocked;
+    errdefer watch_file.unlock(testing.io);
+    const edit_file = try state.createFile(testing.io, "edit.lock", lockFileOptions());
+    errdefer edit_file.close(testing.io);
+    const folder = try testing.allocator.dupe(u8, "interop");
+    errdefer testing.allocator.free(folder);
+    const offline_storage = try testing.allocator.alloc(u8, 64);
+    errdefer testing.allocator.free(offline_storage);
+    owner.* = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .local_id = test_local_id,
+        .peer_id = test_peer_id,
+        .folder = folder,
+        .share = share,
+        .state = state,
+        .lock_file = edit_file,
+        .watch_lock_file = watch_file,
+        .offline_storage = offline_storage,
+        .offline_fixed = .init(offline_storage),
+    };
+}
+
+fn writeTestFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
+    try dir.writeFile(testing.io, .{
+        .sub_path = name,
+        .data = data,
+        .flags = .{
+            .read = false,
+            .truncate = true,
+            .exclusive = false,
+            .lock = .none,
+            .lock_nonblocking = false,
+            .permissions = .default_file,
+            .resolve_beneath = true,
+        },
+    });
+}
+
+const TestWatch = struct {
+    state: testing.TmpDir,
+    share: testing.TmpDir,
+    owner: Folder,
+    reader: Io.Reader,
+    writer: Io.Writer.Allocating,
+    arena_storage: [2][]u8,
+    inbox_storage: []u8,
+    decode_storage: []u8,
+    session: Session,
+
+    fn init(self: *TestWatch) !void {
+        self.state = testing.tmpDir(.{ .access_sub_paths = true });
+        errdefer self.state.cleanup();
+        self.share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+        errdefer self.share.cleanup();
+        try self.share.dir.createDirPath(testing.io, ".stfolder");
+        try initTestOwner(&self.owner, self.state.dir, self.share.dir);
+        errdefer self.owner.deinit();
+        self.reader = .fixed("");
+        self.writer = .init(testing.allocator);
+        errdefer self.writer.deinit();
+        self.arena_storage[0] = try testing.allocator.alloc(u8, test_pass_storage_size);
+        errdefer testing.allocator.free(self.arena_storage[0]);
+        self.arena_storage[1] = try testing.allocator.alloc(u8, test_pass_storage_size);
+        errdefer testing.allocator.free(self.arena_storage[1]);
+        self.inbox_storage = try testing.allocator.alloc(u8, test_scratch_size);
+        errdefer testing.allocator.free(self.inbox_storage);
+        self.decode_storage = try testing.allocator.alloc(u8, test_scratch_size);
+        errdefer testing.allocator.free(self.decode_storage);
+        self.session = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .owner = &self.owner,
+            .arenas = .{
+                .{
+                    .storage = self.arena_storage[0],
+                    .fixed = .init(self.arena_storage[0]),
+                    .ownership = .owned,
+                },
+                .{
+                    .storage = self.arena_storage[1],
+                    .fixed = .init(self.arena_storage[1]),
+                    .ownership = .owned,
+                },
+            },
+            .arena_index = 0,
+            .inbox_storage = self.inbox_storage,
+            .decode_storage = self.decode_storage,
+            .inbox = undefined,
+            .channel = .init(&self.reader, &self.writer.writer, self.owner.folder),
+            .history = null,
+            .locked = false,
+            .link = .{
+                .peer_index_id = 1,
+                .peer_max = 0,
+                .received_through = 0,
+                .sent_through = 0,
+                .full_send = true,
+                .full_receive = false,
+                .full_snapshot = false,
+            },
+            .local_generation = 0,
+            .advertised = &.{},
+            .current_is_advertised = false,
+            .full_batch_pending = false,
+            .counts = .{},
+            .dirty = false,
+            .last_message = .zero,
+            .last_ping = .zero,
+        };
+        self.session.inbox.init(testing.io, &self.reader, self.inbox_storage);
+    }
+
+    fn deinit(self: *TestWatch) void {
+        self.session.deinit();
+        self.owner.deinit();
+        self.writer.deinit();
+        self.state.cleanup();
+        self.share.cleanup();
+        self.* = undefined;
+    }
+
+    /// Establish the post-ready state of one clean session.
+    fn prepareFirstPass(self: *TestWatch) !void {
+        const active = &self.session;
+        active.history = try self.owner.openHistory(active.arena());
+        const files = blk: {
+            try self.owner.lock_file.lock(testing.io, .exclusive);
+            defer self.owner.lock_file.unlock(testing.io);
+            active.local_generation = try self.owner.generation();
+            const rows = try sync_engine.reconcileObserved(
+                active.arena(),
+                testing.io,
+                self.owner.share,
+                self.owner.state,
+                active.currentHistory(),
+                &active.channel,
+                self.owner.local_id,
+                &.{},
+                null,
+            );
+            _ = try collect.sweep(active.arena(), testing.io, active.currentHistory());
+            break :blk rows;
+        };
+        _ = try watch_protocol.announce(
+            &active.link,
+            &self.writer.writer,
+            self.owner.folder,
+            files,
+        );
+        active.advertised = files;
+        active.current_is_advertised = true;
+        active.counts = .{};
+    }
+};
+
+test "unchanged idle tick keeps history arena and resets spare next use" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    const history_end = active.arenas[0].fixed.end_index;
+    const writer_length = harness.writer.written().len;
+    const advertised = active.advertised;
+
+    try active.tick();
+    try testing.expect(!active.locked);
+    try testing.expectEqual(@as(u1, 0), active.arena_index);
+    try testing.expect(active.current_is_advertised);
+    try testing.expect(active.history != null);
+    try testing.expectEqual(history_end, active.arenas[0].fixed.end_index);
+    try testing.expect(active.arenas[1].fixed.end_index > 0);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+    try testing.expectEqual(advertised.ptr, active.advertised.ptr);
+    try testing.expectEqual(advertised.len, active.advertised.len);
+    try testing.expectEqual(Counts{}, active.counts);
+
+    const spare_end = active.arenas[1].fixed.end_index;
+    try active.tick();
+    try testing.expectEqual(spare_end, active.arenas[1].fixed.end_index);
+    try testing.expectEqual(history_end, active.arenas[0].fixed.end_index);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+}
+
+test "changed local tick reuses observed in spare and keeps old advertised arena" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    const old_advertised = active.advertised;
+    const writer_length = harness.writer.written().len;
+    try writeTestFile(harness.share.dir, "file.txt", "diff");
+
+    try active.tick();
+    try testing.expect(!active.locked);
+    try testing.expectEqual(@as(u1, 1), active.arena_index);
+    try testing.expect(active.current_is_advertised);
+    try testing.expect(active.arenas[0].fixed.end_index > 0);
+    try testing.expectEqualStrings("file.txt", old_advertised[0].name);
+    try testing.expectEqual(@as(i64, 1), old_advertised[0].sequence);
+    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expect(harness.writer.written().len > writer_length);
+    try testing.expectEqual(@as(usize, 1), active.advertised.len);
+    try testing.expectEqualStrings("file.txt", active.advertised[0].name);
+    try testing.expectEqual(@as(i64, 4), active.advertised[0].size);
+    try testing.expectEqual(@as(i64, 2), active.advertised[0].sequence);
+    try testing.expectEqual(@as(i64, 2), active.link.sent_through);
+    try testing.expectEqual(@as(u64, 1), active.counts.sent);
+    try testing.expectEqual(@as(u64, 0), active.counts.received);
+    try testing.expectEqual(@as(u64, 0), active.counts.requested);
+    try testing.expectEqual(@as(u64, 0), active.counts.reused);
+}
+
+test "dirty remote tick stays on the normal path" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    const old_advertised = active.advertised;
+    const writer_length = harness.writer.written().len;
+    active.dirty = true;
+
+    try active.tick();
+    try testing.expect(!active.locked);
+    try testing.expect(!active.dirty);
+    try testing.expectEqual(@as(u1, 1), active.arena_index);
+    try testing.expect(active.current_is_advertised);
+    try testing.expect(active.arenas[0].fixed.end_index > 0);
+    try testing.expectEqualStrings("file.txt", old_advertised[0].name);
+    try testing.expect(active.advertised.ptr != old_advertised.ptr);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+    try testing.expectEqual(@as(u64, 0), active.counts.sent);
+}
+
+test "idle tick propagates binding errors and releases the lock" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    try harness.share.dir.deleteDir(testing.io, ".stfolder");
+
+    try testing.expectError(error.FileNotFound, active.tick());
+    try testing.expect(!active.locked);
+    try testing.expectEqual(@as(u1, 0), active.arena_index);
+    try testing.expect(active.history != null);
+    try testing.expect(active.current_is_advertised);
+}
+
+test "changed tick propagates History reopen errors after releasing the lock" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    try writeTestFile(harness.share.dir, "file.txt", "diff");
+    try harness.state.dir.rename(
+        "objects",
+        harness.state.dir,
+        "objects-retired",
+        testing.io,
+    );
+
+    try testing.expectError(error.FileNotFound, active.tick());
+    try testing.expect(!active.locked);
+    try testing.expect(active.history == null);
+    try testing.expectEqual(@as(u1, 1), active.arena_index);
+    try testing.expect(!active.current_is_advertised);
 }
 
 test "stock-sized batches extend draining until a later frame or quiet" {
