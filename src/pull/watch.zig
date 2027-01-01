@@ -9,14 +9,14 @@
 //!
 //! A native monitor gates idle passes. Quiet ticks skip the scan; path hints
 //! refresh their prefixes, while ticks with full demand run a complete exact
-//! scan in the scratch arena. A scoped pass opens a fresh History under the
-//! same held lock and falls back to a full reconcile when its scope or remote
-//! actions are ambiguous. Unchanged scans keep the open History and advertised
-//! snapshot; only changed observations reopen it. One work arena borrows the
-//! Folder's offline storage for every History open, reconcile, and retry. The
-//! independent advertised snapshot survives work resets and failed passes.
-//! Receive and decode scratch remain separate during interleaved block-fetch
-//! traffic.
+//! scan in the Folder's Workspace. A scoped pass opens a fresh History
+//! under the same held lock and falls back to a full reconcile when its scope
+//! or remote actions are ambiguous. Unchanged scans keep the open History and
+//! advertised snapshot; only changed observations reopen it. History's Store
+//! and Pack use persistent reclaiming storage, while transient rows share its
+//! Workspace. The independent advertised snapshot survives work resets
+//! and failed passes. Receive and decode scratch remain separate during
+//! interleaved block-fetch traffic.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -42,7 +42,6 @@ const history_mod = @import("history.zig");
 const History = history_mod.History;
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
-const pass_bytes = @import("limits.zig").pass_bytes;
 const mirror = @import("mirror.zig");
 const monitor_mod = @import("monitor.zig");
 const Plan = monitor_mod.Plan;
@@ -50,6 +49,7 @@ const scan = @import("scan.zig");
 const session = @import("session.zig");
 const sync_engine = @import("sync_engine.zig");
 const sync_session = @import("sync_session.zig");
+const watch_memory = @import("watch_memory.zig");
 const watch_protocol = @import("watch_protocol.zig");
 const wire = @import("wire.zig");
 
@@ -89,42 +89,10 @@ const ReconcileInput = union(enum) {
     scoped: []const []const u8,
 };
 
-const PassArena = struct {
-    storage: []u8,
-    fixed: FixedBufferAllocator,
-    ownership: Ownership,
-
-    const Ownership = enum { owned, borrowed };
-
-    fn init(gpa: Allocator) !PassArena {
-        const storage = try gpa.alloc(u8, pass_bytes);
-        return .{ .storage = storage, .fixed = .init(storage), .ownership = .owned };
-    }
-
-    fn borrow(storage: []u8) PassArena {
-        return .{ .storage = storage, .fixed = .init(storage), .ownership = .borrowed };
-    }
-
-    fn deinit(self: *PassArena, gpa: Allocator) void {
-        if (self.ownership == .owned) gpa.free(self.storage);
-        self.* = undefined;
-    }
-
-    fn reset(self: *PassArena) void {
-        self.fixed.reset();
-    }
-
-    fn allocator(self: *PassArena) Allocator {
-        return self.fixed.allocator();
-    }
-};
-
 const Session = struct {
     gpa: Allocator,
     io: Io,
     owner: *Folder,
-    work: PassArena,
-    scratch: PassArena,
     inbox_storage: []u8,
     decode_storage: []u8,
     inbox: Inbox,
@@ -147,9 +115,6 @@ const Session = struct {
         writer: *Io.Writer,
         owner: *Folder,
     ) !Session {
-        var scratch: PassArena = try .init(gpa);
-        errdefer scratch.deinit(gpa);
-        const work: PassArena = .borrow(owner.offline_storage);
         const inbox_storage = try gpa.alloc(u8, message_memory_size);
         errdefer gpa.free(inbox_storage);
         const decode_storage = try gpa.alloc(u8, message_memory_size);
@@ -158,8 +123,6 @@ const Session = struct {
             .gpa = gpa,
             .io = io,
             .owner = owner,
-            .work = work,
-            .scratch = scratch,
             .inbox_storage = inbox_storage,
             .decode_storage = decode_storage,
             .inbox = undefined,
@@ -181,17 +144,17 @@ const Session = struct {
         self.channel.receive_hook = null;
         self.inbox.deinit();
         self.closeHistory();
+        self.resetWork();
         self.releaseLock();
         self.advertised.deinit(self.gpa);
         self.gpa.free(self.decode_storage);
         self.gpa.free(self.inbox_storage);
-        self.scratch.deinit(self.gpa);
-        self.work.deinit(self.gpa);
         self.* = undefined;
     }
 
     fn openInitial(self: *Session) !void {
-        self.history = try self.owner.openHistory(self.arena());
+        self.resetWork();
+        self.history = try self.owner.openHistory(self.owner.work.allocator());
         self.local_generation = try self.initialGeneration();
         self.link = try watch_protocol.handshake(
             self.io,
@@ -204,6 +167,8 @@ const Session = struct {
             self.owner.folder,
             self.local_generation,
         );
+        // The link retains cursors, not the rows loaded during handshake.
+        self.resetWork();
         self.channel.receive_hook = .{
             .context = self,
             .receive = fetchReceive,
@@ -216,12 +181,12 @@ const Session = struct {
     fn resetHistoryArena(self: *Session) void {
         self.closeHistory();
         // The independent advertised snapshot remains live across every retry.
-        self.work.reset();
+        self.resetWork();
     }
 
     fn renewHistory(self: *Session) !void {
         self.resetHistoryArena();
-        self.history = try self.owner.openHistory(self.arena());
+        self.history = try self.owner.openHistory(self.owner.work.allocator());
         try self.acquirePass();
     }
 
@@ -236,7 +201,7 @@ const Session = struct {
             self.counts.reused += self.channel.stats.reused - reused_before;
         }
         const files = try self.reconcileInput(input, remote);
-        _ = try collect.sweep(self.arena(), self.io, self.currentHistory());
+        _ = try collect.sweep(self.owner.work.allocator(), self.io, self.currentHistory());
         // A blocked peer must not exclude cooperative local writers.
         self.releaseLock();
         var candidate: advertised_mod.Snapshot = try .init(self.gpa, files);
@@ -251,12 +216,13 @@ const Session = struct {
         var retired = self.advertised;
         self.advertised = candidate;
         retired.deinit(self.gpa);
+        self.resetWork();
     }
 
-    fn reconcileInput(self: *Session, input: ReconcileInput, remote: []const FileInfo) ![]FileInfo {
+    fn reconcileInput(self: *Session, input: ReconcileInput, remote: []FileInfo) ![]FileInfo {
         switch (input) {
             .full => |observed| return sync_engine.reconcileObserved(
-                self.arena(),
+                self.owner.work.allocator(),
                 self.io,
                 self.owner.share,
                 self.owner.state,
@@ -268,7 +234,7 @@ const Session = struct {
             ),
             .scoped => |prefixes| {
                 const files = try sync_engine.reconcileScoped(
-                    self.arena(),
+                    self.owner.work.allocator(),
                     self.io,
                     self.owner.share,
                     self.owner.state,
@@ -322,10 +288,10 @@ const Session = struct {
         assert(self.history != null);
         try self.acquirePass();
         errdefer self.releaseLock();
-        self.scratch.reset();
-        const scratch = self.scratch.allocator();
+        self.resetWork();
+        const work = self.owner.work.allocator();
         try history_mod.checkBinding(
-            scratch,
+            work,
             self.io,
             self.owner.state,
             self.owner.local_id,
@@ -334,13 +300,15 @@ const Session = struct {
             self.owner.share,
         );
         const plan: Plan = if (self.owner.monitor) |*monitor|
-            try monitor.plan(scratch, now)
+            try monitor.plan(work, now)
         else
             .full;
         switch (plan) {
             .quiet => {
                 if (!self.dirty) {
                     self.releaseLock();
+                    self.resetWork();
+                    self.owner.work.trim();
                     return;
                 }
                 try self.scopedPass(&.{}, now);
@@ -359,22 +327,23 @@ const Session = struct {
     fn dirtyFullPass(self: *Session, now: Timestamp) !void {
         self.resetHistoryArena();
         self.releaseLock();
-        self.history = try self.owner.openHistory(self.arena());
+        self.history = try self.owner.openHistory(self.owner.work.allocator());
         try self.acquirePass();
         try self.reconcileWithRetry(null);
         if (self.owner.monitor) |*monitor| monitor.scanned(now);
     }
 
     fn fullPass(self: *Session, now: Timestamp) !void {
-        const observed = try scan.snapshot(self.scratch.allocator(), self.io, self.owner.share);
+        const observed = try scan.snapshot(self.owner.work.allocator(), self.io, self.owner.share);
         if (self.owner.monitor) |*monitor| monitor.scanned(now);
         if (try self.advertised.unchanged(observed)) {
             self.releaseLock();
+            self.resetWork();
             return;
         }
-        // Reuse the complete scratch observation after resetting only work.
-        self.resetHistoryArena();
-        self.history = try self.owner.openHistory(self.arena());
+        // History closes, but the observation stays live through reconciliation.
+        self.closeHistory();
+        self.history = try self.owner.openHistory(self.owner.work.allocator());
         try self.reconcileWithRetry(observed);
     }
 
@@ -383,8 +352,9 @@ const Session = struct {
         prefixes: []const []const u8,
         now: Timestamp,
     ) !void {
-        self.resetHistoryArena();
-        self.history = try self.owner.openHistory(self.arena());
+        // Prefixes stay in work until the scoped reconcile has consumed them.
+        self.closeHistory();
+        self.history = try self.owner.openHistory(self.owner.work.allocator());
         self.reconcilePass(.{ .scoped = prefixes }) catch |err| switch (err) {
             error.FullScanRequired => {
                 try self.renewHistory();
@@ -478,6 +448,12 @@ const Session = struct {
                 const view = try sync_session.decodeIndex(message, decode);
                 self.full_batch_pending = batchMayContinue(view.files);
                 fixed.reset();
+                const mark = self.owner.work.fixed.end_index;
+                const saved_scratch = self.currentHistory().object_scratch;
+                defer {
+                    self.currentHistory().object_scratch = saved_scratch;
+                    self.owner.work.rewind(mark);
+                }
                 const count = try watch_protocol.accept(
                     &self.link,
                     self.currentHistory(),
@@ -562,16 +538,20 @@ const Session = struct {
     }
 
     fn closeHistory(self: *Session) void {
-        if (self.history) |*history| history.deinit();
+        if (self.history) |*history| {
+            history.dropScratch();
+            history.deinit();
+        }
         self.history = null;
+    }
+
+    fn resetWork(self: *Session) void {
+        if (self.history) |*history| history.dropScratch();
+        self.owner.work.reset();
     }
 
     fn currentHistory(self: *Session) *History {
         return &self.history.?;
-    }
-
-    fn arena(self: *Session) Allocator {
-        return self.work.allocator();
     }
 };
 
@@ -620,6 +600,7 @@ pub fn run(
         _ = try watch.serviceOne();
     }
     try watch.acquirePass();
+    watch.resetWork();
     try watch.reconcileWithRetry(null);
     watch.emit(.ready);
 
@@ -651,18 +632,6 @@ fn checkResponseDeadline(started: Timestamp, now: Timestamp) !void {
     return error.PeerStalled;
 }
 
-test "borrowed pass storage survives reset and arena deinit" {
-    var storage: [16]u8 = undefined;
-    var arena: PassArena = .borrow(&storage);
-    const first = try arena.allocator().alloc(u8, 8);
-    first[0] = 1;
-    arena.reset();
-    const second = try arena.allocator().alloc(u8, 8);
-    second[0] = 2;
-    arena.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 2), storage[0]);
-}
-
 test "only stale responses and incomplete remote views retry" {
     try testing.expect(isPassRetryable(error.ResponseCodeError));
     try testing.expect(isPassRetryable(error.DeletedParent));
@@ -679,7 +648,7 @@ const test_peer_id: [32]u8 = testingx.hex(
     "0202020202020202020202020202020202020202020202020202020202020202",
 )[0..32].*;
 const test_pass_storage_size: u32 = 8 * 1024 * 1024;
-const test_scratch_size: u32 = 1024;
+const test_scratch_size: u32 = 8 * 1024;
 
 fn lockFileOptions() Io.Dir.CreateFileOptions {
     return .{
@@ -702,8 +671,10 @@ fn initTestOwner(owner: *Folder, state: Io.Dir, share: Io.Dir) !void {
     errdefer edit_file.close(testing.io);
     const folder = try testing.allocator.dupe(u8, "interop");
     errdefer testing.allocator.free(folder);
-    const offline_storage = try testing.allocator.alloc(u8, test_pass_storage_size);
-    errdefer testing.allocator.free(offline_storage);
+    var storage: watch_memory.Storage = .init(testing.allocator, test_pass_storage_size);
+    errdefer storage.deinit();
+    var work: watch_memory.Workspace = try .init(testing.allocator, test_pass_storage_size);
+    errdefer work.deinit(testing.allocator);
     owner.* = .{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -715,8 +686,8 @@ fn initTestOwner(owner: *Folder, state: Io.Dir, share: Io.Dir) !void {
         .monitor = null,
         .lock_file = edit_file,
         .watch_lock_file = watch_file,
-        .offline_storage = offline_storage,
-        .offline_fixed = .init(offline_storage),
+        .storage = storage,
+        .work = work,
     };
 }
 
@@ -744,6 +715,24 @@ fn findAdvertisedRow(
     return snapshot.find(name, block_storage) orelse error.TestUnexpectedResult;
 }
 
+fn encodeWatchUpdate(
+    arena: Allocator,
+    previous: i64,
+    last: i64,
+    files: []const FileInfo,
+) !wire.Message {
+    var encoded: Io.Writer.Allocating = .init(testing.allocator);
+    defer encoded.deinit();
+    try wire.send(&encoded.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = files,
+        .prev_sequence = previous,
+        .last_sequence = last,
+    });
+    var reader: Io.Reader = .fixed(encoded.written());
+    return wire.receive(&reader, arena);
+}
+
 fn requireLinux() !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 }
@@ -754,7 +743,6 @@ const TestWatch = struct {
     owner: Folder,
     reader: Io.Reader,
     writer: Io.Writer.Allocating,
-    scratch_storage: []u8,
     inbox_storage: []u8,
     decode_storage: []u8,
     session: Session,
@@ -770,8 +758,6 @@ const TestWatch = struct {
         self.reader = .fixed("");
         self.writer = .init(testing.allocator);
         errdefer self.writer.deinit();
-        self.scratch_storage = try testing.allocator.alloc(u8, test_pass_storage_size);
-        errdefer testing.allocator.free(self.scratch_storage);
         self.inbox_storage = try testing.allocator.alloc(u8, test_scratch_size);
         errdefer testing.allocator.free(self.inbox_storage);
         self.decode_storage = try testing.allocator.alloc(u8, test_scratch_size);
@@ -780,12 +766,6 @@ const TestWatch = struct {
             .gpa = testing.allocator,
             .io = testing.io,
             .owner = &self.owner,
-            .work = .borrow(self.owner.offline_storage),
-            .scratch = .{
-                .storage = self.scratch_storage,
-                .fixed = .init(self.scratch_storage),
-                .ownership = .owned,
-            },
             .inbox_storage = self.inbox_storage,
             .decode_storage = self.decode_storage,
             .inbox = undefined,
@@ -830,12 +810,14 @@ const TestWatch = struct {
     /// Establish the post-ready state of one clean session.
     fn prepareFirstPass(self: *TestWatch) !void {
         const active = &self.session;
-        active.history = try self.owner.openHistory(active.arena());
+        active.history = try self.owner.openHistory(self.owner.work.allocator());
         try self.owner.lock_file.lock(testing.io, .exclusive);
         active.locked = true;
         active.local_generation = try self.owner.generation();
+        active.resetWork();
         try active.reconcilePass(.{ .full = null });
         active.counts = .{};
+        try testing.expectEqual(@as(usize, 0), self.owner.work.fixed.end_index);
     }
 
     /// Enable the monitor and complete the first clean baseline scan.
@@ -843,10 +825,13 @@ const TestWatch = struct {
         try self.enableMonitor();
         try self.prepareFirstPass();
         const writer_length = self.writer.written().len;
+        const storage_live = self.owner.storage.live;
         try self.session.tickAt(now);
         try testing.expect(!self.session.locked);
         try testing.expect(self.session.history != null);
         try testing.expectEqual(writer_length, self.writer.written().len);
+        try testing.expectEqual(@as(usize, 0), self.owner.work.fixed.end_index);
+        try testing.expectEqual(storage_live, self.owner.storage.live);
     }
 
     /// Assert one quiet tick leaves the advertised state and lock untouched.
@@ -854,15 +839,17 @@ const TestWatch = struct {
         const active = &self.session;
         const writer_length = self.writer.written().len;
         const advertised_count = active.advertised.count();
-        const history_end = active.work.fixed.end_index;
+        const storage_live = active.owner.storage.live;
         const counts = active.counts;
+        try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
         const last_scan = if (active.owner.monitor) |*monitor| monitor.last_scan else null;
         try active.tickAt(now);
         try testing.expect(!active.locked);
         try testing.expect(active.history != null);
         try testing.expectEqual(writer_length, self.writer.written().len);
         try testing.expectEqual(advertised_count, active.advertised.count());
-        try testing.expectEqual(history_end, active.work.fixed.end_index);
+        try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+        try testing.expectEqual(storage_live, active.owner.storage.live);
         try testing.expectEqual(counts, active.counts);
         const after_scan = if (active.owner.monitor) |*monitor| monitor.last_scan else null;
         try testing.expect(last_scan != null);
@@ -871,34 +858,30 @@ const TestWatch = struct {
     }
 };
 
-test "unchanged idle tick keeps history and resets scratch for each scan" {
+test "unchanged idle ticks keep persistent history without work growth" {
     var harness: TestWatch = undefined;
     try harness.init();
     defer harness.deinit();
     try writeTestFile(harness.share.dir, "file.txt", "same");
     try harness.prepareFirstPass();
     const active = &harness.session;
-    const history_end = active.work.fixed.end_index;
+    const storage_live = active.owner.storage.live;
     const writer_length = harness.writer.written().len;
     const advertised_count = active.advertised.count();
 
-    try active.tick();
-    try testing.expect(!active.locked);
-    try testing.expect(active.history != null);
-    try testing.expectEqual(history_end, active.work.fixed.end_index);
-    try testing.expect(active.scratch.fixed.end_index > 0);
-    try testing.expectEqual(writer_length, harness.writer.written().len);
-    try testing.expectEqual(advertised_count, active.advertised.count());
-    try testing.expectEqual(Counts{}, active.counts);
-
-    const scratch_end = active.scratch.fixed.end_index;
-    try active.tick();
-    try testing.expectEqual(scratch_end, active.scratch.fixed.end_index);
-    try testing.expectEqual(history_end, active.work.fixed.end_index);
-    try testing.expectEqual(writer_length, harness.writer.written().len);
+    for (0..2) |_| {
+        try active.tick();
+        try testing.expect(!active.locked);
+        try testing.expect(active.history != null);
+        try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+        try testing.expectEqual(storage_live, active.owner.storage.live);
+        try testing.expectEqual(writer_length, harness.writer.written().len);
+        try testing.expectEqual(advertised_count, active.advertised.count());
+        try testing.expectEqual(Counts{}, active.counts);
+    }
 }
 
-test "changed local tick reuses scratch observation and replaces the snapshot" {
+test "changed local tick reuses work observation and replaces the snapshot" {
     var harness: TestWatch = undefined;
     try harness.init();
     defer harness.deinit();
@@ -914,8 +897,7 @@ test "changed local tick reuses scratch observation and replaces the snapshot" {
     try active.tick();
     try testing.expect(!active.locked);
     try testing.expect(active.history != null);
-    try testing.expect(active.work.fixed.end_index > 0);
-    try testing.expect(active.scratch.fixed.end_index > 0);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(usize, 1), active.advertised.count());
     var new_blocks: [64]bep.messages.BlockInfo = undefined;
@@ -944,7 +926,7 @@ test "dirty remote tick stays on the normal path" {
     try testing.expect(!active.locked);
     try testing.expect(!active.dirty);
     try testing.expect(active.history != null);
-    try testing.expect(active.work.fixed.end_index > 0);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     var blocks_storage: [64]bep.messages.BlockInfo = undefined;
     const current = try findAdvertisedRow(&active.advertised, "file.txt", &blocks_storage);
     try testing.expectEqualStrings("file.txt", current.name);
@@ -988,6 +970,7 @@ test "dirty quiet tick reconciles scoped empty without postponing periodic" {
     try testing.expect(!active.locked);
     try testing.expect(!active.dirty);
     try testing.expect(active.history != null);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expectEqual(writer_length, harness.writer.written().len);
     try testing.expectEqual(@as(u64, 0), active.counts.sent);
     var quiet_blocks: [64]bep.messages.BlockInfo = undefined;
@@ -1050,7 +1033,7 @@ test "changed tick propagates History reopen errors after releasing the lock" {
     try testing.expectEqual(@as(i64, 4), previous.size);
 }
 
-test "snapshot survives retry reset and failed announcement until replacement" {
+test "snapshot and persistent history survive work overwrite and failed announce" {
     var harness: TestWatch = undefined;
     try harness.init();
     defer harness.deinit();
@@ -1063,10 +1046,20 @@ test "snapshot survives retry reset and failed announcement until replacement" {
     try testing.expectEqual(@as(i64, 1), old.sequence);
     try writeTestFile(harness.share.dir, "file.txt", "different");
 
-    // A retry may deterministically overwrite every work byte. The announced
-    // view must remain searchable until a complete replacement announcement.
+    // Store and Pack stay live while every transient work byte is overwritten.
+    const storage_live = active.owner.storage.live;
+    @memset(active.owner.work.fixed.buffer, 0xa5);
+    try testing.expectEqual(storage_live, active.owner.storage.live);
+    const saved = try active.currentHistory().load();
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqualStrings("file.txt", saved[0].name);
+    try testing.expectEqual(@as(i64, 1), saved[0].sequence);
+    try testing.expectEqual(storage_live, active.owner.storage.live);
+
+    // The saved rows are now retired. Reset and overwrite again to prove that
+    // the independently advertised view also survives a failed retry.
     active.resetHistoryArena();
-    @memset(active.work.storage, 0xa5);
+    @memset(active.owner.work.fixed.buffer, 0xa5);
     var reset_blocks: [64]bep.messages.BlockInfo = undefined;
     const after_reset = try findAdvertisedRow(&active.advertised, "file.txt", &reset_blocks);
     try testing.expectEqualStrings("file.txt", after_reset.name);
@@ -1092,6 +1085,8 @@ test "snapshot survives retry reset and failed announcement until replacement" {
     try active.renewHistory();
     try active.reconcileWithRetry(null);
     try testing.expect(!active.locked);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try testing.expect(active.owner.storage.live > 0);
     try testing.expect(harness.writer.written().len > writer_length);
     var current_blocks: [64]bep.messages.BlockInfo = undefined;
     const current = try findAdvertisedRow(&active.advertised, "file.txt", &current_blocks);
@@ -1148,6 +1143,7 @@ test "quiet tick skips a missed hardlink write until the periodic rescan" {
     );
     try testing.expect(!mem.eql(u8, &first_hash, refreshed.blocks[0].hash));
     try testing.expectEqual(@as(i64, 2), refreshed.sequence);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 1), active.counts.sent);
 }
@@ -1169,6 +1165,7 @@ test "hinted edit and delete send scoped rows then a quiet tick" {
     try active.tickAt(baseline.addDuration(.fromSeconds(2)));
     try testing.expect(!active.locked);
     try testing.expect(active.history != null);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 2), active.counts.sent);
     var edited_blocks: [64]bep.messages.BlockInfo = undefined;
@@ -1219,6 +1216,7 @@ test "hinted hardlink edit falls back to full and replaces the snapshot" {
     try active.tickAt(baseline.addDuration(.fromSeconds(2)));
     try testing.expect(!active.locked);
     try testing.expect(active.history != null);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 2), active.counts.sent);
 
@@ -1242,6 +1240,49 @@ test "hinted hardlink edit falls back to full and replaces the snapshot" {
     try testing.expect(new_second.sequence > old_second_sequence);
 
     try harness.expectQuietTick(baseline.addDuration(.fromSeconds(4)));
+}
+
+test "interleaved index accepts preserve caller rows and existing history scratch" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    try mirror.replace(active.currentHistory(), 1, 0, &.{});
+    active.resetWork();
+
+    const work = active.owner.work.allocator();
+    const expected: [64]u8 = @splat(0x5a);
+    const caller_rows = try work.dupe(u8, &expected);
+    const scratch = try work.alloc(u8, 1024 * 1024);
+    active.currentHistory().object_scratch = scratch;
+    const caller_end = active.owner.work.fixed.end_index;
+    const counters = [_]bep.messages.Counter{.{ .id = 7, .value = 1 }};
+    var row: FileInfo = .{
+        .name = "remote",
+        .deleted = true,
+        .version = .{ .counters = &counters },
+    };
+    var messages: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer messages.deinit();
+
+    for (1..3) |sequence| {
+        row.sequence = @intCast(sequence);
+        const message = try encodeWatchUpdate(
+            messages.allocator(),
+            @intCast(sequence - 1),
+            @intCast(sequence),
+            &.{row},
+        );
+        _ = try active.handleMessage(message, .reject);
+        try testing.expectEqual(caller_end, active.owner.work.fixed.end_index);
+        try testing.expectEqualSlices(u8, &expected, caller_rows);
+        try testing.expectEqual(scratch.ptr, active.currentHistory().object_scratch.?.ptr);
+        try testing.expectEqual(scratch.len, active.currentHistory().object_scratch.?.len);
+        try testing.expectEqual(@as(i64, @intCast(sequence)), active.link.received_through);
+        try testing.expectEqual(@as(u64, @intCast(sequence)), active.counts.received);
+    }
+    try testing.expect(active.dirty);
 }
 
 test "stock-sized batches extend draining until a later frame or quiet" {

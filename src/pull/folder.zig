@@ -9,7 +9,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ArenaAllocator = std.heap.ArenaAllocator;
-const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -24,6 +23,7 @@ const pass_bytes = @import("limits.zig").pass_bytes;
 const mirror = @import("mirror.zig");
 const Monitor = @import("monitor.zig").Monitor;
 const sync_engine = @import("sync_engine.zig");
+const watch_memory = @import("watch_memory.zig");
 
 const edit_lock_filename = "edit.lock";
 const watch_lock_filename = "watch.lock";
@@ -39,8 +39,8 @@ pub const Folder = struct {
     monitor: ?Monitor,
     lock_file: Io.File,
     watch_lock_file: Io.File,
-    offline_storage: []u8,
-    offline_fixed: FixedBufferAllocator,
+    storage: watch_memory.Storage,
+    work: watch_memory.Workspace,
 
     pub fn init(
         self: *Folder,
@@ -59,13 +59,15 @@ pub const Folder = struct {
 
         const owned_folder = try gpa.dupe(u8, folder);
         errdefer gpa.free(owned_folder);
-        const storage = try gpa.alloc(u8, pass_bytes);
-        errdefer gpa.free(storage);
-        var fixed: FixedBufferAllocator = .init(storage);
+        var storage: watch_memory.Storage = .init(gpa, pass_bytes);
+        errdefer storage.deinit();
+        var work: watch_memory.Workspace = try .init(gpa, pass_bytes);
+        errdefer work.deinit(gpa);
 
         // History.ensureFresh permits watch.lock, which already excludes peers.
-        var initial: History = try .open(
-            fixed.allocator(),
+        var initial: History = try .openWithStorage(
+            storage.allocator(),
+            work.allocator(),
             io,
             state,
             local_id,
@@ -73,8 +75,11 @@ pub const Folder = struct {
             owned_folder,
             share,
         );
+        initial.dropScratch();
         initial.deinit();
-        fixed.reset();
+        assert(storage.live == 0);
+        // No Storage client survives the allocators' move into the stable Folder.
+        work.reset();
 
         const edit_file = try createLockFile(io, state, edit_lock_filename);
         errdefer edit_file.close(io);
@@ -90,8 +95,8 @@ pub const Folder = struct {
             .monitor = null,
             .lock_file = edit_file,
             .watch_lock_file = watch_file,
-            .offline_storage = storage,
-            .offline_fixed = fixed,
+            .storage = storage,
+            .work = work,
         };
     }
 
@@ -100,7 +105,8 @@ pub const Folder = struct {
         self.watch_lock_file.unlock(self.io);
         self.watch_lock_file.close(self.io);
         self.lock_file.close(self.io);
-        self.gpa.free(self.offline_storage);
+        self.work.deinit(self.gpa);
+        self.storage.deinit();
         self.gpa.free(self.folder);
         self.* = undefined;
     }
@@ -114,7 +120,8 @@ pub const Folder = struct {
 
     pub fn openHistory(self: *Folder, arena: Allocator) !History {
         if (self.monitor) |*monitor| try monitor.checkRoot();
-        return .open(
+        return .openWithStorage(
+            self.storage.allocator(),
             arena,
             self.io,
             self.state,
@@ -133,11 +140,17 @@ pub const Folder = struct {
 
     /// Persist local changes without reading or reconciling the peer mirror.
     pub fn offline(self: *Folder) !i64 {
-        self.offline_fixed.reset();
-        defer self.offline_fixed.reset();
-        const arena = self.offline_fixed.allocator();
-        var history = try self.openHistory(arena);
-        defer history.deinit();
+        self.work.reset();
+        defer {
+            self.work.reset();
+            self.work.trim();
+        }
+        var history = try self.openHistory(self.work.allocator());
+        defer {
+            history.dropScratch();
+            history.deinit();
+        }
+        const arena = self.work.allocator();
 
         try self.lock_file.lock(self.io, .exclusive);
         defer self.lock_file.unlock(self.io);

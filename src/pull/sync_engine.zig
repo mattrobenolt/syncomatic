@@ -6,6 +6,7 @@
 //! published without replacement and committed before the original changes.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const path = Io.Dir.path;
@@ -46,6 +47,7 @@ const Publication = enum { create, replace };
 const Sentinel = enum { absent, present };
 const Reload = enum { skip, perform };
 const LoadMode = enum { normal, scoped };
+const ApplyMode = enum { skip, perform };
 const Recovery = struct {
     saved: []FileInfo,
     reload: Reload,
@@ -71,7 +73,7 @@ const Engine = struct {
     rows: std.ArrayList(FileInfo),
     rows_index: NameIndex,
     local_changes: std.ArrayList(FileInfo),
-    remote: []const FileInfo,
+    remote: []FileInfo,
     remote_index: NameIndex,
     actions: []vectors.Action,
     apply_order: []const usize,
@@ -86,7 +88,7 @@ const Engine = struct {
         history: *history_mod.History,
         channel: ?*blocks.Channel,
         local_id: [32]u8,
-        remote: []const FileInfo,
+        remote: []FileInfo,
     ) !void {
         try requireMarker(io, share);
         const rules: ignore.Rules = try .load(arena, io, share);
@@ -127,7 +129,7 @@ const Engine = struct {
             .skip => recovery.saved,
             .perform => try self.history.load(),
         };
-        try self.load(saved, .normal);
+        try self.loadSaved(saved, .normal);
     }
 
     fn observe(self: *Engine, observed: ?[]const FileInfo) !void {
@@ -169,13 +171,26 @@ const Engine = struct {
         return .{ .saved = saved, .reload = reload };
     }
 
-    fn load(self: *Engine, saved: []const FileInfo, mode: LoadMode) !void {
+    fn loadSaved(self: *Engine, saved: []FileInfo, mode: LoadMode) !void {
+        if (saved.len > max_files) return error.TooManyFiles;
+        // ArrayList growth must use the allocator that owns the decoded slice.
+        const owned = if (self.arena.ptr == self.history.arena.ptr and
+            self.arena.vtable == self.history.arena.vtable)
+            saved
+        else
+            try self.arena.dupe(FileInfo, saved);
+        try self.load(owned, mode);
+    }
+
+    fn load(self: *Engine, saved: []FileInfo, mode: LoadMode) !void {
         if (saved.len > max_files) return error.TooManyFiles;
         var saved_index: NameIndex = .init(self.arena);
         defer saved_index.deinit();
         try saved_index.ensureTotalCapacity(@intCast(saved.len));
         try self.rows_index.ensureTotalCapacity(@intCast(saved.len));
-        try self.rows.ensureTotalCapacityPrecise(self.arena, saved.len);
+        self.rows = .fromOwnedSlice(saved);
+        // clearRetainingCapacity writes undefined over the decoded input in 0.17.
+        self.rows.items.len = 0;
         for (saved, 0..) |file, saved_position| {
             try validateSaved(file);
             const saved_entry = try saved_index.getOrPut(file.name);
@@ -198,17 +213,18 @@ const Engine = struct {
             if (mode == .scoped and file.invalid) return error.FullScanRequired;
             const active = if (file.deleted) clearedTombstone(file) else file;
             const row_position = self.rows.items.len;
-            try self.rows.append(self.arena, active);
+            // Compaction never overwrites an unread decoded row.
+            assert(row_position <= saved_position);
+            self.rows.appendAssumeCapacity(active);
             try self.rows_index.put(active.name, row_position);
         }
     }
 
     fn validateRemote(self: *Engine) !void {
         if (self.remote.len > max_files) return error.TooManyFiles;
-        var active: std.ArrayList(FileInfo) = .empty;
         try self.remote_index.ensureTotalCapacity(@intCast(self.remote.len));
-        try active.ensureTotalCapacityPrecise(self.arena, self.remote.len);
-        for (self.remote) |input| {
+        var active_count: usize = 0;
+        for (self.remote, 0..) |input, remote_position| {
             if (input.deleted) {
                 var residual = input;
                 residual.permissions &= 0o777;
@@ -220,10 +236,12 @@ const Engine = struct {
             if (self.rules.matches(file.name)) continue;
             const remote_entry = try self.remote_index.getOrPut(file.name);
             if (remote_entry.found_existing) return error.DuplicateRemoteName;
-            remote_entry.value_ptr.* = active.items.len;
-            active.appendAssumeCapacity(file);
+            remote_entry.value_ptr.* = active_count;
+            assert(active_count <= remote_position);
+            self.remote[active_count] = file;
+            active_count += 1;
         }
-        self.remote = active.items;
+        self.remote = self.remote[0..active_count];
     }
 
     fn scanLocal(self: *Engine, provided: ?[]const FileInfo) !void {
@@ -410,6 +428,20 @@ const Engine = struct {
         var copy = loser;
         copy.name = selection.name;
         try upsertSimulation(self.arena, simulated, simulated_index, copy);
+    }
+
+    fn preflightPlan(self: *Engine) !ApplyMode {
+        assert(self.actions.len == self.remote.len);
+        for (self.actions) |action| {
+            if (action != .keep) {
+                try self.preflight();
+                return .perform;
+            }
+        }
+        // Keep-only rows are the final rows, so no live directory becomes a
+        // tombstone and publication.preflightRemove has no removal to check.
+        try self.preflightScoped();
+        return .skip;
     }
 
     fn preflightLocal(self: *Engine) !void {
@@ -788,6 +820,7 @@ pub fn recordLocal(
 }
 
 /// Reconcile local observations and one complete remote index into final rows.
+/// The borrowed remote view is copied exactly before in-place canonicalization.
 pub fn reconcile(
     arena: Allocator,
     io: Io,
@@ -798,6 +831,8 @@ pub fn reconcile(
     local_id: [32]u8,
     remote: []const FileInfo,
 ) ![]FileInfo {
+    if (remote.len > max_files) return error.TooManyFiles;
+    const owned_remote = try arena.dupe(FileInfo, remote);
     return reconcileObserved(
         arena,
         io,
@@ -806,7 +841,7 @@ pub fn reconcile(
         history,
         channel,
         local_id,
-        remote,
+        owned_remote,
         null,
     );
 }
@@ -816,7 +851,8 @@ pub fn reconcile(
 /// The caller must own edit.lock and have completed a previous successful pass
 /// without a pending intent. A non-null `observed` is a complete `scan.snapshot`
 /// view; a pending intent rejects it before recovery. A null observation falls
-/// back to `scan.snapshotFiltered`.
+/// back to `scan.snapshotFiltered`. The exclusively owned `remote` slice is
+/// canonicalized and compacted in place.
 pub fn reconcileObserved(
     arena: Allocator,
     io: Io,
@@ -825,7 +861,7 @@ pub fn reconcileObserved(
     history: *history_mod.History,
     channel: *blocks.Channel,
     local_id: [32]u8,
-    remote: []const FileInfo,
+    remote: []FileInfo,
     observed: ?[]const FileInfo,
 ) ![]FileInfo {
     if (observed != null) {
@@ -838,9 +874,9 @@ pub fn reconcileObserved(
     try engine.validateRemote();
     try engine.observe(observed);
     try engine.plan();
-    try engine.preflight();
+    const apply_mode = try engine.preflightPlan();
     try engine.persistLocalChanges();
-    try engine.apply();
+    if (apply_mode == .perform) try engine.apply();
     return engine.finish();
 }
 
@@ -849,7 +885,8 @@ pub fn reconcileObserved(
 /// The caller holds edit.lock and a fresh History after a successful pass.
 /// Pending recovery, ignored transitions, remote applies, and share mutations
 /// require the full path, so encountering one returns `error.FullScanRequired`
-/// before any durable change.
+/// before any durable change. The exclusively owned `remote` slice is
+/// canonicalized and compacted in place.
 pub fn reconcileScoped(
     arena: Allocator,
     io: Io,
@@ -858,7 +895,7 @@ pub fn reconcileScoped(
     history: *history_mod.History,
     channel: *blocks.Channel,
     local_id: [32]u8,
-    remote: []const FileInfo,
+    remote: []FileInfo,
     prefixes: []const []const u8,
 ) ![]FileInfo {
     if (try history.pending() != null) return error.FullScanRequired;
@@ -867,7 +904,7 @@ pub fn reconcileScoped(
     try engine.init(arena, io, share, state, history, channel, local_id, remote);
     defer engine.deinit();
     const saved = try history.load();
-    try engine.load(saved, .scoped);
+    try engine.loadSaved(saved, .scoped);
     try engine.validateRemote();
     try engine.requireScopedKeep();
     const observed = try scan.refresh(
@@ -1135,6 +1172,7 @@ const test_local_id: [32]u8 = @splat(1);
 const test_peer_id: [32]u8 = @splat(2);
 const test_local_short = mem.readInt(u64, test_local_id[0..8], .big);
 const test_peer_short = mem.readInt(u64, test_peer_id[0..8], .big);
+const test_version: Vector = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} };
 const test_empty_hash = testingx.hex(
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 );
@@ -1154,6 +1192,31 @@ fn openTestHistory(arena: Allocator, state: Io.Dir, share: Io.Dir) !history_mod.
         "interop",
         share,
     );
+}
+
+/// Construct an engine for unit tests that never access files or history.
+fn testEngine(arena: Allocator, remote: []FileInfo) Engine {
+    return .{
+        .arena = arena,
+        .io = testing.io,
+        .share = undefined,
+        .state = undefined,
+        .history = undefined,
+        .channel = null,
+        .rules = .empty,
+        .ignored_count = 0,
+        .local_short = test_local_short,
+        .now = 0,
+        .last_sequence = 0,
+        .rows = .empty,
+        .rows_index = .init(arena),
+        .local_changes = .empty,
+        .remote = remote,
+        .remote_index = .init(arena),
+        .actions = &.{},
+        .apply_order = &.{},
+        .conflict_selections = &.{},
+    };
 }
 
 fn reconcileWithoutPeer(
@@ -1191,6 +1254,8 @@ fn reconcileObservedWithoutPeer(
     var sent: Io.Writer.Allocating = .init(testing.allocator);
     defer sent.deinit();
     var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+    if (remote.len > max_files) return error.TooManyFiles;
+    const owned_remote = try arena.dupe(FileInfo, remote);
     return reconcileObserved(
         arena,
         testing.io,
@@ -1199,7 +1264,7 @@ fn reconcileObservedWithoutPeer(
         history,
         &channel,
         test_local_id,
-        remote,
+        owned_remote,
         observed,
     );
 }
@@ -1216,6 +1281,8 @@ fn reconcileScopedWithoutPeer(
     var sent: Io.Writer.Allocating = .init(testing.allocator);
     defer sent.deinit();
     var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+    if (remote.len > max_files) return error.TooManyFiles;
+    const owned_remote = try arena.dupe(FileInfo, remote);
     return reconcileScoped(
         arena,
         testing.io,
@@ -1224,7 +1291,7 @@ fn reconcileScopedWithoutPeer(
         history,
         &channel,
         test_local_id,
-        remote,
+        owned_remote,
         prefixes,
     );
 }
@@ -1342,6 +1409,44 @@ fn testCounter(file: FileInfo, id: u64) ?u64 {
         if (counter.id == id) return counter.value;
     }
     return null;
+}
+
+test "loadSaved copies history rows before cross-allocator growth" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    var history_arena: ArenaAllocator = .init(testing.allocator);
+    defer history_arena.deinit();
+    var history = try openTestHistory(history_arena.allocator(), state.dir, share.dir);
+    defer history.deinit();
+    try history.save(.{
+        .name = "old",
+        .deleted = true,
+        .sequence = 1,
+        .version = test_version,
+    });
+
+    var engine: Engine = undefined;
+    try engine.init(
+        testing.allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        null,
+        test_local_id,
+        &.{},
+    );
+    defer engine.deinit();
+    defer engine.rows.deinit(testing.allocator);
+    const saved = try history.load();
+    try engine.loadSaved(saved, .scoped);
+    try engine.rows.append(testing.allocator, .{ .name = "fresh", .deleted = true });
+    try testing.expectEqual(@as(usize, 2), engine.rows.items.len);
+    try testing.expectEqualStrings("old", engine.rows.items[0].name);
+    try testing.expectEqualStrings("fresh", engine.rows.items[1].name);
 }
 
 test "recordLocal persists offline edits and deletes without using the peer mirror" {
@@ -2654,4 +2759,170 @@ test "reconcileScoped forces full for pending and ignored transitions" {
         ),
     );
     try expectSameSavedRows(ignored_saved, try history.load());
+}
+
+test "local and remote validation reuse owned row storage" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, ".stignore", "b-ignore\n");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    try history.save(.{
+        .name = "a-dir",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o755,
+        .sequence = 1,
+        .version = test_version,
+    });
+    try history.save(.{
+        .name = "b-ignore",
+        .deleted = true,
+        .invalid = true,
+        .sequence = 2,
+        .version = test_version,
+    });
+    try history.save(.{
+        .name = "c-gone",
+        .deleted = true,
+        .sequence = 3,
+        .version = test_version,
+    });
+    const saved = try history.load();
+    const remote = try allocator.dupe(FileInfo, &.{
+        .{
+            .name = "a-dir",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .permissions = 0o100755,
+            .version = test_version,
+        },
+        .{ .name = "b-ignore", .deleted = true, .version = test_version },
+        .{
+            .name = "c-gone",
+            .deleted = true,
+            .permissions = 0o777,
+            .version = test_version,
+        },
+    });
+    var engine = testEngine(allocator, remote);
+    engine.rules = try .load(allocator, testing.io, share.dir);
+    defer engine.deinit();
+
+    try engine.load(saved, .scoped);
+    try testing.expectEqual(saved.ptr, engine.rows.items.ptr);
+    try testing.expectEqual(saved.len, engine.rows.capacity);
+    try testing.expectEqual(@as(usize, 2), engine.rows.items.len);
+    try testing.expectEqualStrings("a-dir", engine.rows.items[0].name);
+    try testing.expectEqualStrings("c-gone", engine.rows.items[1].name);
+    try testing.expectEqual(@as(u32, 1), engine.ignored_count);
+    try testing.expectEqual(@as(i64, 3), engine.last_sequence);
+
+    try engine.validateRemote();
+    try testing.expectEqual(remote.ptr, engine.remote.ptr);
+    try testing.expectEqual(@as(usize, 2), engine.remote.len);
+    try testing.expectEqualStrings("a-dir", engine.remote[0].name);
+    try testing.expectEqual(@as(u32, 0o755), engine.remote[0].permissions);
+    try testing.expectEqualStrings("c-gone", engine.remote[1].name);
+    try testing.expectEqual(@as(u32, 0), engine.remote[1].permissions);
+    try testing.expectEqual(@as(usize, 0), engine.remote_index.get("a-dir").?);
+    try testing.expectEqual(@as(usize, 1), engine.remote_index.get("c-gone").?);
+}
+
+test "owned compaction preserves duplicate rejection and OOM behavior" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const duplicates = [_]FileInfo{
+        .{ .name = "dup", .deleted = true, .sequence = 1, .version = test_version },
+        .{ .name = "dup", .deleted = true, .sequence = 2, .version = test_version },
+    };
+    const saved = try allocator.dupe(FileInfo, &duplicates);
+    var local_engine = testEngine(allocator, &.{});
+    defer local_engine.deinit();
+    try testing.expectError(error.DuplicateLocalName, local_engine.load(saved, .scoped));
+
+    const remote = try allocator.dupe(FileInfo, &duplicates);
+    var remote_engine = testEngine(allocator, remote);
+    defer remote_engine.deinit();
+    try testing.expectError(error.DuplicateRemoteName, remote_engine.validateRemote());
+
+    const saved_before = saved[0];
+    const remote_before = remote[0];
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var failing_engine = testEngine(failing.allocator(), remote);
+    defer failing_engine.deinit();
+    try testing.expectError(error.OutOfMemory, failing_engine.load(saved, .scoped));
+    try testing.expectEqual(@as(usize, 0), failing_engine.rows.items.len);
+    try testing.expectEqualDeep(saved_before, saved[0]);
+    try testing.expectError(error.OutOfMemory, failing_engine.validateRemote());
+    try testing.expectEqualDeep(remote_before, remote[0]);
+}
+
+test "keep-only preflight preserves alias and topology rejection" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var engine = testEngine(allocator, &.{});
+    defer engine.deinit();
+    try testing.expectEqual(ApplyMode.skip, try engine.preflightPlan());
+
+    var keep = [_]vectors.Action{.keep};
+    engine.actions = &keep;
+    engine.rows = .fromOwnedSlice(try allocator.dupe(FileInfo, &.{
+        .{ .name = "Foo", .deleted = true },
+        .{ .name = "foo", .deleted = true },
+    }));
+    engine.remote = try allocator.dupe(FileInfo, &.{
+        .{ .name = "Foo", .deleted = true },
+    });
+    try testing.expectError(error.CaseCollision, engine.preflightPlan());
+
+    engine.rows = .fromOwnedSlice(try allocator.dupe(FileInfo, &.{
+        .{ .name = "missing/child" },
+    }));
+    engine.remote = try allocator.dupe(FileInfo, &.{
+        .{ .name = "missing/child" },
+    });
+    try testing.expectError(error.MissingParent, engine.preflightPlan());
+}
+
+test "reconcile preserves borrowed remote rows during canonicalization" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, ".stignore", "ignored\n");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const remote = [_]FileInfo{
+        .{
+            .name = "dir",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .permissions = 0o100755,
+            .version = test_version,
+        },
+        .{
+            .name = "ignored",
+            .deleted = true,
+            .permissions = 0o777,
+            .version = test_version,
+        },
+    };
+    const before = remote;
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqualDeep(before, remote);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("dir", rows[0].name);
+    try testing.expectEqual(@as(u32, 0o755), rows[0].permissions);
+    try testing.expectEqual(@as(usize, 1), (try history.load()).len);
 }

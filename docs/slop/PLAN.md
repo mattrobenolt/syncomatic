@@ -167,7 +167,7 @@ Five quiet ticks took 20 reads and 1,240 logical bytes. The client peak fell fro
 
 ### Experimental Linux metadata scale
 
-The separate `pull-scale` build permits 102,400 tracked paths and 524,288 pack records. Watch mode reserves two 1 GiB pass arenas. The 32 MiB live content limit and 256 MiB pack limit still apply. Ordinary builds retain the 4096-path limit. Use fresh disposable state for each build. One-shot modes still use a 128 MiB arena and do not target this scale.
+The separate `pull-scale` build permits 102,400 tracked paths and 524,288 pack records. Watch mode limits persistent index allocations to 1 GiB and the temporary workspace to another 1 GiB. The 32 MiB live content limit and 256 MiB pack limit still apply. Ordinary builds retain the 4096-path limit. Use fresh disposable state for each build. One-shot modes still use a 128 MiB arena and do not target this scale.
 
 ```sh
 zig build pull-scale -Doptimize=fast
@@ -195,7 +195,7 @@ The local edit took 126,063,693 logical bytes before stock REST readiness and al
 
 The client retains the last successful announcement independently of the reconciliation arena. `advertised.Snapshot` owns sorted 32-byte rows and one pool for names, link targets and hashes. Lookup uses binary search. The caller supplies up to 64 block descriptors. Validated sizes and the fixed block size determine offsets and lengths. The snapshot omits platform data and vectors. It cannot authorize reconciliation or a deletion.
 
-The client prepares the next snapshot before the first announcement write. Only a complete announcement replaces the previous snapshot. The same work arena now serves offline scans and every connected pass. A second arena holds hints, identity checks and full observations across a work reset.
+The client prepares the next snapshot before the first announcement write. Only a complete announcement replaces the previous snapshot. Commit `2381360` reused one arena for offline scans and connected passes. A second arena held hints, identity checks and full observations. The folder workspace below replaces that pair.
 
 The Linux arm64 baseline `d544d9e` reached 222,600, 647,368 and 1,114,864 KiB peak RSS at 10k, 50k and 100k paths. The smaller fixtures use the same directory fanout and payload frequency as `TestWatchHundredK`. A diagnostic build recorded the fixed allocator cursor at each stage. The cursor measures reserved bytes, not RSS. Each `FileInfo` occupies 528 bytes before variable data.
 
@@ -212,7 +212,27 @@ The Linux arm64 baseline `d544d9e` reached 222,600, 647,368 and 1,114,864 KiB pe
 
 The arena reached 521,404,640 bytes for the local edit and 584,164,392 bytes for the stock edit. Repeated full-size arrays dominate. A slab with individual frees cannot retire the previous pass while the block server borrows its rows. The independent snapshot removes that lifetime dependency.
 
-The same 100k test with independent snapshots reached 681,032 KiB client peak RSS and 117,640 KiB stock peak RSS. The test took 429.56 s. Local edit reads remained high at 249,654,647 logical bytes. These single runs support a memory claim, not a speed claim.
+The same 100k test at `2381360` with independent snapshots reached 681,032 KiB client peak RSS and 117,640 KiB stock peak RSS. The test took 429.56 s. Local edit reads remained high at 249,654,647 logical bytes. These single runs support a memory claim, not a speed claim.
+
+#### Folder workspace and index allocation
+
+`watch_memory.Storage` charges live bytes for the index and pack maps. It delegates allocation, resize, remap and free to the process allocator. A failed request leaves the charge intact. Map growth and journal replay can reclaim old buffers immediately. The quota excludes child allocator overhead, transport buffers and the independent announcement snapshot.
+
+`watch_memory.Workspace` reserves one fixed buffer. The scratch allocator records its high-water mark even when the last allocation shrinks or the caller frees it. Index messages borrow space above the active reconciliation cursor. After synchronous acceptance the caller restores the previous object buffer and rewinds to that cursor. Only the durable maps and the independent snapshot survive a complete reset.
+
+Linux uses a private anonymous mapping. After offline work or a clean quiet tick, `stdx.pages.release` discards whole unused pages above a 2 MiB warm prefix. This avoids repeated page faults between active passes. Other platforms use the supplied allocator without page discard. A slab requires individual returns for temporary data that dies together. A general bump arena alone retains obsolete index buffers. The two lifetimes need different rules.
+
+The engine compacts decoded local and peer arrays in place. A plan with only `keep` actions still checks topology, aliases and budgets but needs no second simulated tree. If any peer action changes a row, the complete simulation still runs.
+
+Linux arm64, fast, stock v2.2.0, one run per size. RSS and peak are client KiB after the stock edit and two quiet ticks. Restart uses a new process. The smaller fixtures use 9,900 or 49,503 files, respectively, and 100 files per subdirectory. The client edits file `paths / 2 + 1` and stock edits the next file.
+
+| Paths | `d544d9e` peak | Split peak | Split quiet RSS | Restart quiet RSS |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 222,600 | 85,584 | 19,772 | 14,552 |
+| 50,000 | 647,368 | 268,344 | 64,156 | 43,780 |
+| 100,000 | 1,114,864 | 507,892 | 124,256 | 93,260 |
+
+The 100k run took 448.42 s. Stock reached 107,332 KiB peak and 83,408 KiB quiet RSS. The local edit still cost 252,180,427 logical bytes through its echo. The 10k to 100k difference implies about 1,189 resident bytes per added path after the stock edit, versus 4,805 at peak. These slopes exclude a constant intercept, not a measured breakdown of process overhead. Profile full-width `FileInfo` arrays before the next limit increase.
 
 ### Writer contract
 

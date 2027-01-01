@@ -24,7 +24,9 @@ const testingx = @import("testingx");
 
 const collect = @import("collect.zig");
 const max_files = @import("limits.zig").max_files;
+const pass_bytes = @import("limits.zig").pass_bytes;
 const pack_mod = @import("pack.zig");
+const watch_memory = @import("watch_memory.zig");
 
 const local_slot: u8 = 0;
 const pending_slot: u8 = 2;
@@ -152,10 +154,24 @@ pub const History = struct {
         folder: []const u8,
         share: Io.Dir,
     ) !History {
+        return openWithStorage(arena, arena, io, state, local_id, peer_id, folder, share);
+    }
+
+    /// Keep Store and Pack allocations in reclaiming storage, not the transient workspace.
+    pub fn openWithStorage(
+        storage: Allocator,
+        arena: Allocator,
+        io: Io,
+        state: Io.Dir,
+        local_id: [32]u8,
+        peer_id: [32]u8,
+        folder: []const u8,
+        share: Io.Dir,
+    ) !History {
         const binding = try inspectBinding(arena, io, state, local_id, peer_id, folder, share);
 
         if (binding.identity != null) {
-            var history = try openExisting(arena, io, state);
+            var history = try openExisting(storage, arena, io, state);
             errdefer history.deinit();
             if (binding.initialization != null) {
                 try ensureEmptyStore(&history.store);
@@ -168,7 +184,7 @@ pub const History = struct {
             try ensureFresh(io, state);
             try writeImmutable(arena, io, state, initialization_filename, binding.expected);
         }
-        return initialize(arena, io, state, binding.expected);
+        return initialize(storage, arena, io, state, binding.expected);
     }
 
     pub fn deinit(self: *History) void {
@@ -177,6 +193,12 @@ pub const History = struct {
         self.index_dir.close(self.io);
         self.objects.close(self.io);
         self.* = undefined;
+    }
+
+    /// Clear the only workspace-backed slice after the caller retires all FileInfo values.
+    /// The workspace may then reset while Store and Pack stay open.
+    pub fn dropScratch(self: *History) void {
+        self.object_scratch = null;
     }
 
     /// Return all current local rows, including BEP deletion tombstones.
@@ -398,14 +420,14 @@ pub fn checkBinding(
     if (binding.identity == null) return error.MissingIdentity;
 }
 
-fn openExisting(arena: Allocator, io: Io, state: Io.Dir) !History {
+fn openExisting(storage: Allocator, arena: Allocator, io: Io, state: Io.Dir) !History {
     const objects = try openPrivateDir(io, state, objects_dirname);
     errdefer objects.close(io);
     const index_dir = try openPrivateDir(io, state, index_dirname);
     errdefer index_dir.close(io);
-    var store: index.Store = try .open(arena, io, index_dir);
+    var store: index.Store = try .open(storage, io, index_dir);
     errdefer store.deinit();
-    var pack: pack_mod.Pack = try .open(arena, io, objects, false);
+    var pack: pack_mod.Pack = try .open(storage, io, objects, false);
     errdefer pack.deinit();
     try validateReferences(&store, &pack);
     var result: History = .{
@@ -425,7 +447,13 @@ fn openExisting(arena: Allocator, io: Io, state: Io.Dir) !History {
     return result;
 }
 
-fn initialize(arena: Allocator, io: Io, state: Io.Dir, identity: []const u8) !History {
+fn initialize(
+    storage: Allocator,
+    arena: Allocator,
+    io: Io,
+    state: Io.Dir,
+    identity: []const u8,
+) !History {
     try state.createDirPath(io, objects_dirname);
     try state.createDirPath(io, index_dirname);
     try syncDirectory(io, state);
@@ -437,15 +465,15 @@ fn initialize(arena: Allocator, io: Io, state: Io.Dir, identity: []const u8) !Hi
 
     var store: index.Store = undefined;
     if (try activeStoreExists(io, state)) {
-        store = try .open(arena, io, index_dir);
+        store = try .open(storage, io, index_dir);
     } else {
-        var initial: index.Index = .init(arena);
+        var initial: index.Index = .init(storage);
         defer initial.deinit();
-        store = try .create(arena, io, index_dir, &initial);
+        store = try .create(storage, io, index_dir, &initial);
     }
     errdefer store.deinit();
     try ensureEmptyStore(&store);
-    var pack: pack_mod.Pack = try .open(arena, io, objects, true);
+    var pack: pack_mod.Pack = try .open(storage, io, objects, true);
     errdefer pack.deinit();
     try validateReferences(&store, &pack);
 
@@ -756,6 +784,42 @@ fn makeShareMarker(dir: Io.Dir) !void {
     try dir.createDirPath(testing.io, ".stfolder");
 }
 
+fn expectAlphaSequence(history: *History, sequence: i64) !void {
+    const files = try history.load();
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings("alpha.txt", files[0].name);
+    try testing.expectEqual(sequence, files[0].sequence);
+}
+
+fn checkStorageAllocationUnwind(gpa: Allocator) !void {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+
+    var work: watch_memory.Workspace = try .init(testing.allocator, 2 * 1024 * 1024);
+    defer work.deinit(testing.allocator);
+    var storage: watch_memory.Storage = .init(gpa, pass_bytes);
+    defer storage.deinit();
+    var history: History = try .openWithStorage(
+        storage.allocator(),
+        work.allocator(),
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer {
+        history.dropScratch();
+        history.deinit();
+    }
+    try history.save(testFile("alpha.txt", 1));
+    try testing.expect(storage.live > 0);
+}
+
 fn expectOpenError(
     expected: anyerror,
     arena: Allocator,
@@ -1058,6 +1122,71 @@ fn populateSynthetic(history: *History, names: [][32]u8, changes: []index.Change
         try history.pack.sync();
         try history.store.apply(changes[0..change_count]);
     }
+}
+
+test "Store and Pack storage survives overwriting the transient workspace" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+
+    var storage: watch_memory.Storage = .init(testing.allocator, pass_bytes);
+    defer storage.deinit();
+    var work: watch_memory.Workspace = try .init(testing.allocator, 4 * 1024 * 1024);
+    defer work.deinit(testing.allocator);
+
+    {
+        var history: History = try .openWithStorage(
+            storage.allocator(),
+            work.allocator(),
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer {
+            history.dropScratch();
+            history.deinit();
+        }
+        try history.save(testFile("alpha.txt", 1));
+        try testing.expect(storage.live > 0);
+    }
+    try testing.expectEqual(@as(usize, 0), storage.live);
+    work.reset();
+
+    var history: History = try .openWithStorage(
+        storage.allocator(),
+        work.allocator(),
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer {
+        history.dropScratch();
+        history.deinit();
+    }
+    try expectAlphaSequence(&history, 1);
+    history.dropScratch();
+    @memset(work.fixed.buffer, 0xa5);
+    try testing.expect(history.object_scratch == null);
+
+    try expectAlphaSequence(&history, 1);
+    try history.save(testFile("alpha.txt", 2));
+    try expectAlphaSequence(&history, 2);
+}
+
+test "openWithStorage unwinds every storage allocation failure" {
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        checkStorageAllocationUnwind,
+        .{},
+    );
 }
 
 test "reopen preserves full objects, tombstones, and pending transitions" {
