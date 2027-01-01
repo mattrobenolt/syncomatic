@@ -7,10 +7,12 @@
 const std = @import("std");
 const ascii = std.ascii;
 const assert = std.debug.assert;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const path = Io.Dir.path;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 const unicode = std.unicode;
 
@@ -25,6 +27,9 @@ const component_count_max = 16;
 // Canonical decomposition needs temporary code-point storage. Fixed scratch
 // makes exhaustion an input failure, never heap growth.
 const scratch_length = 32 * 1024;
+// One code point folds to at most three code points, each at most four bytes.
+// The input bound therefore also bounds materialized folded path keys.
+const folded_path_length_max = 12 * path_length_max;
 
 const FoldIterator = struct {
     iterator: unicode.Utf8Iterator,
@@ -99,6 +104,33 @@ pub fn eqlFold(a: []const u8, b: []const u8) bool {
         }
         if (a_codepoint.? != b_codepoint.?) return false;
     }
+}
+
+/// Return an owned full-fold key for a bounded UTF-8 path or component.
+/// Two passes size the key exactly, so multi-code-point folds cannot truncate it.
+pub fn foldKey(arena: Allocator, input: []const u8) ![]const u8 {
+    if (input.len > path_length_max) return error.InvalidName;
+    if (!unicode.utf8ValidateSlice(input)) return error.InvalidName;
+
+    var length: usize = 0;
+    var sizing: FoldIterator = .init(input);
+    while (sizing.next()) |codepoint| {
+        var encoded: [4]u8 = undefined;
+        length += try unicode.utf8Encode(codepoint, &encoded);
+    }
+    assert(length <= folded_path_length_max);
+
+    const key = try arena.alloc(u8, length);
+    var folding: FoldIterator = .init(input);
+    var offset: usize = 0;
+    while (folding.next()) |codepoint| {
+        var encoded: [4]u8 = undefined;
+        const encoded_length = try unicode.utf8Encode(codepoint, &encoded);
+        @memcpy(key[offset..][0..encoded_length], encoded[0..encoded_length]);
+        offset += encoded_length;
+    }
+    assert(offset == key.len);
+    return key;
 }
 
 /// Open the existing parent without following links or creating directories.
@@ -358,6 +390,29 @@ test "full folding handles bounded names without scratch" {
     try testing.expect(eqlFold(&folded_input, &ascii_input));
     ascii_input[path_length_max - 1] = 't';
     try testing.expect(!eqlFold(&folded_input, &ascii_input));
+}
+
+test "fold keys preserve every code point from expanding Unicode folds" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const key = try foldKey(allocator, "Stra\u{00df}e/\u{0390}");
+    try testing.expectEqualStrings("strasse/\u{03b9}\u{0308}\u{0301}", key);
+
+    var longest: [path_length_max]u8 = undefined;
+    for (0..path_length_max / 2) |index| {
+        var encoded: [4]u8 = undefined;
+        const length = try unicode.utf8Encode(0x0390, &encoded);
+        @memcpy(longest[index * 2 ..][0..length], encoded[0..length]);
+    }
+    const expanded = try foldKey(allocator, &longest);
+    try testing.expectEqual(@as(usize, 3 * path_length_max), expanded.len);
+    const expected = "\u{03b9}\u{0308}\u{0301}";
+    for (0..path_length_max / 2) |index| {
+        const start = index * expected.len;
+        try testing.expectEqualStrings(expected, expanded[start..][0..expected.len]);
+    }
+    try testing.expectError(error.InvalidName, foldKey(allocator, testingx.hex("ff")));
 }
 
 test "parent opens existing ancestors and borrows the leaf" {

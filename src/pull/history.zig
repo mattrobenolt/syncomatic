@@ -10,6 +10,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const assert = std.debug.assert;
 const fmt = std.fmt;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -21,10 +22,13 @@ const index = @import("index");
 const pb = @import("protobuf");
 const testingx = @import("testingx");
 
+const max_files = @import("limits.zig").max_files;
+
 const local_slot: u8 = 0;
 const pending_slot: u8 = 2;
-const local_files_max: u32 = 256;
 const object_size_max: u32 = 1024 * 1024;
+// Growth headroom lets oversized reads report StreamTooLong instead of OutOfMemory.
+const object_scratch_size = 2 * (object_size_max + 1);
 const folder_size_max: u32 = 4096;
 const identity_size_max: u32 = 16 * 1024;
 const identity_filename = "history.identity";
@@ -39,6 +43,7 @@ pub const History = struct {
     objects: Io.Dir,
     index_dir: Io.Dir,
     store: index.Store,
+    object_scratch: ?[]u8 = null,
 
     const ScanContext = struct {
         history: *History,
@@ -147,7 +152,7 @@ pub const History = struct {
 
     /// Return all current local rows, including BEP deletion tombstones.
     pub fn load(self: *History) ![]FileInfo {
-        return self.scanSlot(local_slot, local_files_max, error.TooManyFiles);
+        return self.scanSlot(local_slot, max_files, error.TooManyFiles);
     }
 
     /// Return the sole pending intent, or null when no mutation is in progress.
@@ -253,10 +258,14 @@ pub const History = struct {
         entry: *const index.Entry,
     ) !FileInfo {
         const filename = fmt.bytesToHex(entry.revision.block_hash, .lower);
+        if (self.object_scratch == null) {
+            self.object_scratch = try self.arena.alloc(u8, object_scratch_size);
+        }
+        var scratch: FixedBufferAllocator = .init(self.object_scratch.?);
         const bytes = try self.objects.readFileAlloc(
             self.io,
             &filename,
-            self.arena,
+            scratch.allocator(),
             .limited(object_size_max + 1),
         );
         var actual: [Sha256.digest_length]u8 = undefined;
@@ -265,8 +274,10 @@ pub const History = struct {
             return error.ObjectHashMismatch;
         }
 
+        // Reuse the encoded-object buffer across rows, so decoded strings and bytes must be copied.
+        var reader: Io.Reader = .fixed(bytes);
         const options: pb.DecodeOptions = .{ .validate_utf8 = true };
-        const file = try pb.decodeFromSliceLeaky(FileInfo, self.arena, bytes, options);
+        const file = try pb.decodeLeaky(FileInfo, self.arena, &reader, options);
         if (!mem.eql(u8, file.name, path)) return error.ObjectNameMismatch;
         const sequence = try validateFile(file);
         if (sequence != entry.sequence) return error.SequenceMismatch;
@@ -601,6 +612,69 @@ fn addReadObject(history: *History, bytes: []const u8) !index.Entry {
     return entry;
 }
 
+fn writeSyntheticObject(history: *History, file: FileInfo) !index.Entry {
+    const sequence = try validateFile(file);
+    const options: pb.EncodeOptions = .{ .write_defaults = false };
+    const encoded_size = pb.encodedSize(FileInfo, file, options);
+    if (encoded_size > object_size_max) return error.ObjectTooLarge;
+    const bytes = try testing.allocator.alloc(u8, encoded_size);
+    defer testing.allocator.free(bytes);
+    var writer: Io.Writer = .fixed(bytes);
+    try pb.encode(FileInfo, file, options, &writer);
+    assert(writer.buffered().len == bytes.len);
+
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    const filename = fmt.bytesToHex(digest, .lower);
+    try history.objects.writeFile(testing.io, .{
+        .sub_path = &filename,
+        .data = bytes,
+        .flags = .{
+            .read = false,
+            .truncate = false,
+            .exclusive = true,
+            .lock = .none,
+            .lock_nonblocking = false,
+            .permissions = .default_file,
+            .resolve_beneath = true,
+        },
+    });
+    var entry = testIndexEntry();
+    entry.sequence = sequence;
+    entry.revision.size = @intCast(file.size);
+    entry.revision.mode = file.permissions;
+    entry.revision.deleted = file.deleted;
+    entry.revision.block_hash = digest;
+    return entry;
+}
+
+// Batch synthetic objects so scale coverage does not fsync every object.
+fn populateSynthetic(history: *History, names: [][32]u8, changes: []index.Change) !void {
+    assert(names.len >= max_files);
+    assert(changes.len > 0);
+    var change_count: usize = 0;
+    for (0..max_files) |file_index| {
+        const name = try mem.print(&names[file_index], "file-{d:0>4}", .{file_index});
+        var file = testFile(name, @intCast(file_index + 1));
+        if (file_index % 4 == 3) {
+            file.deleted = true;
+            file.size = 0;
+            file.blocks = &.{};
+        }
+        changes[change_count] = .{
+            .path = name,
+            .device = local_slot,
+            .value = try writeSyntheticObject(history, file),
+        };
+        change_count += 1;
+        if (change_count == changes.len) {
+            try history.store.apply(changes);
+            change_count = 0;
+        }
+    }
+    if (change_count != 0) try history.store.apply(changes[0..change_count]);
+}
+
 test "reopen preserves full objects, tombstones, and pending transitions" {
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
@@ -678,6 +752,74 @@ test "reopen preserves full objects, tombstones, and pending transitions" {
     try testing.expectEqual(@as(usize, 3), files.len);
     try testing.expectEqualStrings("pending.txt", files[2].name);
     try testing.expect((try history.pending()) == null);
+}
+
+test "4096 tracked paths including tombstones fit repeated loads in 128 MiB" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    const round_storage = try testing.allocator.alloc(u8, 128 * 1024 * 1024);
+    defer testing.allocator.free(round_storage);
+    var round_fixed: FixedBufferAllocator = .init(round_storage);
+    const arena = round_fixed.allocator();
+    const file_count = max_files;
+    try testing.expectEqual(@as(u32, 4096), file_count);
+    const names = try testing.allocator.alloc([32]u8, file_count);
+    defer testing.allocator.free(names);
+    const changes = try testing.allocator.alloc(index.Change, 1024);
+    defer testing.allocator.free(changes);
+
+    {
+        var history: History = try .open(
+            arena,
+            testing.io,
+            state.dir,
+            test_local_id,
+            test_peer_id,
+            "interop",
+            share.dir,
+        );
+        defer history.deinit();
+        try populateSynthetic(&history, names, changes);
+    }
+
+    var history: History = try .open(
+        arena,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    const first = try history.load();
+    try testing.expectEqual(@as(usize, file_count), first.len);
+    var tombstones: u32 = 0;
+    for (first, 0..) |file, file_index| {
+        var name_storage: [32]u8 = undefined;
+        const expected = try mem.print(&name_storage, "file-{d:0>4}", .{file_index});
+        try testing.expectEqualStrings(expected, file.name);
+        if (file.deleted) tombstones += 1;
+    }
+    try testing.expectEqual(file_count / 4, tombstones);
+
+    const second = try history.load();
+    try testing.expectEqual(first.len, second.len);
+    try testing.expectEqualStrings(first[first.len - 1].name, second[second.len - 1].name);
+    var name_storage: [32]u8 = undefined;
+    const extra_name = try mem.print(&name_storage, "file-{d:0>4}", .{file_count});
+    const extra_file = testFile(extra_name, @intCast(file_count + 1));
+    const extra_entry = try writeSyntheticObject(&history, extra_file);
+    const extra_change = [_]index.Change{.{
+        .path = extra_name,
+        .device = local_slot,
+        .value = extra_entry,
+    }};
+    try history.store.apply(&extra_change);
+    try testing.expectError(error.TooManyFiles, history.load());
 }
 
 test "open rejects device, folder, and share identity mismatches without resetting" {
@@ -1047,7 +1189,7 @@ test "readObject rejects malformed, oversized, and inconsistent input" {
     const malformed = [_]u8{ 0x0a, 0x05, 'x' };
     const malformed_entry = try addReadObject(&history, &malformed);
     try testing.expectError(
-        error.NotBuffered,
+        error.Truncated,
         history.readObject("payload.txt", &malformed_entry),
     );
 

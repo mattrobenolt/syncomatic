@@ -13,6 +13,7 @@ const Io = std.Io;
 const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 
 const bep = @import("bep");
@@ -22,13 +23,13 @@ const testingx = @import("testingx");
 
 const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
+const max_files = @import("limits.zig").max_files;
 const scan = @import("scan.zig");
 const session = @import("session.zig");
 const sync_engine = @import("sync_engine.zig");
 const vectors = @import("vectors.zig");
 const wire = @import("wire.zig");
 
-const max_files = 256;
 const max_tree_bytes = 32 * 1024 * 1024;
 const stock_batch_files = 1000;
 const stock_batch_blocks = 5000;
@@ -46,8 +47,8 @@ const Limits = struct {
 };
 
 const default_limits: Limits = .{
-    .round_memory = 64 * 1024 * 1024,
-    .message_memory = 8 * 1024 * 1024,
+    .round_memory = 128 * 1024 * 1024,
+    .message_memory = 16 * 1024 * 1024,
     .metadata_messages = 4096,
     .serve_messages = 64 * 1024,
 };
@@ -237,7 +238,7 @@ const RemoteReceiver = struct {
     max_sequence: i64,
     files: ArrayList(FileInfo),
     // Unknown rows are excluded from files but still occupy this bounded namespace.
-    names: ArrayList([]const u8),
+    names: StringHashMap(void),
     previous_sequence: i64 = 0,
     live_bytes: u64 = 0,
     phase: Phase = .initial,
@@ -247,8 +248,8 @@ const RemoteReceiver = struct {
     fn init(arena: Allocator, folder: []const u8, max_sequence: i64) !RemoteReceiver {
         var files: ArrayList(FileInfo) = .empty;
         try files.ensureTotalCapacity(arena, max_files);
-        var names: ArrayList([]const u8) = .empty;
-        try names.ensureTotalCapacity(arena, max_files);
+        var names: StringHashMap(void) = .init(arena);
+        try names.ensureTotalCapacity(max_files);
         return .{
             .arena = arena,
             .folder = folder,
@@ -296,12 +297,10 @@ const RemoteReceiver = struct {
     }
 
     fn recordName(self: *RemoteReceiver, name: []const u8) !void {
-        if (self.names.items.len == max_files) return error.TooManyFiles;
-        for (self.names.items) |existing| {
-            if (mem.eql(u8, existing, name)) return error.DuplicateName;
-        }
+        if (self.names.contains(name)) return error.DuplicateName;
+        if (self.names.count() == max_files) return error.TooManyFiles;
         const owned = try self.arena.dupe(u8, name);
-        self.names.appendAssumeCapacity(owned);
+        self.names.putAssumeCapacityNoClobber(owned, {});
     }
 };
 
@@ -440,16 +439,58 @@ fn cloneVector(arena: Allocator, version: bep.messages.Vector) !bep.messages.Vec
 }
 
 fn announce(writer: *Io.Writer, folder: []const u8, files: []const FileInfo) !void {
-    var previous_sequence: i64 = 0;
+    var highest_sequence: i64 = 0;
     for (files) |file| {
-        assert(file.sequence > previous_sequence);
-        previous_sequence = file.sequence;
+        assert(file.sequence > highest_sequence);
+        highest_sequence = file.sequence;
     }
-    try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{
-        .folder = folder,
-        .files = files,
-        .last_sequence = previous_sequence,
-    });
+    if (files.len == 0) {
+        return wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{ .folder = folder });
+    }
+
+    var start: usize = 0;
+    var previous_sequence: i64 = 0;
+    while (start < files.len) {
+        const end = announceBatchEnd(files, start);
+        const batch = files[start..end];
+        const last_sequence = batch[batch.len - 1].sequence;
+        if (start == 0) {
+            try wire.send(writer, .MESSAGE_TYPE_INDEX, bep.Index{
+                .folder = folder,
+                .files = batch,
+                .last_sequence = last_sequence,
+            });
+        } else {
+            try wire.send(writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+                .folder = folder,
+                .files = batch,
+                .prev_sequence = previous_sequence,
+                .last_sequence = last_sequence,
+            });
+        }
+        previous_sequence = last_sequence;
+        start = end;
+    }
+}
+
+fn announceBatchEnd(files: []const FileInfo, start: usize) usize {
+    var end = start;
+    var file_count: u32 = 0;
+    var block_count: u32 = 0;
+    var previous_was_delete = false;
+    while (end < files.len) {
+        const file = files[end];
+        if (file_count >= stock_batch_files or block_count >= stock_batch_blocks) {
+            // Stock keeps an add followed by its delete in one full batch.
+            if (!file.deleted or previous_was_delete) break;
+        }
+        file_count += 1;
+        block_count += @intCast(file.blocks.len);
+        previous_was_delete = file.deleted;
+        end += 1;
+    }
+    assert(end > start);
+    return end;
 }
 
 fn serveRequests(
@@ -584,7 +625,7 @@ fn expectRemoteError(
 ) !void {
     var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const scratch = try testing.allocator.alloc(u8, 1024 * 1024);
+    const scratch = try testing.allocator.alloc(u8, default_limits.message_memory);
     defer testing.allocator.free(scratch);
     var reader: Io.Reader = .fixed(bytes);
     try testing.expectError(expected, receiveRemote(
@@ -983,12 +1024,8 @@ test "filtered remote rows still consume the path budget" {
     }
     var peer: Io.Writer.Allocating = .init(testing.allocator);
     defer peer.deinit();
-    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
-        .folder = "interop",
-        .files = files,
-        .last_sequence = max_files + 1,
-    });
-    try expectRemoteError(peer.written(), max_files + 1, 1, error.TooManyFiles);
+    try announce(&peer.writer, "interop", files);
+    try expectRemoteError(peer.written(), max_files + 1, 5, error.TooManyFiles);
 }
 
 test "remote receive uses bounded round and per-message storage" {
@@ -1042,6 +1079,122 @@ test "announce emits one strictly ordered final Index" {
     try testing.expectEqualStrings("interop", index.folder);
     try testing.expectEqual(@as(usize, 2), index.files.len);
     try testing.expectEqual(@as(i64, 5), index.last_sequence);
+}
+
+test "maximum tree round trips through stock batches with sequence holes" {
+    var paths_arena: ArenaAllocator = .init(testing.allocator);
+    defer paths_arena.deinit();
+    const files = try paths_arena.allocator().alloc(FileInfo, max_files);
+    for (files, 0..) |*file, index| {
+        const name = try paths_arena.allocator().print("path-{d}", .{index});
+        file.* = testTombstone(name, @intCast(index * 2 + 1));
+    }
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    try announce(&sent.writer, "interop", files);
+
+    var decode_arena: ArenaAllocator = .init(testing.allocator);
+    defer decode_arena.deinit();
+    var reader: Io.Reader = .fixed(sent.written());
+    var previous_sequence: i64 = 0;
+    var start: usize = 0;
+    while (start < files.len) {
+        const message = try wire.receive(&reader, decode_arena.allocator());
+        var batch_files: []const FileInfo = undefined;
+        var last_sequence: i64 = undefined;
+        if (start == 0) {
+            try testing.expectEqual(.MESSAGE_TYPE_INDEX, message.kind);
+            const index = try session.decodeBody(bep.Index, decode_arena.allocator(), message.body);
+            batch_files = index.files;
+            last_sequence = index.last_sequence;
+        } else {
+            try testing.expectEqual(.MESSAGE_TYPE_INDEX_UPDATE, message.kind);
+            const update = try session.decodeBody(
+                bep.IndexUpdate,
+                decode_arena.allocator(),
+                message.body,
+            );
+            try testing.expectEqual(previous_sequence, update.prev_sequence);
+            batch_files = update.files;
+            last_sequence = update.last_sequence;
+        }
+        const end = @min(start + stock_batch_files, files.len);
+        try testing.expectEqual(end - start, batch_files.len);
+        try testing.expectEqual(files[end - 1].sequence, last_sequence);
+        previous_sequence = last_sequence;
+        start = end;
+    }
+    try testing.expectError(error.EndOfStream, wire.receive(&reader, decode_arena.allocator()));
+
+    var round_arena: ArenaAllocator = .init(testing.allocator);
+    defer round_arena.deinit();
+    const scratch = try testing.allocator.alloc(u8, default_limits.message_memory);
+    defer testing.allocator.free(scratch);
+    reader = .fixed(sent.written());
+    const received = try receiveRemote(
+        round_arena.allocator(),
+        &reader,
+        scratch,
+        "interop",
+        files[files.len - 1].sequence,
+        5,
+    );
+    try testing.expectEqual(files.len, received.len);
+    try testing.expectEqual(files[files.len - 1].sequence, received[received.len - 1].sequence);
+    try testing.expectEqualStrings(files[files.len - 1].name, received[received.len - 1].name);
+}
+
+test "announce batch boundaries match stock block and rename rules" {
+    var block_map: [max_file_blocks]bep.messages.BlockInfo = undefined;
+    var block_files: [stock_batch_blocks / max_file_blocks + 2]FileInfo = undefined;
+    for (&block_files, 0..) |*file, index| {
+        file.* = testFile("block", @intCast(index + 1));
+        file.blocks = &block_map;
+    }
+    try testing.expectEqual(@as(usize, 79), announceBatchEnd(&block_files, 0));
+    try testing.expectEqual(@as(usize, 80), announceBatchEnd(&block_files, 79));
+
+    var renames: [stock_batch_files + 2]FileInfo = undefined;
+    for (&renames, 0..) |*file, index| {
+        file.* = if (index < stock_batch_files)
+            testFile("live", @intCast(index + 1))
+        else
+            testTombstone("gone", @intCast(index + 1));
+    }
+    try testing.expectEqual(@as(usize, 1001), announceBatchEnd(&renames, 0));
+    try testing.expectEqual(@as(usize, 1002), announceBatchEnd(&renames, 1001));
+}
+
+test "remote index rejects malformed sequence boundaries across batches" {
+    var bad_last: Io.Writer.Allocating = .init(testing.allocator);
+    defer bad_last.deinit();
+    try wire.send(&bad_last.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{testFile("a", 1)},
+        .last_sequence = 1,
+    });
+    try wire.send(&bad_last.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{testFile("b", 2)},
+        .prev_sequence = 1,
+        .last_sequence = 3,
+    });
+    try expectRemoteError(bad_last.written(), 3, 2, error.SequenceMismatch);
+
+    var regression: Io.Writer.Allocating = .init(testing.allocator);
+    defer regression.deinit();
+    try wire.send(&regression.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{testFile("a", 2)},
+        .last_sequence = 2,
+    });
+    try wire.send(&regression.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{ testFile("b", 1), testFile("c", 3) },
+        .prev_sequence = 2,
+        .last_sequence = 3,
+    });
+    try expectRemoteError(regression.written(), 3, 2, error.NonIncreasingSequence);
 }
 
 test "serve ignores sane updates, answers requests, and stops at close" {

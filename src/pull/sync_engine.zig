@@ -27,14 +27,15 @@ const testingx = @import("testingx");
 const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
 const ignore = @import("ignore.zig");
+const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");
 const scan = @import("scan.zig");
 const tree_plan = @import("tree_plan.zig");
 const vectors = @import("vectors.zig");
 
-const max_files = 256;
 const max_tree_bytes = 32 * 1024 * 1024;
+const NameIndex = std.StringHashMap(usize);
 const max_name_len = 255;
 const max_conflict_timestamp = 253402300799;
 const pause_attempts = 600;
@@ -61,8 +62,10 @@ const Engine = struct {
     now: u64,
     last_sequence: i64,
     rows: std.ArrayList(FileInfo),
+    rows_index: NameIndex,
     local_changes: std.ArrayList(FileInfo),
     remote: []const FileInfo,
+    remote_index: NameIndex,
     actions: []vectors.Action,
     apply_order: []const usize,
     conflict_selections: []?ConflictSelection,
@@ -100,11 +103,15 @@ const Engine = struct {
     fn load(self: *Engine) !void {
         const saved = try self.history.load();
         if (saved.len > max_files) return error.TooManyFiles;
-        for (saved, 0..) |file, index| {
+        var saved_index: NameIndex = .init(self.arena);
+        defer saved_index.deinit();
+        try saved_index.ensureTotalCapacity(@intCast(saved.len));
+        try self.rows_index.ensureTotalCapacity(@intCast(saved.len));
+        for (saved, 0..) |file, saved_position| {
             try validateSaved(file);
-            for (saved[0..index]) |earlier| {
-                if (mem.eql(u8, earlier.name, file.name)) return error.DuplicateLocalName;
-            }
+            const saved_entry = try saved_index.getOrPut(file.name);
+            if (saved_entry.found_existing) return error.DuplicateLocalName;
+            saved_entry.value_ptr.* = saved_position;
             if (file.sequence > self.last_sequence) self.last_sequence = file.sequence;
             if (self.rules.matches(file.name)) {
                 self.ignored_count += 1;
@@ -118,13 +125,16 @@ const Engine = struct {
                 continue;
             }
             const active = if (file.deleted) clearedTombstone(file) else file;
+            const row_position = self.rows.items.len;
             try self.rows.append(self.arena, active);
+            try self.rows_index.put(active.name, row_position);
         }
     }
 
     fn validateRemote(self: *Engine) !void {
         if (self.remote.len > max_files) return error.TooManyFiles;
         var active: std.ArrayList(FileInfo) = .empty;
+        try self.remote_index.ensureTotalCapacity(@intCast(self.remote.len));
         for (self.remote) |input| {
             if (input.deleted) {
                 var residual = input;
@@ -135,10 +145,9 @@ const Engine = struct {
             try scan.validate(file);
             try vectors.validate(file.version orelse Vector{});
             if (self.rules.matches(file.name)) continue;
-            for (active.items) |earlier| {
-                if (mem.eql(u8, earlier.name, file.name)) return error.DuplicateRemoteName;
-                if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
-            }
+            const remote_entry = try self.remote_index.getOrPut(file.name);
+            if (remote_entry.found_existing) return error.DuplicateRemoteName;
+            remote_entry.value_ptr.* = active.items.len;
             try active.append(self.arena, file);
         }
         self.remote = try active.toOwnedSlice(self.arena);
@@ -147,9 +156,14 @@ const Engine = struct {
     fn scanLocal(self: *Engine) !void {
         const observed = try scan.snapshotFiltered(self.arena, self.io, self.share, &self.rules);
         if (observed.len > max_files) return error.TooManyFiles;
-        try validateCaseDistinct(self.rows.items, observed, self.remote);
+        try tree_plan.validateAliases(self.arena, self.rows.items, observed, self.remote);
+        var observed_index = try indexRows(self.arena, observed);
+        defer observed_index.deinit();
         for (self.rows.items) |*old| {
-            const current = findConst(observed, old.name);
+            const current = if (observed_index.get(old.name)) |position|
+                observed[position]
+            else
+                null;
             const changed = try self.localChange(old.*, current);
             if (changed) |file| {
                 try self.local_changes.append(self.arena, file);
@@ -158,7 +172,7 @@ const Engine = struct {
         }
         for (observed) |file| {
             try scan.validate(file);
-            if (find(self.rows.items, file.name) != null) continue;
+            if (self.rows_index.contains(file.name)) continue;
             if (self.rows.items.len + self.ignored_count >= max_files) {
                 return error.TooManyFiles;
             }
@@ -169,7 +183,9 @@ const Engine = struct {
             added.local_flags = 0;
             added.version_hash = "";
             try self.local_changes.append(self.arena, added);
+            const row_position = self.rows.items.len;
             try self.rows.append(self.arena, added);
+            try self.rows_index.put(added.name, row_position);
         }
     }
 
@@ -215,7 +231,7 @@ const Engine = struct {
     fn plan(self: *Engine) !void {
         self.actions = try self.arena.alloc(vectors.Action, self.remote.len);
         for (self.remote, self.actions) |remote, *action| {
-            const local = find(self.rows.items, remote.name);
+            const local = self.localNamed(remote.name);
             if (local) |file| {
                 action.* = try vectors.decide(file.*, remote);
             } else {
@@ -228,17 +244,37 @@ const Engine = struct {
     fn preflight(self: *Engine) !void {
         var simulated: std.ArrayList(FileInfo) = .empty;
         try simulated.appendSlice(self.arena, self.rows.items);
+        var simulated_index = try indexRows(self.arena, simulated.items);
+        defer simulated_index.deinit();
         self.conflict_selections = try self.arena.alloc(?ConflictSelection, self.remote.len);
         @memset(self.conflict_selections, null);
         for (self.remote, self.actions, 0..) |remote, action, index| {
             switch (action) {
                 .keep, .merge_local => {},
-                .take, .merge_remote => try upsertSimulation(&simulated, self.arena, remote),
-                .conflict_local => try self.simulateConflict(index, &simulated, remote, remote),
+                .take, .merge_remote => try upsertSimulation(
+                    self.arena,
+                    &simulated,
+                    &simulated_index,
+                    remote,
+                ),
+                .conflict_local => try self.simulateConflict(
+                    index,
+                    &simulated,
+                    &simulated_index,
+                    remote,
+                    remote,
+                ),
                 .conflict_remote => {
-                    const local = find(simulated.items, remote.name) orelse unreachable;
-                    try self.simulateConflict(index, &simulated, remote, local.*);
-                    try upsertSimulation(&simulated, self.arena, remote);
+                    const local_position = simulated_index.get(remote.name) orelse unreachable;
+                    const local = simulated.items[local_position];
+                    try self.simulateConflict(
+                        index,
+                        &simulated,
+                        &simulated_index,
+                        remote,
+                        local,
+                    );
+                    try upsertSimulation(self.arena, &simulated, &simulated_index, remote);
                 },
             }
         }
@@ -257,6 +293,7 @@ const Engine = struct {
         self: *Engine,
         index: usize,
         simulated: *std.ArrayList(FileInfo),
+        simulated_index: *NameIndex,
         remote: FileInfo,
         loser: FileInfo,
     ) !void {
@@ -265,7 +302,7 @@ const Engine = struct {
         if (selection.disposition == .bind) return;
         var copy = loser;
         copy.name = selection.name;
-        try upsertSimulation(simulated, self.arena, copy);
+        try upsertSimulation(self.arena, simulated, simulated_index, copy);
     }
 
     fn persistLocalChanges(self: *Engine) !void {
@@ -293,7 +330,7 @@ const Engine = struct {
     }
 
     fn mergeLocal(self: *Engine, remote: FileInfo) !void {
-        const local = find(self.rows.items, remote.name) orelse unreachable;
+        const local = self.localNamed(remote.name) orelse unreachable;
         const merged = try self.mergedVersion(local.*, remote);
         var final = local.*;
         final.version = merged;
@@ -302,15 +339,15 @@ const Engine = struct {
     }
 
     fn mergeRemote(self: *Engine, remote: FileInfo) !void {
-        const local = find(self.rows.items, remote.name) orelse unreachable;
+        const local = self.localNamed(remote.name) orelse unreachable;
         const merged = try self.mergedVersion(local.*, remote);
         try self.applyRemote(remote, merged);
     }
 
     fn conflictLocal(self: *Engine, remote: FileInfo, selection: ConflictSelection) !void {
-        const local = find(self.rows.items, remote.name) orelse unreachable;
+        const local = self.localNamed(remote.name) orelse unreachable;
         try self.preserveConflict(local.*, remote, .conflict_local, selection);
-        const current = find(self.rows.items, remote.name) orelse unreachable;
+        const current = self.localNamed(remote.name) orelse unreachable;
         const merged = try self.mergedVersion(current.*, remote);
         var final = current.*;
         final.version = merged;
@@ -319,7 +356,7 @@ const Engine = struct {
     }
 
     fn conflictRemote(self: *Engine, remote: FileInfo, selection: ConflictSelection) !void {
-        const local = (find(self.rows.items, remote.name) orelse unreachable).*;
+        const local = (self.localNamed(remote.name) orelse unreachable).*;
         try self.preserveConflict(local, remote, .conflict_remote, selection);
         const merged = try vectors.merge(
             self.arena,
@@ -338,7 +375,7 @@ const Engine = struct {
     }
 
     fn applyRemote(self: *Engine, remote: FileInfo, version: Vector) !void {
-        const local = find(self.rows.items, remote.name);
+        const local = self.localNamed(remote.name);
         var final = canonicalRemote(remote);
         final.version = version;
         final.sequence = try self.nextSequence();
@@ -456,7 +493,7 @@ const Engine = struct {
     ) !void {
         if (selection.disposition == .bind) return;
         const loser = if (action == .conflict_local) remote else local;
-        const existing = find(self.rows.items, selection.name);
+        const existing = self.localNamed(selection.name);
         return self.createConflict(local, loser, existing, selection.name);
     }
 
@@ -515,8 +552,14 @@ const Engine = struct {
         return scan.same(remote, loser);
     }
 
+    fn localNamed(self: *Engine, name: []const u8) ?*FileInfo {
+        const position = self.rows_index.get(name) orelse return null;
+        return &self.rows.items[position];
+    }
+
     fn remoteNamed(self: *Engine, name: []const u8) ?FileInfo {
-        return findConst(self.remote, name);
+        const position = self.remote_index.get(name) orelse return null;
+        return self.remote[position];
     }
 
     fn saveMetadata(self: *Engine, final: FileInfo) !void {
@@ -527,14 +570,16 @@ const Engine = struct {
     }
 
     fn replaceRow(self: *Engine, final: FileInfo) !void {
-        if (find(self.rows.items, final.name)) |file| {
-            file.* = final;
+        if (self.rows_index.get(final.name)) |position| {
+            self.rows.items[position] = final;
             return;
         }
         if (self.rows.items.len + self.ignored_count >= max_files) {
             return error.TooManyFiles;
         }
+        const row_position = self.rows.items.len;
         try self.rows.append(self.arena, final);
+        try self.rows_index.put(final.name, row_position);
     }
 
     fn nextSequence(self: *Engine) !i64 {
@@ -619,12 +664,16 @@ pub fn reconcile(
         .now = 0,
         .last_sequence = 0,
         .rows = .empty,
+        .rows_index = .init(arena),
         .local_changes = .empty,
         .remote = remote,
+        .remote_index = .init(arena),
         .actions = &.{},
         .apply_order = &.{},
         .conflict_selections = &.{},
     };
+    defer engine.rows_index.deinit();
+    defer engine.remote_index.deinit();
     try engine.recover();
     try engine.load();
     try engine.validateRemote();
@@ -707,33 +756,16 @@ fn find(rows: []FileInfo, name: []const u8) ?*FileInfo {
     return null;
 }
 
-fn validateCaseDistinct(
-    saved: []const FileInfo,
-    observed: []const FileInfo,
-    remote: []const FileInfo,
-) !void {
-    for (saved, 0..) |file, index| {
-        for (saved[0..index]) |earlier| {
-            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
-        }
+fn indexRows(arena: Allocator, rows: []const FileInfo) !NameIndex {
+    var index: NameIndex = .init(arena);
+    errdefer index.deinit();
+    try index.ensureTotalCapacity(@intCast(rows.len));
+    for (rows, 0..) |file, position| {
+        const entry = try index.getOrPut(file.name);
+        if (entry.found_existing) return error.DuplicateName;
+        entry.value_ptr.* = position;
     }
-    for (observed, 0..) |file, index| {
-        try checkCaseAliases(saved, file.name);
-        for (observed[0..index]) |earlier| {
-            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
-        }
-    }
-    for (remote, 0..) |file, index| {
-        try checkCaseAliases(saved, file.name);
-        try checkCaseAliases(observed, file.name);
-        for (remote[0..index]) |earlier| {
-            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
-        }
-    }
-}
-
-fn checkCaseAliases(rows: []const FileInfo, name: []const u8) !void {
-    if (hasCaseAlias(rows, name)) return error.CaseCollision;
+    return index;
 }
 
 fn hasCaseAlias(rows: []const FileInfo, name: []const u8) bool {
@@ -745,16 +777,19 @@ fn hasCaseAlias(rows: []const FileInfo, name: []const u8) bool {
 }
 
 fn upsertSimulation(
-    rows: *std.ArrayList(FileInfo),
     arena: Allocator,
+    rows: *std.ArrayList(FileInfo),
+    index: *NameIndex,
     final: FileInfo,
 ) !void {
-    if (find(rows.items, final.name)) |file| {
-        file.* = final;
+    if (index.get(final.name)) |position| {
+        rows.items[position] = final;
         return;
     }
     if (rows.items.len >= max_files) return error.TooManyFiles;
+    const row_position = rows.items.len;
     try rows.append(arena, final);
+    try index.put(final.name, row_position);
 }
 
 fn validateLiveBudget(rows: []const FileInfo) !void {
@@ -1170,21 +1205,26 @@ test "case aliases are rejected before a local edit is persisted" {
 }
 
 test "case checks cover remote rows and generated conflict names" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     const saved = [_]FileInfo{.{ .name = "Foo", .deleted = true }};
     const observed = [_]FileInfo{.{ .name = "foo" }};
     try testing.expectError(
         error.CaseCollision,
-        validateCaseDistinct(&saved, &observed, &.{}),
+        tree_plan.validateAliases(allocator, &saved, &observed, &.{}),
     );
     try testing.expectError(
         error.CaseCollision,
-        validateCaseDistinct(&saved, &.{}, &.{.{ .name = "FOO" }}),
+        tree_plan.validateAliases(allocator, &saved, &.{}, &.{.{ .name = "FOO" }}),
     );
-    try validateCaseDistinct(&saved, &.{.{ .name = "Foo" }}, &.{.{ .name = "Foo" }});
+    try tree_plan.validateAliases(
+        allocator,
+        &saved,
+        &.{.{ .name = "Foo" }},
+        &.{.{ .name = "Foo" }},
+    );
 
-    var arena: ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
     const loser: FileInfo = .{ .modified_s = 100, .modified_by = 42 };
     const generated = try conflictName(allocator, "shared.txt", loser, 0);
     const alias = try allocator.dupe(u8, generated);
@@ -1230,6 +1270,35 @@ test "an unseen remote tombstone gives a later local create causality" {
     try testing.expect(!second[0].deleted);
     try testing.expectEqual(@as(?u64, 7), testCounter(second[0], peer_short));
     try testing.expect(testCounter(second[0], local_short) != null);
+}
+
+test "the bounded tree accepts a full remote tombstone index" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const remote = try allocator.alloc(FileInfo, max_files);
+    for (remote, 0..) |*file, index| {
+        file.* = .{
+            .name = try allocator.print("gone-{d}", .{index}),
+            .deleted = true,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+        };
+    }
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, remote);
+    try testing.expectEqual(@as(usize, max_files), rows.len);
+    for (rows) |row| {
+        try testing.expect(row.deleted);
+        try testing.expectEqual(@as(?u64, 1), testCounter(row, test_peer_short));
+    }
+    try testing.expectEqual(@as(usize, max_files), (try history.load()).len);
 }
 
 test "an identical deterministic conflict copy is bound without another transfer" {
@@ -1294,8 +1363,10 @@ test "simulation bounds combined tombstones and final live bytes" {
             .deleted = true,
         });
     }
-    try upsertSimulation(&rows, allocator, rows.items[0]);
-    try testing.expectError(error.TooManyFiles, upsertSimulation(&rows, allocator, .{
+    var index = try indexRows(allocator, rows.items);
+    defer index.deinit();
+    for (rows.items) |row| try upsertSimulation(allocator, &rows, &index, row);
+    try testing.expectError(error.TooManyFiles, upsertSimulation(allocator, &rows, &index, .{
         .name = "one-too-many",
         .deleted = true,
     }));

@@ -21,13 +21,13 @@ const FileInfo = bep.messages.FileInfo;
 const pb = @import("protobuf");
 const testingx = @import("testingx");
 
+const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");
 const scan = @import("scan.zig");
 const wire = @import("wire.zig");
 
 const max_block_size: i32 = 128 * 1024;
-const max_file_count = 256;
 const max_messages_per_block: u32 = 1024;
 const pause_poll_count: u32 = 300;
 const pause_poll_ns = 100 * time.ns_per_ms;
@@ -112,7 +112,7 @@ pub const Channel = struct {
     ) !void {
         // A bounded stack buffer avoids retaining a response in the round arena.
         _ = gpa;
-        if (files.len > max_file_count) return error.TooManyFiles;
+        if (files.len > max_files) return error.TooManyFiles;
         if (!mem.eql(u8, request.folder, self.folder)) return error.FolderMismatch;
         try scan.validateName(request.name);
         const file = findFile(files, request.name) orelse return error.UnlistedFile;
@@ -652,6 +652,44 @@ test "serve returns only the requested advertised block" {
     try testing.expectEqual(@as(i32, 42), response.id);
     try testing.expectEqualStrings("abc", response.data);
     try testing.expectEqual(@as(u64, 3), channel.stats.served);
+}
+
+test "serve accepts 4096 advertised paths and rejects 4097" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try writeTestFile(share.dir, "payload", "abc");
+    const block_rows = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const file_count = max_files;
+    const files = try testing.allocator.alloc(FileInfo, file_count + 1);
+    defer testing.allocator.free(files);
+    files[0] = .{
+        .name = "payload",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &block_rows,
+    };
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: Channel = .init(&reader, &sent.writer, "interop");
+    const request: bep.Request = .{
+        .id = 42,
+        .folder = "interop",
+        .name = "payload",
+        .offset = 0,
+        .size = 3,
+        .hash = abc_hash,
+    };
+
+    try channel.serve(testing.allocator, testing.io, share.dir, files[0..file_count], request);
+    try testing.expect(sent.written().len != 0);
+    try testing.expectError(error.TooManyFiles, channel.serve(
+        testing.allocator,
+        testing.io,
+        share.dir,
+        files,
+        request,
+    ));
 }
 
 test "serve rejects wrong folder, path, offset, size, and hash without a response" {

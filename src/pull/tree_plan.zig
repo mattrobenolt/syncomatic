@@ -16,13 +16,12 @@ const testing = std.testing;
 
 const bep = @import("bep");
 const FileInfo = bep.messages.FileInfo;
+const directory_type = bep.messages.FileInfoType.FILE_INFO_TYPE_DIRECTORY;
 const testingx = @import("testingx");
 
+const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 const scan = @import("scan.zig");
-
-const max_tracked_paths = 256;
-const directory_type = bep.messages.FileInfoType.FILE_INFO_TYPE_DIRECTORY;
 
 const Phase = enum(u8) {
     remove,
@@ -90,7 +89,7 @@ pub fn order(
 }
 
 fn indexRows(arena: Allocator, rows: []const FileInfo) !StringHashMap(usize) {
-    if (rows.len > max_tracked_paths) return error.TooManyFiles;
+    if (rows.len > max_files) return error.TooManyFiles;
     var index: StringHashMap(usize) = .init(arena);
     errdefer index.deinit();
     try index.ensureTotalCapacity(@intCast(rows.len));
@@ -103,39 +102,58 @@ fn indexRows(arena: Allocator, rows: []const FileInfo) !StringHashMap(usize) {
     return index;
 }
 
-fn validateAliases(
+/// Reject folded leaf and ancestor aliases across all three bounded inputs.
+/// Exact names shared by local, remote, and final rows remain valid.
+pub fn validateAliases(
     arena: Allocator,
     local: []const FileInfo,
     remote: []const FileInfo,
     final: []const FileInfo,
 ) !void {
-    const total = local.len + remote.len + final.len;
-    const all = try arena.alloc(FileInfo, total);
-    @memcpy(all[0..local.len], local);
-    @memcpy(all[local.len..][0..remote.len], remote);
-    @memcpy(all[local.len + remote.len ..], final);
+    if (local.len > max_files) return error.TooManyFiles;
+    if (remote.len > max_files) return error.TooManyFiles;
+    if (final.len > max_files) return error.TooManyFiles;
 
-    // The three bounded inputs contain at most 768 rows. Pairwise comparison
-    // avoids inventing a lossy case-folded key solely for hash lookup.
-    for (all, 0..) |left, left_index| {
-        for (all[left_index + 1 ..]) |right| {
-            if (hasComponentAlias(left.name, right.name)) return error.CaseCollision;
-        }
-    }
+    var aliases: StringHashMap([]const u8) = .init(arena);
+    defer aliases.deinit();
+    try aliases.ensureTotalCapacity(@intCast(local.len + remote.len + final.len));
+    try addAliasRows(arena, &aliases, local);
+    try addAliasRows(arena, &aliases, remote);
+    try addAliasRows(arena, &aliases, final);
 }
 
-fn hasComponentAlias(left: []const u8, right: []const u8) bool {
-    if (mem.eql(u8, left, right)) return false;
-    var left_parts = mem.splitScalar(u8, left, '/');
-    var right_parts = mem.splitScalar(u8, right, '/');
-    while (left_parts.next()) |left_part| {
-        const right_part = right_parts.next() orelse return false;
-        if (mem.eql(u8, left_part, right_part)) continue;
-        // Once exact parents diverge, the paths occupy different subtrees.
-        // A fold-only difference at any earlier component is an alias.
-        return paths.eqlFold(left_part, right_part);
+fn addAliasRows(
+    arena: Allocator,
+    aliases: *StringHashMap([]const u8),
+    rows: []const FileInfo,
+) !void {
+    for (rows) |file| {
+        const folded = try paths.foldKey(arena, file.name);
+        var name_offset: usize = 0;
+        var folded_offset: usize = 0;
+        while (true) {
+            const name_end = mem.findScalarPos(u8, file.name, name_offset, '/') orelse
+                file.name.len;
+            const folded_end = mem.findScalarPos(u8, folded, folded_offset, '/') orelse
+                folded.len;
+            const exact_prefix = file.name[0..name_end];
+            const entry = try aliases.getOrPut(folded[0..folded_end]);
+            if (entry.found_existing) {
+                if (!mem.eql(u8, entry.value_ptr.*, exact_prefix)) {
+                    return error.CaseCollision;
+                }
+            } else {
+                entry.value_ptr.* = exact_prefix;
+            }
+            if (name_end == file.name.len) {
+                assert(folded_end == folded.len);
+                break;
+            }
+            assert(folded_end < folded.len);
+            name_offset = name_end + 1;
+            folded_offset = folded_end + 1;
+        }
     }
-    return false;
 }
 
 fn validateFinalTopology(final: []const FileInfo, index: *const StringHashMap(usize)) !void {
@@ -225,6 +243,55 @@ fn expectOrderNames(
         try testing.expect(remote_index < remote.len);
         try testing.expectEqualStrings(name, remote[remote_index].name);
     }
+}
+
+fn hasComponentAliasOracle(left: []const u8, right: []const u8) bool {
+    if (mem.eql(u8, left, right)) return false;
+    var left_parts = mem.splitScalar(u8, left, '/');
+    var right_parts = mem.splitScalar(u8, right, '/');
+    while (left_parts.next()) |left_part| {
+        const right_part = right_parts.next() orelse return false;
+        if (mem.eql(u8, left_part, right_part)) continue;
+        return paths.eqlFold(left_part, right_part);
+    }
+    return false;
+}
+
+const AliasPairCheck = struct {
+    fn run(_: void, gen: *testingx.Gen) !void {
+        const names = [_][]const u8{
+            "alpha",
+            "ALPHA",
+            "dir",
+            "dir/file",
+            "Dir/other",
+            "dir/file/child",
+            "a/Foo",
+            "a/foo",
+            "b/foo",
+            "Stra\u{00df}e",
+            "STRASSE",
+            "parent/\u{0390}",
+        };
+        const left = names[gen.index(names.len)];
+        const right = names[gen.index(names.len)];
+        const file = bep.messages.FileInfoType.FILE_INFO_TYPE_FILE;
+        const rows = [_]FileInfo{ row(left, file), row(right, file) };
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        if (hasComponentAliasOracle(left, right)) {
+            try testing.expectError(
+                error.CaseCollision,
+                validateAliases(arena.allocator(), &.{}, &.{}, &rows),
+            );
+        } else {
+            try validateAliases(arena.allocator(), &.{}, &.{}, &rows);
+        }
+    }
+};
+
+test "tree plan: folded prefix keys match the pairwise alias oracle" {
+    try testingx.check({}, AliasPairCheck.run, .{ .runs = 500 });
 }
 
 test "tree plan: empty inputs return an empty permutation" {
@@ -510,7 +577,7 @@ test "tree plan: equal folded components in unrelated subtrees are not aliases" 
     try testing.expectEqual(@as(usize, final.len), result.len);
 }
 
-test "tree plan: duplicate names missing final rows and excessive tracked paths fail" {
+test "tree plan: duplicate names and missing final rows fail" {
     var arena: ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -520,12 +587,30 @@ test "tree plan: duplicate names missing final rows and excessive tracked paths 
 
     const remote = [_]FileInfo{row("missing", file)};
     try testing.expectError(error.MissingFinalRow, order(allocator, &.{}, &remote, &.{}));
+}
 
-    var excessive: [max_tracked_paths + 1]FileInfo = undefined;
-    for (&excessive, 0..) |*entry, index| {
+test "tree plan: the tracked path bound includes tombstones without large stack arrays" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const file = bep.messages.FileInfoType.FILE_INFO_TYPE_FILE;
+    const rows = try allocator.alloc(FileInfo, max_files + 1);
+    for (rows, 0..) |*entry, index| {
         entry.* = deleted(try allocator.print("p{d}", .{index}), file);
     }
-    try testing.expectError(error.TooManyFiles, order(allocator, &.{}, &.{}, &excessive));
+
+    const at_max = rows[0..max_files];
+    const ordered = try order(allocator, &.{}, at_max, at_max);
+    try testing.expectEqual(@as(usize, max_files), ordered.len);
+    try testing.expectError(error.TooManyFiles, order(allocator, &.{}, &.{}, rows));
+    try testing.expectError(error.TooManyFiles, validateAliases(allocator, &.{}, &.{}, rows));
+
+    rows[max_files - 2].name = "Foo/child";
+    rows[max_files - 1].name = "foo/other";
+    try testing.expectError(
+        error.CaseCollision,
+        validateAliases(allocator, &.{}, &.{}, at_max),
+    );
 }
 
 test "tree plan: a local winner with a remote conflict copy stays in the leaf phase" {

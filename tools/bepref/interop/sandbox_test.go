@@ -214,18 +214,30 @@ func sandboxSetIgnorePerms(t *testing.T, home string, ignore bool) {
 }
 
 func (s *sandbox) round(t *testing.T) stats {
-	return s.roundWithSetup(t, nil)
+	return s.roundWithSetupLimit(t, nil, sandboxRoundLimit)
+}
+
+func (s *sandbox) roundWithLimit(t *testing.T, limit time.Duration) stats {
+	return s.roundWithSetupLimit(t, nil, limit)
 }
 
 // roundWithSetup starts stock before running setup, then starts the client.
 // It is used for REST changes that must be visible before the sync round.
 func (s *sandbox) roundWithSetup(t *testing.T, setup func(context.Context, *testing.T)) stats {
+	return s.roundWithSetupLimit(t, setup, sandboxRoundLimit)
+}
+
+func (s *sandbox) roundWithSetupLimit(
+	t *testing.T,
+	setup func(context.Context, *testing.T),
+	limit time.Duration,
+) stats {
 	t.Helper()
 	s.requireStopped(t)
 	s.operation++
 	s.startStock(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), sandboxRoundLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	defer s.cleanup(t)
 	if setup != nil {

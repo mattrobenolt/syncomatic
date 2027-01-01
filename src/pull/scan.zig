@@ -13,6 +13,7 @@ const Io = std.Io;
 const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const StringHashMap = std.StringHashMap;
 const testing = std.testing;
 const time = std.time;
 
@@ -23,13 +24,13 @@ const FileInfoType = bep.messages.FileInfoType;
 const testingx = @import("testingx");
 
 const ignore = @import("ignore.zig");
+const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 
 const marker_name = ".stfolder";
 const block_size: i32 = 128 * 1024;
 const max_file_size: u64 = 8 * 1024 * 1024;
 const max_tree_size: u64 = 32 * 1024 * 1024;
-const max_files: u32 = 256;
 const max_blocks: u32 = 64;
 const max_depth: u32 = 16;
 const max_path_length = 1024;
@@ -157,6 +158,9 @@ fn scanTree(
     rules: *const ignore.Rules,
 ) ![]FileInfo {
     var files: ArrayList(FileInfo) = .empty;
+    var folded_names: StringHashMap(void) = .init(arena);
+    defer folded_names.deinit();
+    try folded_names.ensureTotalCapacity(max_files);
     var total_size: u64 = 0;
     var frames: [max_depth + 1]Frame = undefined;
     frames[0] = .init(dir, "", 0);
@@ -177,8 +181,8 @@ fn scanTree(
         if (isInternalPath(name)) continue;
         try validateName(name);
         if (rules.matches(name)) continue;
-        try validateDistinctName(files.items, name);
         if (files.items.len == max_files) return error.TooManyFiles;
+        try validateDistinctName(arena, &folded_names, name);
 
         // An iterated name that vanishes is an incomplete scan, not a deletion.
         const file = (try observeEntry(arena, io, frames[frame_index].dir, entry.name, name)) orelse
@@ -273,10 +277,14 @@ fn validateReservedAliases(name: []const u8) !void {
     }
 }
 
-fn validateDistinctName(files: []const FileInfo, name: []const u8) !void {
-    for (files) |file| {
-        if (paths.eqlFold(file.name, name)) return error.CaseCollision;
-    }
+fn validateDistinctName(
+    arena: Allocator,
+    folded_names: *StringHashMap(void),
+    name: []const u8,
+) !void {
+    const folded = try paths.foldKey(arena, name);
+    const entry = try folded_names.getOrPut(folded);
+    if (entry.found_existing) return error.CaseCollision;
 }
 
 fn observeEntry(

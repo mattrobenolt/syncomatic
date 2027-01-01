@@ -13,12 +13,12 @@ const testing = std.testing;
 const bep = @import("bep");
 const FileInfo = bep.messages.FileInfo;
 
+const max_files = @import("limits.zig").max_files;
 const paths = @import("paths.zig");
 const scan = @import("scan.zig");
 
 const incoming_name = "incoming";
 const removed_name = "removed";
-const max_tracked_paths = 256;
 const max_path_length = 1024;
 
 /// Create the private sentinel for a live directory or safe relative symlink.
@@ -98,8 +98,8 @@ pub fn preflightRemove(
     local: []const FileInfo,
     final: []const FileInfo,
 ) !void {
-    if (local.len > max_tracked_paths) return error.TooManyFiles;
-    if (final.len > max_tracked_paths) return error.TooManyFiles;
+    if (local.len > max_files) return error.TooManyFiles;
+    if (final.len > max_files) return error.TooManyFiles;
 
     for (local) |directory| {
         if (directory.deleted) continue;
@@ -481,6 +481,25 @@ test "install and remove reject a parent symlink to outside" {
     );
     try expectContents(tree.outside, "existing", "safe");
     try expectAbsent(tree.state, removed_name);
+}
+
+test "preflight removal accepts 4096 tracked paths and rejects 4097" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    const file_count = max_files;
+    const rows = try testing.allocator.alloc(FileInfo, file_count + 1);
+    defer testing.allocator.free(rows);
+    @memset(rows, .{});
+
+    try preflightRemove(testing.io, tree.share, rows[0..file_count], rows[0..file_count]);
+    try testing.expectError(
+        error.TooManyFiles,
+        preflightRemove(testing.io, tree.share, rows, &.{}),
+    );
+    try testing.expectError(
+        error.TooManyFiles,
+        preflightRemove(testing.io, tree.share, &.{}, rows),
+    );
 }
 
 test "preflight removal accepts tracked deletions and checks nested directories" {
