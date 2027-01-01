@@ -39,7 +39,7 @@ Lean sources live in `proofs/` and build with the Nix-pinned `lean4`/`lake`; do 
 
 - `just run --help` runs the CLI.
 - `just test` runs the Zig unit tests with `testingx`, including the pull client tests. `zig build pull-test` runs only the pull client tests. `just test-go` runs the Go tests in `tools/bepref`. The interop tests skip unless `SYNCOMATIC_PULL` is set.
-- `zig build pull` builds `zig-out/bin/syncomatic-pull`. `just interop` builds it and runs the disposable stock Syncthing v2.2.0 and Go TLS peer interop tests, including the sandbox sync rounds. Stock `syncthing` must be on `PATH`. `SYNCOMATIC_SEED` overrides the seeded sandbox sync test seed.
+- `zig build pull` builds `zig-out/bin/syncomatic-pull`. `just interop` builds it and runs the disposable stock Syncthing v2.2.0 and Go TLS peer interop tests, including the sandbox sync rounds and nested `TestTree` tests. Stock `syncthing` must be on `PATH`. `SYNCOMATIC_SEED` overrides the seeded sandbox sync test seed.
 - `just lean-build` builds the Lean model in `proofs/`; `just lean-lint` checks Lean formatting and Lake's builtin linter there.
 - `just fmt` formats Zig, Go and Lean sources.
 - `just lint` checks Zig style and formatting, then runs `gofmt` and `go vet` on `tools/bepref`, and checks Lean formatting and lints.
@@ -54,4 +54,4 @@ Check baskingspot libraries before you write a new primitive. Use `cli.Args` for
 
 ## Test isolation
 
-Use disposable folders and fresh identities for interop tests. Never point a test at a live share or reuse a production device key. Keep credentials and private file paths out of fixtures and notes. The pull proof uses loopback `127.0.0.1`, disposable `syncthing generate` identities and a disposable folder without a persistent database. The sandbox modes use disposable absolute share and state directories, loopback `127.0.0.1` and a `.stfolder` marker in the share. `STATE_DIR` must be private and initially empty. Shares, state and identities persist between rounds while processes restart. Do not edit share files during a round.
+Use disposable folders and fresh identities for interop tests. Never point a test at a live share or reuse a production device key. Keep credentials and private file paths out of fixtures and notes. The pull proof uses loopback `127.0.0.1`, disposable `syncthing generate` identities and a disposable folder without a persistent database. The sandbox modes use disposable absolute share and state directories, loopback `127.0.0.1` and a `.stfolder` marker in the share. `STATE_DIR` must be private and initially empty. Shares, state and identities persist between rounds while processes restart. Do not edit share files during a round. Tree tests disable stock `ignorePerms` and keep ignored payloads local. No macOS sandbox runtime has run.

@@ -13,6 +13,11 @@
             .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
             .hash = "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7",
         },
+        // Unicode NFC normalization and case folding for portable relative paths.
+        .text = .{
+            .url = "git+https://github.com/baskingspot/text#22dec06c9f91ad8737b00c9b3e828a4ab916083a",
+            .hash = "text-0.1.0-Aw0lufGrFABVkGFftesfO2G8TMTyy94DDS2KVYoS0W0y",
+        },
         .cli = .{
             .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
             .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",

@@ -4,7 +4,7 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
-Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof against stock Syncthing v2.2.0 on Linux over loopback TCP. The same client has experimental `--sync` and `--listen` modes for one bounded two-way round in a disposable sandbox. It is not a daemon.
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof against stock Syncthing v2.2.0 on Linux over loopback TCP. The same client has experimental `--sync` and `--listen` modes for one bounded nested two-way round in a disposable sandbox. It is not a daemon.
 
 ## Gaps in baskingspot
 
@@ -74,15 +74,30 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
 
 ### Sandbox sync mode
 
-On Linux, `syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` dials a fixed loopback port. As an alternative, `syncomatic-pull --listen ...` accepts one connection on fixed loopback. Both run one bounded two-way round against a stock Syncthing peer. This is a mode on the existing pull client, not a daemon. macOS sandbox coverage is TODO.
+On Linux, `syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` dials a fixed loopback port. `--listen ...` accepts one connection there instead. Both run one bounded nested two-way round with stock Syncthing over `127.0.0.1` TLS using a pinned leaf and `bep/1.0` ALPN. This is a pull-client mode, not a daemon. macOS sandbox coverage is TODO.
 
-Share and state directories must already exist, be absolute, share a filesystem and not overlap. `STATE_DIR` must be private and initially empty. Use disposable directories, fresh `syncthing generate` identities and a `.stfolder` marker in the share. Never use a live share or production key. Do not edit share files during a round. Fresh identities are created once per sandbox. Shares, state and identities persist between rounds. Stock and client processes restart each round.
+Share and state directories must exist, be absolute, share a filesystem and not overlap. `STATE_DIR` must be private and initially empty. Use disposable directories, fresh `syncthing generate` identities and a `.stfolder` directory in the share. Never use a live share or production key. Do not edit share files during a round. Shares, state and identities persist between rounds while processes restart. Tests cover process crashes, not power loss.
 
-The prototype syncs flat printable ASCII regular files by name and content only. Symlinks, directories, non-ASCII names and metadata are outside this scope. Limits are 8 MiB per file, 32 MiB of live bytes and 256 names including tombstones. Each session uses a fresh local index ID and no peer cursor. It receives the peer's full index and announces its complete local index, so reconnect does not resume from a cursor.
+Scope and limits:
+- Regular files, directories and relative symlinks with NFC names and `0o777` mode bits on files and directories. No ownership, xattrs, ACLs, restored times or encryption.
+- 8 MiB per file, 128 KiB blocks, 64 blocks, 32 MiB live bytes and 256 tracked names including tombstones and ignored history.
+- Paths up to 1024 bytes, 16 components of 255 bytes. Symlink targets relative, NFC, up to 1024 bytes, 16 components of 255 bytes and without `..`.
+- Root `.stignore` is a non-symlink regular file of up to 64 KiB, 256 rules, 1024-byte patterns, 16 components and 255 bytes per component. Missing means empty. Invalid rules fail.
+- Ignore syntax: blank lines, `//` comments, literal UTF-8, leading `/`, `*`/`?` in components, trailing `/` or `/**` for descendants only. Case-sensitive with Unicode trim and NFC. Ordinary matches ignore descendants, unrooted rules match any component. Includes, negation, options, escapes, classes, alternatives and other globstars are rejected.
 
-`STATE_DIR` stores local rows in device slot 0 and one pending intent in slot 2. Full records live in immutable SHA-256-named objects. This is not a general multi-device schema and old objects are never collected. Rename evidence is implemented. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. Tests cover process crashes, not power loss.
+Assumptions and failures:
+- Paths are NFC UTF-8, without controls, backslashes, traversal, absolute or reserved names or case aliases. Unsupported entries fail.
+- Wire permissions are masked to `0o777`, not rejected. Invalid stock rows are skipped after name and version checks. Empty-version tombstones mean unknown.
+- Fail closed on missing/non-directory `.stfolder`, oversized trees/files/blocks/names, unsafe directory modes or symlink metadata, bad block maps, live type replacement, missing/non-directory parents and concurrent live type changes.
+- Operations never follow symlinks or escape the share. Preflight rejects non-empty directory removal.
 
-The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just interop` does. `just check` leaves it unset, so the Go interop tests skip there. The harness starts stock Syncthing in send-receive mode with rescan and watcher disabled. Convergence rounds require equal names and content, then wait for stock to report idle over loopback REST. The client prints `ready requested=... reused=... served=...` after sending its final index. It keeps serving block requests until the harness terminates it. Crash tests use debug-only pause markers in `STATE_DIR`. `SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations`.
+`STATE_DIR` stores local rows in device slot 0 and one pending intent in slot 2 with immutable SHA-256 objects and no garbage collection. Each session uses a fresh local index ID and no peer cursor. It receives the peer's full index and announces its complete local index.
+
+`Tree.lean` proves every prefix-closed plan cut, including a crash cut, preserves valid parents under any parent relation when creation is parent-first, deletion child-first and endpoints are valid.
+
+Stock Syncthing v2.2.0 coverage on Linux covers nested NFC creates, modes after restart, symlink retarget/delete, nested rename/delete, same-parent conflicts, private ignored payloads and crash recovery. No macOS runtime.
+
+The sandbox interop tests run only when `SYNCOMATIC_PULL` is set, which `just interop` does. `just check` leaves it unset, so the Go interop tests skip there. The harness starts stock Syncthing in send-receive mode with rescan and watcher disabled. Convergence requires equal recursive trees including types, contents, symlink targets and low modes, then waits for stock to report idle over loopback REST. The client prints `ready requested=... reused=... served=...` after sending its final index. It keeps serving block requests until the harness terminates it. Crash tests use debug-only pause markers in `STATE_DIR`. `SYNCOMATIC_SEED` overrides the default seed `0x5eedc0de` for `TestSyncSeededOperations`.
 
 ### Decisions before implementation expands
 

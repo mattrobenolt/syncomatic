@@ -51,6 +51,10 @@ type sandbox struct {
 	apiKey     string
 	httpClient *http.Client
 
+	// compareDirectories is nil for the original flat-file sandbox tests. Tree
+	// tests install a recursive comparator without changing those tests' rules.
+	compareDirectories func(local, remote string) (string, error)
+
 	operation     int
 	daemon        *stockDaemon
 	stockCancel   context.CancelFunc
@@ -184,7 +188,38 @@ func sandboxWriteConfig(t *testing.T, home, shareDir, serverID, clientID, port, 
 	}
 }
 
+// sandboxSetIgnorePerms changes only the disposable stock folder's permission
+// policy. Tree tests opt in; the original sandbox remains ignorePerms=true.
+func sandboxSetIgnorePerms(t *testing.T, home string, ignore bool) {
+	t.Helper()
+	configPath := filepath.Join(home, "config.xml")
+	encoded, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read sandbox stock config: %v", err)
+	}
+	var config stockConfiguration
+	if err := xml.Unmarshal(encoded, &config); err != nil {
+		t.Fatalf("decode sandbox stock config: %v", err)
+	}
+	config.Folder.IgnorePerms = ignore
+	encoded, err = xml.MarshalIndent(config, "", "    ")
+	if err != nil {
+		t.Fatalf("encode sandbox stock config: %v", err)
+	}
+	encoded = append([]byte(xml.Header), encoded...)
+	encoded = append(encoded, '\n')
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatalf("write sandbox stock config: %v", err)
+	}
+}
+
 func (s *sandbox) round(t *testing.T) stats {
+	return s.roundWithSetup(t, nil)
+}
+
+// roundWithSetup starts stock before running setup, then starts the client.
+// It is used for REST changes that must be visible before the sync round.
+func (s *sandbox) roundWithSetup(t *testing.T, setup func(context.Context, *testing.T)) stats {
 	t.Helper()
 	s.requireStopped(t)
 	s.operation++
@@ -193,6 +228,9 @@ func (s *sandbox) round(t *testing.T) stats {
 	ctx, cancel := context.WithTimeout(context.Background(), sandboxRoundLimit)
 	defer cancel()
 	defer s.cleanup(t)
+	if setup != nil {
+		setup(ctx, t)
+	}
 	client := s.startClient(ctx, t)
 	result := s.waitReady(ctx, t, client)
 	s.waitEqual(ctx, t, client)
@@ -200,7 +238,7 @@ func (s *sandbox) round(t *testing.T) stats {
 
 	// After waiting for stock to become idle, confirm that settling did not
 	// change the on-disk result.
-	diff, err := sandboxDirectoryDiff(s.local, s.remote)
+	diff, err := s.directoryDiff()
 	if err != nil {
 		t.Fatalf("compare sandbox directories after stock became idle: %v", err)
 	}
@@ -418,6 +456,84 @@ func (s *sandbox) patchStockDeviceAddress(ctx context.Context, t *testing.T, por
 	_, _ = io.Copy(io.Discard, response.Body)
 }
 
+// setStockIgnores changes only the running disposable stock peer.
+func (s *sandbox) setStockIgnores(ctx context.Context, t *testing.T, lines []string) {
+	t.Helper()
+	payload, err := json.Marshal(struct {
+		Ignore []string `json:"ignore"`
+	}{Ignore: lines})
+	if err != nil {
+		t.Fatalf("encode stock ignores: %v", err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://"+s.guiAddress+"/rest/db/ignores?folder="+stockFolderID, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("create stock ignores request: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-API-Key", s.apiKey)
+	response, err := s.httpClient.Do(request)
+	if err != nil {
+		t.Fatalf("set stock ignores: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		t.Fatalf("set stock ignores: HTTP %s: %s", response.Status, bytes.TrimSpace(body))
+	}
+	var result struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatalf("decode stock ignores response: %v", err)
+	}
+	if result.Error != "" {
+		t.Fatalf("set stock ignores: %s", result.Error)
+	}
+}
+
+// waitStockFileInvalid waits for the scan scheduled by setStockIgnores.
+func (s *sandbox) waitStockFileInvalid(ctx context.Context, t *testing.T, name string, want bool) {
+	t.Helper()
+	ticker := time.NewTicker(sandboxPollInterval)
+	defer ticker.Stop()
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			"http://"+s.guiAddress+"/rest/db/file?folder="+stockFolderID+"&file="+name, nil)
+		if err != nil {
+			t.Fatalf("create stock file request: %v", err)
+		}
+		request.Header.Set("X-API-Key", s.apiKey)
+		response, err := s.httpClient.Do(request)
+		if err != nil {
+			t.Fatalf("query stock file ignore state: %v", err)
+		}
+		var result struct {
+			Local struct {
+				Invalid bool `json:"invalid"`
+			} `json:"local"`
+		}
+		decodeErr := json.NewDecoder(response.Body).Decode(&result)
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("query stock file ignore state: HTTP %s", response.Status)
+		}
+		if decodeErr != nil {
+			t.Fatalf("decode stock file ignore state: %v", decodeErr)
+		}
+		if result.Local.Invalid == want {
+			return
+		}
+		select {
+		case err := <-s.daemon.done:
+			t.Fatalf("stock exited while waiting for file ignore state: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("stock file %q invalid=%v, want %v: %v", name, result.Local.Invalid, want, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
 func parseSandboxReady(line string) (stats, error) {
 	var parsed stats
 	if _, err := fmt.Sscanf(line, "ready requested=%d reused=%d served=%d\n",
@@ -449,13 +565,20 @@ func (s *sandbox) waitReady(ctx context.Context, t *testing.T, client *sandboxCl
 	return stats{}
 }
 
+func (s *sandbox) directoryDiff() (string, error) {
+	if s.compareDirectories != nil {
+		return s.compareDirectories(s.local, s.remote)
+	}
+	return sandboxDirectoryDiff(s.local, s.remote)
+}
+
 func (s *sandbox) waitEqual(ctx context.Context, t *testing.T, client *sandboxClient) {
 	t.Helper()
 	ticker := time.NewTicker(sandboxPollInterval)
 	defer ticker.Stop()
 	lastDiff := "not compared"
 	for {
-		diff, err := sandboxDirectoryDiff(s.local, s.remote)
+		diff, err := s.directoryDiff()
 		switch {
 		case err == nil && diff == "":
 			return

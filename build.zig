@@ -104,6 +104,7 @@ fn addPull(
     const options = .{ .target = target, .optimize = optimize };
     const tls = b.dependency("tls", options);
     const compress = b.dependency("compress", options).module("compress");
+    const text = b.dependency("text", options).module("text");
     const pull = b.createModule(.{
         .root_source_file = b.path("src/pull/main.zig"),
         .target = target,
@@ -115,6 +116,7 @@ fn addPull(
             .{ .name = "cli", .module = cli },
             .{ .name = "stdx", .module = stdx },
             .{ .name = "testingx", .module = testingx },
+            .{ .name = "text", .module = text },
             .{ .name = "compress", .module = compress },
             .{ .name = "tls", .module = tls.module("tls") },
             .{ .name = "tls_std", .module = tls.module("tls_std") },

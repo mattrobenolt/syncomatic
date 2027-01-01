@@ -236,6 +236,8 @@ const RemoteReceiver = struct {
     folder: []const u8,
     max_sequence: i64,
     files: ArrayList(FileInfo),
+    // Unknown rows are excluded from files but still occupy this bounded namespace.
+    names: ArrayList([]const u8),
     previous_sequence: i64 = 0,
     live_bytes: u64 = 0,
     phase: Phase = .initial,
@@ -245,7 +247,15 @@ const RemoteReceiver = struct {
     fn init(arena: Allocator, folder: []const u8, max_sequence: i64) !RemoteReceiver {
         var files: ArrayList(FileInfo) = .empty;
         try files.ensureTotalCapacity(arena, max_files);
-        return .{ .arena = arena, .folder = folder, .max_sequence = max_sequence, .files = files };
+        var names: ArrayList([]const u8) = .empty;
+        try names.ensureTotalCapacity(arena, max_files);
+        return .{
+            .arena = arena,
+            .folder = folder,
+            .max_sequence = max_sequence,
+            .files = files,
+            .names = names,
+        };
     }
 
     fn accept(self: *RemoteReceiver, message: wire.Message, gpa: Allocator) !void {
@@ -268,26 +278,30 @@ const RemoteReceiver = struct {
         for (view.files) |file| {
             if (file.sequence <= sequence) return error.NonIncreasingSequence;
             try validateRemoteFile(file);
-            try self.checkName(file.name);
-            if (!file.deleted) {
-                const size: u64 = @intCast(file.size);
-                self.live_bytes = math.add(u64, self.live_bytes, size) catch {
-                    return error.TreeTooLarge;
-                };
-                if (self.live_bytes > max_tree_bytes) return error.TreeTooLarge;
+            try self.recordName(file.name);
+            if (!unknownRemote(file)) {
+                if (!file.deleted and file.type == .FILE_INFO_TYPE_FILE) {
+                    const size: u64 = @intCast(file.size);
+                    self.live_bytes = math.add(u64, self.live_bytes, size) catch {
+                        return error.TreeTooLarge;
+                    };
+                    if (self.live_bytes > max_tree_bytes) return error.TreeTooLarge;
+                }
+                self.files.appendAssumeCapacity(try cloneRemoteFile(self.arena, file));
             }
-            self.files.appendAssumeCapacity(try cloneRemoteFile(self.arena, file));
             sequence = file.sequence;
         }
         self.previous_sequence = view.last_sequence;
         self.phase = .updates;
     }
 
-    fn checkName(self: *const RemoteReceiver, name: []const u8) !void {
-        if (self.files.items.len == max_files) return error.TooManyFiles;
-        for (self.files.items) |existing| {
-            if (mem.eql(u8, existing.name, name)) return error.DuplicateName;
+    fn recordName(self: *RemoteReceiver, name: []const u8) !void {
+        if (self.names.items.len == max_files) return error.TooManyFiles;
+        for (self.names.items) |existing| {
+            if (mem.eql(u8, existing, name)) return error.DuplicateName;
         }
+        const owned = try self.arena.dupe(u8, name);
+        self.names.appendAssumeCapacity(owned);
     }
 };
 
@@ -358,14 +372,32 @@ fn validateBatch(view: IndexView, previous_sequence: i64, max_sequence: i64) !vo
 }
 
 fn validateRemoteFile(file: FileInfo) !void {
-    try scan.validate(file);
+    try scan.validateName(file.name);
     const version = file.version orelse return error.MissingVersion;
-    if (version.counters.len == 0) return error.EmptyVersion;
+    // Stock encodes an empty vector as a present message. Only a deletion may
+    // use it to say that the peer's version is unknown.
+    if (version.counters.len == 0 and !file.deleted) return error.EmptyVersion;
     try vectors.validate(version);
+    // Invalid content is not authoritative. Empty-vector deletions still get
+    // full validation so only canonical tombstones become unknown rows.
+    if (!file.invalid) try scan.validate(canonicalRemoteFile(file));
+}
+
+fn unknownRemote(file: FileInfo) bool {
+    if (file.invalid) return true;
+    const version = file.version orelse return false;
+    return file.deleted and version.counters.len == 0;
+}
+
+fn canonicalRemoteFile(file: FileInfo) FileInfo {
+    var result = file;
+    // Stock compares only the low permission bits on Unix.
+    result.permissions &= 0o777;
+    return result;
 }
 
 fn cloneRemoteFile(arena: Allocator, file: FileInfo) !FileInfo {
-    var result = file;
+    var result = canonicalRemoteFile(file);
     result.name = try arena.dupe(u8, file.name);
     result.blocks = try cloneBlocks(arena, file.blocks);
     result.blocks_hash = try arena.dupe(u8, file.blocks_hash);
@@ -381,7 +413,10 @@ fn cloneRemoteFile(arena: Allocator, file: FileInfo) !FileInfo {
     result.version_hash = "";
     result.encryption_trailer_size = 0;
     result.unknown = .{};
-    if (!file.deleted and result.blocks_hash.len == 0) {
+    if (!file.deleted and
+        result.type == .FILE_INFO_TYPE_FILE and
+        result.blocks_hash.len == 0)
+    {
         const expected = scan.blocksHash(result.blocks);
         result.blocks_hash = try arena.dupe(u8, &expected);
     }
@@ -519,6 +554,28 @@ fn testTombstone(name: []const u8, sequence: i64) FileInfo {
     };
 }
 
+fn testDirectory(name: []const u8, sequence: i64) FileInfo {
+    return .{
+        .name = name,
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o755,
+        .modified_s = 10,
+        .version = test_version,
+        .sequence = sequence,
+    };
+}
+
+fn testSymlink(name: []const u8, sequence: i64, target: []const u8) FileInfo {
+    return .{
+        .name = name,
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .no_permissions = true,
+        .version = test_version,
+        .sequence = sequence,
+        .symlink_target = target,
+    };
+}
+
 fn expectRemoteError(
     bytes: []const u8,
     max_sequence: i64,
@@ -578,6 +635,7 @@ test "remote index spans batches, permits holes, and normalizes blocks hash" {
     defer peer.deinit();
     var first = testFile("a", 1);
     first.blocks_hash = "";
+    first.permissions = 0o104755;
     try wire.send(&peer.writer, .MESSAGE_TYPE_PING, bep.Ping{});
     try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
         .folder = "interop",
@@ -608,7 +666,134 @@ test "remote index spans batches, permits holes, and normalizes blocks hash" {
     try testing.expectEqual(@as(i64, 1), files[0].sequence);
     try testing.expectEqual(@as(i64, 3), files[1].sequence);
     try testing.expectEqualSlices(u8, test_blocks_hash, files[0].blocks_hash);
+    try testing.expectEqual(@as(u32, 0o755), files[0].permissions);
     try testing.expect(files[1].deleted);
+}
+
+test "remote index preserves stock directory and symlink metadata" {
+    var directory = testDirectory("dir", 1);
+    directory.permissions = 0o104755;
+    const link = testSymlink("link", 2, "dir/file");
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{ directory, link },
+        .last_sequence = 2,
+    });
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(scratch);
+    var reader: Io.Reader = .fixed(peer.written());
+    const files = try receiveRemote(
+        arena.allocator(),
+        &reader,
+        scratch,
+        "interop",
+        2,
+        1,
+    );
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqual(@as(u32, 0o755), files[0].permissions);
+    try testing.expectEqual(@as(i64, 0), files[0].size);
+    try testing.expectEqual(@as(usize, 0), files[0].blocks_hash.len);
+    try testing.expectEqualStrings("dir/file", files[1].symlink_target);
+    try testing.expect(files[1].no_permissions);
+    try testing.expectEqual(@as(usize, 0), files[1].blocks_hash.len);
+}
+
+test "remote index filters invalid rows without trusting their metadata" {
+    var ignored = testFile("x.o", 2);
+    ignored.invalid = true;
+    ignored.size = -1;
+    ignored.permissions = math.maxInt(u32);
+    ignored.encrypted = "opaque";
+    var invalid_delete = testTombstone("deleted.o", 3);
+    invalid_delete.invalid = true;
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{testFile("a", 1)},
+        .last_sequence = 1,
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{ ignored, invalid_delete },
+        .prev_sequence = 1,
+        .last_sequence = 3,
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{testTombstone("b", 4)},
+        .prev_sequence = 3,
+        .last_sequence = 4,
+    });
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(scratch);
+    var reader: Io.Reader = .fixed(peer.written());
+    const files = try receiveRemote(
+        arena.allocator(),
+        &reader,
+        scratch,
+        "interop",
+        4,
+        3,
+    );
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("a", files[0].name);
+    try testing.expectEqual(@as(i64, 1), files[0].sequence);
+    try testing.expectEqualStrings("b", files[1].name);
+    try testing.expectEqual(@as(i64, 4), files[1].sequence);
+    try testing.expect(files[1].deleted);
+}
+
+test "remote index treats empty-vector tombstones as unknown" {
+    var unknown = testTombstone("unignored", 2);
+    unknown.version = .{};
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{testFile("a", 1)},
+        .last_sequence = 1,
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{unknown},
+        .prev_sequence = 1,
+        .last_sequence = 2,
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{testTombstone("b", 3)},
+        .prev_sequence = 2,
+        .last_sequence = 3,
+    });
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(scratch);
+    var reader: Io.Reader = .fixed(peer.written());
+    const files = try receiveRemote(
+        arena.allocator(),
+        &reader,
+        scratch,
+        "interop",
+        3,
+        3,
+    );
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("a", files[0].name);
+    try testing.expectEqualStrings("b", files[1].name);
+    try testing.expect(files[1].deleted);
+    try testing.expect(files[1].version.?.counters.len != 0);
 }
 
 test "remote index rejects wrong folder and update ordering" {
@@ -665,6 +850,30 @@ test "remote index rejects sequence overflow, duplicates, and invalid metadata" 
     });
     try expectRemoteError(duplicate.written(), 2, 1, error.DuplicateName);
 
+    var invalid_file = testFile("a", 1);
+    invalid_file.invalid = true;
+    var invalid_tombstone = testTombstone("a", 2);
+    invalid_tombstone.invalid = true;
+    var invalid_duplicate: Io.Writer.Allocating = .init(testing.allocator);
+    defer invalid_duplicate.deinit();
+    try wire.send(&invalid_duplicate.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{ invalid_file, invalid_tombstone },
+        .last_sequence = 2,
+    });
+    try expectRemoteError(invalid_duplicate.written(), 2, 1, error.DuplicateName);
+
+    var unknown_duplicate = testTombstone("a", 2);
+    unknown_duplicate.version = .{};
+    var unknown_name: Io.Writer.Allocating = .init(testing.allocator);
+    defer unknown_name.deinit();
+    try wire.send(&unknown_name.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = &.{ testTombstone("a", 1), unknown_duplicate },
+        .last_sequence = 2,
+    });
+    try expectRemoteError(unknown_name.written(), 2, 1, error.DuplicateName);
+
     var bad_hash = testFile("a", 1);
     const zero_hash: [32]u8 = @splat(0);
     bad_hash.blocks_hash = &zero_hash;
@@ -684,6 +893,55 @@ test "remote records require a nonempty sandbox version" {
     try testing.expectError(error.MissingVersion, validateRemoteFile(file));
     file.version = .{};
     try testing.expectError(error.EmptyVersion, validateRemoteFile(file));
+}
+
+test "invalid remote rows require a valid name and version only" {
+    var file = testFile("x.o", 1);
+    file.invalid = true;
+    file.size = -1;
+    file.encrypted = "opaque";
+    try validateRemoteFile(file);
+
+    file.name = "../escape";
+    try testing.expectError(error.InvalidName, validateRemoteFile(file));
+    file.name = "x.o";
+    file.version = null;
+    try testing.expectError(error.MissingVersion, validateRemoteFile(file));
+    file.version = .{};
+    try testing.expectError(error.EmptyVersion, validateRemoteFile(file));
+    file.version = .{ .counters = &.{
+        .{ .id = 2, .value = 1 },
+        .{ .id = 1, .value = 1 },
+    } };
+    try testing.expectError(error.InvalidVector, validateRemoteFile(file));
+}
+
+test "empty-vector deletions require canonical tombstone fields" {
+    var file = testTombstone("gone", 1);
+    file.version = .{};
+    try validateRemoteFile(file);
+
+    file.version = null;
+    try testing.expectError(error.MissingVersion, validateRemoteFile(file));
+    file.version = .{};
+    file.size = 1;
+    try testing.expectError(error.InvalidBlockMap, validateRemoteFile(file));
+    file.size = 0;
+    file.blocks = &test_block_map;
+    try testing.expectError(error.InvalidBlockMap, validateRemoteFile(file));
+    file.blocks = &.{};
+    file.blocks_hash = test_blocks_hash;
+    try testing.expectError(error.InvalidBlockMap, validateRemoteFile(file));
+    file.blocks_hash = "";
+    file.encrypted = "opaque";
+    try testing.expectError(error.UnsupportedFile, validateRemoteFile(file));
+    file.encrypted = "";
+    file.name = "../escape";
+    try testing.expectError(error.InvalidName, validateRemoteFile(file));
+
+    var live = testFile("live", 2);
+    live.version = .{};
+    try testing.expectError(error.EmptyVersion, validateRemoteFile(live));
 }
 
 test "remote index enforces batch and message bounds" {
@@ -706,6 +964,31 @@ test "remote index enforces batch and message bounds" {
     defer pings.deinit();
     try wire.send(&pings.writer, .MESSAGE_TYPE_PING, bep.Ping{});
     try expectRemoteError(pings.written(), 1, 1, error.TooManyMessages);
+}
+
+test "filtered remote rows still consume the path budget" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const files = try gpa.alloc(FileInfo, max_files + 1);
+    for (files, 0..) |*file, index| {
+        const name = try gpa.print("ignored-{d}", .{index});
+        file.* = testTombstone(name, @intCast(index + 1));
+        if (index % 2 == 0) {
+            file.deleted = false;
+            file.invalid = true;
+        } else {
+            file.version = .{};
+        }
+    }
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX, bep.Index{
+        .folder = "interop",
+        .files = files,
+        .last_sequence = max_files + 1,
+    });
+    try expectRemoteError(peer.written(), max_files + 1, 1, error.TooManyFiles);
 }
 
 test "remote receive uses bounded round and per-message storage" {
@@ -823,4 +1106,45 @@ test "serve ignores sane updates, answers requests, and stops at close" {
     const response = try session.decodeBody(bep.Response, arena.allocator(), message.body);
     try testing.expectEqual(@as(i32, 42), response.id);
     try testing.expectEqualStrings("abc", response.data);
+}
+
+test "serve accepts filtered index updates without applying them" {
+    var ignored = testFile("x.o", 2);
+    ignored.invalid = true;
+    ignored.size = -1;
+    var unknown = testTombstone("unignored", 3);
+    unknown.version = .{};
+    var peer: Io.Writer.Allocating = .init(testing.allocator);
+    defer peer.deinit();
+    try wire.send(&peer.writer, .MESSAGE_TYPE_INDEX_UPDATE, bep.IndexUpdate{
+        .folder = "interop",
+        .files = &.{ ignored, unknown },
+        .prev_sequence = 1,
+        .last_sequence = 3,
+    });
+    try wire.send(&peer.writer, .MESSAGE_TYPE_CLOSE, bep.Close{ .reason = "done" });
+
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var reader: Io.Reader = .fixed(peer.written());
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+    const local = [_]FileInfo{testFile("a", 1)};
+    var scratch: [64 * 1024]u8 = undefined;
+    try serveRequests(
+        testing.io,
+        &reader,
+        share.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        1,
+        &channel,
+        &local,
+        &scratch,
+        2,
+    );
+    try testing.expectEqual(@as(u64, 0), channel.stats.served);
+    try testing.expectEqual(@as(usize, 0), sent.written().len);
 }

@@ -6,7 +6,6 @@
 //! published without replacement and committed before the original changes.
 
 const std = @import("std");
-const ascii = std.ascii;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const path = Io.Dir.path;
@@ -19,13 +18,19 @@ const epoch = std.time.epoch;
 const builtin = @import("builtin");
 
 const bep = @import("bep");
+const BlockInfo = bep.messages.BlockInfo;
 const Counter = bep.messages.Counter;
 const FileInfo = bep.messages.FileInfo;
 const Vector = bep.messages.Vector;
+const testingx = @import("testingx");
 
 const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
+const ignore = @import("ignore.zig");
+const paths = @import("paths.zig");
+const publication = @import("publication.zig");
 const scan = @import("scan.zig");
+const tree_plan = @import("tree_plan.zig");
 const vectors = @import("vectors.zig");
 
 const max_files = 256;
@@ -50,6 +55,8 @@ const Engine = struct {
     state: Io.Dir,
     history: *history_mod.History,
     channel: *blocks.Channel,
+    rules: ignore.Rules,
+    ignored_count: u32,
     local_short: u64,
     now: u64,
     last_sequence: i64,
@@ -57,13 +64,19 @@ const Engine = struct {
     local_changes: std.ArrayList(FileInfo),
     remote: []const FileInfo,
     actions: []vectors.Action,
+    apply_order: []const usize,
+    conflict_selections: []?ConflictSelection,
 
     fn recover(self: *Engine) !void {
+        const saved = try self.history.load();
+        if (saved.len > max_files) return error.TooManyFiles;
+        for (saved) |file| try validateSaved(file);
+
         const incoming = try sentinelStatus(self.io, self.state, "incoming");
         const removed = try sentinelStatus(self.io, self.state, "removed");
+        if (incoming == .present and removed == .present) return error.InvalidSentinel;
         if (try self.history.pending()) |pending| {
-            try scan.validate(pending);
-            try vectors.validate(pending.version orelse Vector{});
+            try validateSaved(pending);
             if (pending.deleted) {
                 if (removed == .present) {
                     try self.history.save(pending);
@@ -74,44 +87,65 @@ const Engine = struct {
                 if (incoming == .present) {
                     try self.history.cancel(pending.name);
                 } else {
+                    // Rename evidence commits the prepared baseline. The scan,
+                    // not a replayed chmod, owns any offline directory edit.
                     try self.history.save(pending);
                 }
             }
         }
-        if (removed == .present) try self.removeRemoved();
+        try publication.clear(self.io, self.state, "incoming");
+        try publication.clear(self.io, self.state, "removed");
     }
 
     fn load(self: *Engine) !void {
         const saved = try self.history.load();
         if (saved.len > max_files) return error.TooManyFiles;
-        for (saved) |file| {
+        for (saved, 0..) |file, index| {
             try validateSaved(file);
-            if (findConst(self.rows.items, file.name) != null) {
-                return error.DuplicateLocalName;
+            for (saved[0..index]) |earlier| {
+                if (mem.eql(u8, earlier.name, file.name)) return error.DuplicateLocalName;
             }
             if (file.sequence > self.last_sequence) self.last_sequence = file.sequence;
-            try self.rows.append(self.arena, file);
+            if (self.rules.matches(file.name)) {
+                self.ignored_count += 1;
+                if (!file.invalid) {
+                    var ignored = file;
+                    ignored.invalid = true;
+                    // A later failed round must not erase the evidence that an
+                    // offline absence or edit happened while this row was ignored.
+                    try self.history.save(ignored);
+                }
+                continue;
+            }
+            const active = if (file.deleted) clearedTombstone(file) else file;
+            try self.rows.append(self.arena, active);
         }
     }
 
     fn validateRemote(self: *Engine) !void {
         if (self.remote.len > max_files) return error.TooManyFiles;
-        for (self.remote, 0..) |file, index| {
+        var active: std.ArrayList(FileInfo) = .empty;
+        for (self.remote) |input| {
+            if (input.deleted) {
+                var residual = input;
+                residual.permissions &= 0o777;
+                try scan.validate(residual);
+            }
+            const file = canonicalRemote(input);
             try scan.validate(file);
             try vectors.validate(file.version orelse Vector{});
-            for (self.remote[0..index]) |earlier| {
-                if (mem.eql(u8, earlier.name, file.name)) {
-                    return error.DuplicateRemoteName;
-                }
-                if (ascii.eqlIgnoreCase(earlier.name, file.name)) {
-                    return error.CaseCollision;
-                }
+            if (self.rules.matches(file.name)) continue;
+            for (active.items) |earlier| {
+                if (mem.eql(u8, earlier.name, file.name)) return error.DuplicateRemoteName;
+                if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
             }
+            try active.append(self.arena, file);
         }
+        self.remote = try active.toOwnedSlice(self.arena);
     }
 
     fn scanLocal(self: *Engine) !void {
-        const observed = try scan.snapshot(self.arena, self.io, self.share);
+        const observed = try scan.snapshotFiltered(self.arena, self.io, self.share, &self.rules);
         if (observed.len > max_files) return error.TooManyFiles;
         try validateCaseDistinct(self.rows.items, observed, self.remote);
         for (self.rows.items) |*old| {
@@ -125,7 +159,9 @@ const Engine = struct {
         for (observed) |file| {
             try scan.validate(file);
             if (find(self.rows.items, file.name) != null) continue;
-            if (self.rows.items.len >= max_files) return error.TooManyFiles;
+            if (self.rows.items.len + self.ignored_count >= max_files) {
+                return error.TooManyFiles;
+            }
             var added = file;
             added.version = try vectors.advance(self.arena, .{}, self.local_short, self.now);
             added.modified_by = self.local_short;
@@ -137,39 +173,41 @@ const Engine = struct {
         }
     }
 
-    fn localChange(self: *Engine, old: FileInfo, observed: ?FileInfo) !?FileInfo {
+    fn localChange(self: *Engine, stored: FileInfo, observed: ?FileInfo) !?FileInfo {
+        const reactivated = stored.invalid;
+        var old = stored;
+        old.invalid = false;
         if (observed) |file| {
-            if (scan.same(old, file)) return null;
+            if (scan.same(old, file)) {
+                return if (reactivated) old else null;
+            }
+            const base = if (reactivated)
+                dropOthers(old.version orelse Vector{}, self.local_short)
+            else
+                old.version orelse Vector{};
             var changed = file;
-            changed.version = try vectors.advance(
-                self.arena,
-                old.version orelse Vector{},
-                self.local_short,
-                self.now,
-            );
+            changed.version = try vectors.advance(self.arena, base, self.local_short, self.now);
             changed.modified_by = self.local_short;
             changed.sequence = try self.nextSequence();
             changed.local_flags = 0;
             changed.version_hash = "";
             return changed;
         }
-        if (old.deleted) return null;
-        var deleted = old;
-        deleted.deleted = true;
-        deleted.size = 0;
-        deleted.permissions = 0;
+        if (old.deleted and !reactivated) return null;
+        var deleted = clearedTombstone(old);
         deleted.modified_s = @intCast(self.now);
-        deleted.modified_ns = 0;
         deleted.modified_by = self.local_short;
-        deleted.block_size = 0;
-        deleted.blocks = &.{};
-        deleted.blocks_hash = "";
-        deleted.version = try vectors.advance(
-            self.arena,
-            old.version orelse Vector{},
-            self.local_short,
-            self.now,
-        );
+        // An ignored absence is unknown, not a new local deletion. An empty
+        // vector lets any surviving remote live row win and restore the entry.
+        deleted.version = if (reactivated)
+            Vector{}
+        else
+            try vectors.advance(
+                self.arena,
+                old.version orelse Vector{},
+                self.local_short,
+                self.now,
+            );
         deleted.sequence = try self.nextSequence();
         return deleted;
     }
@@ -190,28 +228,40 @@ const Engine = struct {
     fn preflight(self: *Engine) !void {
         var simulated: std.ArrayList(FileInfo) = .empty;
         try simulated.appendSlice(self.arena, self.rows.items);
-        for (self.remote, self.actions) |remote, action| {
+        self.conflict_selections = try self.arena.alloc(?ConflictSelection, self.remote.len);
+        @memset(self.conflict_selections, null);
+        for (self.remote, self.actions, 0..) |remote, action, index| {
             switch (action) {
                 .keep, .merge_local => {},
                 .take, .merge_remote => try upsertSimulation(&simulated, self.arena, remote),
-                .conflict_local => try self.simulateConflict(&simulated, remote, remote),
+                .conflict_local => try self.simulateConflict(index, &simulated, remote, remote),
                 .conflict_remote => {
                     const local = find(simulated.items, remote.name) orelse unreachable;
-                    try self.simulateConflict(&simulated, remote, local.*);
+                    try self.simulateConflict(index, &simulated, remote, local.*);
                     try upsertSimulation(&simulated, self.arena, remote);
                 },
             }
         }
+        if (simulated.items.len + self.ignored_count > max_files) return error.TooManyFiles;
         try validateLiveBudget(simulated.items);
+        self.apply_order = try tree_plan.order(
+            self.arena,
+            self.rows.items,
+            self.remote,
+            simulated.items,
+        );
+        try publication.preflightRemove(self.io, self.share, self.rows.items, simulated.items);
     }
 
     fn simulateConflict(
         self: *Engine,
+        index: usize,
         simulated: *std.ArrayList(FileInfo),
         remote: FileInfo,
         loser: FileInfo,
     ) !void {
         const selection = try self.selectConflict(simulated.items, remote.name, loser);
+        self.conflict_selections[index] = selection;
         if (selection.disposition == .bind) return;
         var copy = loser;
         copy.name = selection.name;
@@ -223,14 +273,21 @@ const Engine = struct {
     }
 
     fn apply(self: *Engine) !void {
-        for (self.remote, self.actions) |remote, action| {
-            switch (action) {
+        for (self.apply_order) |index| {
+            const remote = self.remote[index];
+            switch (self.actions[index]) {
                 .keep => {},
                 .take => try self.applyRemote(remote, remote.version orelse Vector{}),
                 .merge_local => try self.mergeLocal(remote),
                 .merge_remote => try self.mergeRemote(remote),
-                .conflict_local => try self.conflictLocal(remote),
-                .conflict_remote => try self.conflictRemote(remote),
+                .conflict_local => try self.conflictLocal(
+                    remote,
+                    self.conflict_selections[index].?,
+                ),
+                .conflict_remote => try self.conflictRemote(
+                    remote,
+                    self.conflict_selections[index].?,
+                ),
             }
         }
     }
@@ -250,9 +307,9 @@ const Engine = struct {
         try self.applyRemote(remote, merged);
     }
 
-    fn conflictLocal(self: *Engine, remote: FileInfo) !void {
+    fn conflictLocal(self: *Engine, remote: FileInfo, selection: ConflictSelection) !void {
         const local = find(self.rows.items, remote.name) orelse unreachable;
-        try self.preserveConflict(local.*, remote, .conflict_local);
+        try self.preserveConflict(local.*, remote, .conflict_local, selection);
         const current = find(self.rows.items, remote.name) orelse unreachable;
         const merged = try self.mergedVersion(current.*, remote);
         var final = current.*;
@@ -261,9 +318,9 @@ const Engine = struct {
         try self.saveMetadata(final);
     }
 
-    fn conflictRemote(self: *Engine, remote: FileInfo) !void {
+    fn conflictRemote(self: *Engine, remote: FileInfo, selection: ConflictSelection) !void {
         const local = (find(self.rows.items, remote.name) orelse unreachable).*;
-        try self.preserveConflict(local, remote, .conflict_remote);
+        try self.preserveConflict(local, remote, .conflict_remote, selection);
         const merged = try vectors.merge(
             self.arena,
             local.version orelse Vector{},
@@ -282,7 +339,7 @@ const Engine = struct {
 
     fn applyRemote(self: *Engine, remote: FileInfo, version: Vector) !void {
         const local = find(self.rows.items, remote.name);
-        var final = remote;
+        var final = canonicalRemote(remote);
         final.version = version;
         final.sequence = try self.nextSequence();
         final.local_flags = 0;
@@ -290,7 +347,7 @@ const Engine = struct {
         try scan.validate(final);
         try vectors.validate(version);
 
-        if (remote.deleted) {
+        if (final.deleted) {
             if (local) |file| {
                 if (!file.deleted) {
                     try self.deleteLocal(final);
@@ -301,8 +358,15 @@ const Engine = struct {
             return;
         }
         if (local) |file| {
-            if (!file.deleted and scan.same(file.*, remote)) {
+            if (!file.deleted and scan.same(file.*, final)) {
                 try self.saveMetadata(final);
+                return;
+            }
+            if (!file.deleted and
+                file.type == .FILE_INFO_TYPE_DIRECTORY and
+                final.type == .FILE_INFO_TYPE_DIRECTORY)
+            {
+                try self.applyDirectoryMode(final);
                 return;
             }
         }
@@ -310,26 +374,28 @@ const Engine = struct {
             local.?.*
         else
             null;
-        const publication: Publication = if (source == null) .create else .replace;
-        try self.stageAndPublish(remote, final, source, remote.name, publication);
+        const operation: Publication = if (source == null) .create else .replace;
+        try self.stageAndPublish(remote, final, source, remote.name, operation);
     }
 
-    fn deleteLocal(self: *Engine, final: FileInfo) !void {
-        try self.removeRemoved();
+    fn applyDirectoryMode(self: *Engine, final: FileInfo) !void {
+        try self.validateWritable(final.name);
         try self.history.prepare(final);
-        try self.share.renamePreserve(final.name, self.state, "removed", self.io);
-        try syncDirectory(self.io, self.share);
-        try syncDirectory(self.io, self.state);
+        try publication.changeDirMode(self.io, self.share, final);
         try self.pauseIfRequested();
         try self.history.save(final);
         try self.replaceRow(final);
-        try self.removeRemoved();
     }
 
-    fn removeRemoved(self: *Engine) !void {
-        const status = try sentinelStatus(self.io, self.state, "removed");
-        if (status == .present) try self.state.deleteFile(self.io, "removed");
-        try syncDirectory(self.io, self.state);
+    fn deleteLocal(self: *Engine, final: FileInfo) !void {
+        try self.validateWritable(final.name);
+        try publication.clear(self.io, self.state, "removed");
+        try self.history.prepare(final);
+        try publication.remove(self.io, self.share, self.state, final.name);
+        try self.pauseIfRequested();
+        try self.history.save(final);
+        try self.replaceRow(final);
+        try publication.clear(self.io, self.state, "removed");
     }
 
     fn stageAndPublish(
@@ -338,37 +404,47 @@ const Engine = struct {
         final: FileInfo,
         source: ?FileInfo,
         output_name: []const u8,
-        publication: Publication,
+        operation: Publication,
     ) !void {
-        try self.channel.stage(
-            self.arena,
-            self.io,
-            self.share,
-            self.state,
-            source,
-            target,
-        );
+        try self.validateWritable(output_name);
+        try publication.clear(self.io, self.state, "incoming");
+        switch (final.type) {
+            .FILE_INFO_TYPE_FILE => try self.channel.stage(
+                self.arena,
+                self.io,
+                self.share,
+                self.state,
+                source,
+                target,
+            ),
+            .FILE_INFO_TYPE_DIRECTORY, .FILE_INFO_TYPE_SYMLINK => {
+                try publication.stageSpecial(self.io, self.state, final);
+            },
+            else => return error.UnsupportedFile,
+        }
+        try publication.setStagedMode(self.io, self.state, final);
         // The synced sentinel distinguishes an unpublished stage from a rename.
         try syncDirectory(self.io, self.state);
         try self.history.prepare(final);
-        try self.publish(output_name, publication);
-        try syncDirectory(self.io, self.share);
-        try syncDirectory(self.io, self.state);
+        try self.publish(output_name, operation);
         try self.pauseIfRequested();
         try self.history.save(final);
         try self.replaceRow(final);
     }
 
-    fn publish(self: *Engine, name: []const u8, publication: Publication) !void {
-        switch (publication) {
-            .create => try self.state.renamePreserve(
-                "incoming",
-                self.share,
-                name,
-                self.io,
-            ),
-            .replace => try self.state.rename("incoming", self.share, name, self.io),
-        }
+    fn publish(self: *Engine, name: []const u8, operation: Publication) !void {
+        try publication.install(
+            self.io,
+            self.share,
+            self.state,
+            name,
+            operation == .replace,
+        );
+    }
+
+    fn validateWritable(self: *Engine, name: []const u8) !void {
+        try scan.validateName(name);
+        if (self.rules.matches(name)) return error.IgnoredPath;
     }
 
     fn preserveConflict(
@@ -376,10 +452,10 @@ const Engine = struct {
         local: FileInfo,
         remote: FileInfo,
         action: vectors.Action,
+        selection: ConflictSelection,
     ) !void {
-        const loser = if (action == .conflict_local) remote else local;
-        const selection = try self.selectConflict(self.rows.items, remote.name, loser);
         if (selection.disposition == .bind) return;
+        const loser = if (action == .conflict_local) remote else local;
         const existing = find(self.rows.items, selection.name);
         return self.createConflict(local, loser, existing, selection.name);
     }
@@ -393,6 +469,7 @@ const Engine = struct {
         var attempt: u32 = 0;
         while (attempt < max_files) : (attempt += 1) {
             const name = try conflictName(self.arena, original_name, loser, attempt);
+            if (self.rules.matches(name)) return error.IgnoredPath;
             if (hasCaseAlias(rows, name)) return error.CaseCollision;
             if (hasCaseAlias(self.remote, name)) return error.CaseCollision;
             const existing = find(rows, name);
@@ -405,7 +482,9 @@ const Engine = struct {
                 }
             }
             if (self.remoteNamed(name) != null) continue;
-            if (existing == null and rows.len >= max_files) return error.TooManyFiles;
+            if (existing == null and rows.len + self.ignored_count >= max_files) {
+                return error.TooManyFiles;
+            }
             return .{ .name = name, .disposition = .create };
         }
         return error.TooManyConflicts;
@@ -452,7 +531,9 @@ const Engine = struct {
             file.* = final;
             return;
         }
-        if (self.rows.items.len >= max_files) return error.TooManyFiles;
+        if (self.rows.items.len + self.ignored_count >= max_files) {
+            return error.TooManyFiles;
+        }
         try self.rows.append(self.arena, final);
     }
 
@@ -524,6 +605,7 @@ pub fn reconcile(
     remote: []const FileInfo,
 ) ![]FileInfo {
     try requireMarker(io, share);
+    const rules: ignore.Rules = try .load(arena, io, share);
     var engine: Engine = .{
         .arena = arena,
         .io = io,
@@ -531,6 +613,8 @@ pub fn reconcile(
         .state = state,
         .history = history,
         .channel = channel,
+        .rules = rules,
+        .ignored_count = 0,
         .local_short = mem.readInt(u64, local_id[0..8], .big),
         .now = 0,
         .last_sequence = 0,
@@ -538,6 +622,8 @@ pub fn reconcile(
         .local_changes = .empty,
         .remote = remote,
         .actions = &.{},
+        .apply_order = &.{},
+        .conflict_selections = &.{},
     };
     try engine.recover();
     try engine.load();
@@ -569,8 +655,49 @@ fn unixSeconds(io: Io) !u64 {
 
 fn validateSaved(file: FileInfo) !void {
     if (file.sequence <= 0) return error.InvalidSequence;
-    try scan.validate(file);
+    var stored = file;
+    // Invalid is a private ignored marker in history, never a wire decision.
+    stored.invalid = false;
+    try scan.validate(stored);
     try vectors.validate(file.version orelse Vector{});
+}
+
+fn dropOthers(version: Vector, id: u64) Vector {
+    for (version.counters, 0..) |counter, index| {
+        if (counter.id == id) return .{ .counters = version.counters[index..][0..1] };
+    }
+    return .{};
+}
+
+fn canonicalRemote(input: FileInfo) FileInfo {
+    var file = input;
+    file.permissions &= 0o777;
+    if (file.deleted) return clearedTombstone(file);
+    if (file.type == .FILE_INFO_TYPE_SYMLINK) {
+        file.no_permissions = true;
+        file.permissions = 0;
+        file.modified_s = 0;
+        file.modified_ns = 0;
+    }
+    return file;
+}
+
+fn clearedTombstone(input: FileInfo) FileInfo {
+    var file = input;
+    file.deleted = true;
+    file.size = 0;
+    file.permissions = 0;
+    file.modified_ns = 0;
+    file.block_size = 0;
+    file.blocks = &.{};
+    file.blocks_hash = "";
+    file.previous_blocks_hash = "";
+    file.symlink_target = "";
+    file.encrypted = "";
+    file.encryption_trailer_size = 0;
+    file.local_flags = 0;
+    file.version_hash = "";
+    return file;
 }
 
 fn find(rows: []FileInfo, name: []const u8) ?*FileInfo {
@@ -587,20 +714,20 @@ fn validateCaseDistinct(
 ) !void {
     for (saved, 0..) |file, index| {
         for (saved[0..index]) |earlier| {
-            if (ascii.eqlIgnoreCase(earlier.name, file.name)) return error.CaseCollision;
+            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
         }
     }
     for (observed, 0..) |file, index| {
         try checkCaseAliases(saved, file.name);
         for (observed[0..index]) |earlier| {
-            if (ascii.eqlIgnoreCase(earlier.name, file.name)) return error.CaseCollision;
+            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
         }
     }
     for (remote, 0..) |file, index| {
         try checkCaseAliases(saved, file.name);
         try checkCaseAliases(observed, file.name);
         for (remote[0..index]) |earlier| {
-            if (ascii.eqlIgnoreCase(earlier.name, file.name)) return error.CaseCollision;
+            if (paths.eqlFold(earlier.name, file.name)) return error.CaseCollision;
         }
     }
 }
@@ -612,7 +739,7 @@ fn checkCaseAliases(rows: []const FileInfo, name: []const u8) !void {
 fn hasCaseAlias(rows: []const FileInfo, name: []const u8) bool {
     for (rows) |file| {
         if (mem.eql(u8, file.name, name)) continue;
-        if (ascii.eqlIgnoreCase(file.name, name)) return true;
+        if (paths.eqlFold(file.name, name)) return true;
     }
     return false;
 }
@@ -633,7 +760,7 @@ fn upsertSimulation(
 fn validateLiveBudget(rows: []const FileInfo) !void {
     var live_bytes: u64 = 0;
     for (rows) |file| {
-        if (file.deleted) continue;
+        if (file.deleted or file.type != .FILE_INFO_TYPE_FILE) continue;
         const size: u64 = @intCast(file.size);
         if (size > max_tree_bytes - live_bytes) return error.TreeTooLarge;
         live_bytes += size;
@@ -648,13 +775,12 @@ fn findConst(rows: []const FileInfo, name: []const u8) ?FileInfo {
 }
 
 fn sentinelStatus(io: Io, state: Io.Dir, name: []const u8) !Sentinel {
-    const stat = state.statFile(io, name, .{
+    _ = state.statFile(io, name, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return err,
     };
-    if (stat.kind != .file) return error.InvalidSentinel;
     return .present;
 }
 
@@ -669,8 +795,10 @@ fn conflictName(
     attempt: u32,
 ) ![]const u8 {
     try scan.validateName(original);
-    const extension = path.extension(original);
-    const stem = original[0 .. original.len - extension.len];
+    const parent = path.dirname(original);
+    const leaf = path.basename(original);
+    const extension = path.extension(leaf);
+    const stem = leaf[0 .. leaf.len - extension.len];
     const seconds: u64 = if (loser.modified_s > 0)
         @min(@as(u64, @intCast(loser.modified_s)), max_conflict_timestamp)
     else
@@ -696,15 +824,26 @@ fn conflictName(
             suffix,
         },
     );
-    const extension_len = @min(extension.len, max_name_len -| fixed.len);
-    const stem_len = @min(stem.len, max_name_len - fixed.len - extension_len);
-    const name = try arena.print("{s}{s}{s}", .{
+    if (fixed.len + extension.len > max_name_len) return error.NameTooLong;
+    const stem_len = utf8PrefixLen(stem, max_name_len - fixed.len - extension.len);
+    const conflict_leaf = try arena.print("{s}{s}{s}", .{
         stem[0..stem_len],
         fixed,
-        extension[0..extension_len],
+        extension,
     });
+    const name = if (parent) |directory|
+        try arena.print("{s}/{s}", .{ directory, conflict_leaf })
+    else
+        conflict_leaf;
     try scan.validateName(name);
     return name;
+}
+
+fn utf8PrefixLen(bytes: []const u8, budget: usize) usize {
+    var len = @min(bytes.len, budget);
+    if (len == bytes.len) return len;
+    while (len > 0 and bytes[len] & 0xc0 == 0x80) len -= 1;
+    return len;
 }
 
 fn syncDirectory(io: Io, dir: Io.Dir) !void {
@@ -738,6 +877,13 @@ test "conflict names are deterministic, stock-shaped, and bounded" {
         "report.sync-conflict-19700101-000000-000000000000002a-2.txt",
         second,
     );
+    const nested = try conflictName(arena.allocator(), "dir/report.txt", loser, 0);
+    try testing.expectEqualStrings(
+        "dir/report.sync-conflict-19700101-000000-000000000000002a.txt",
+        nested,
+    );
+    try testing.expectEqual(@as(usize, 0), utf8PrefixLen("é", 1));
+    try testing.expectEqual(@as(usize, 2), utf8PrefixLen("éx", 2));
 
     var long: [max_name_len]u8 = undefined;
     @memset(&long, 'a');
@@ -750,6 +896,14 @@ const test_local_id: [32]u8 = @splat(1);
 const test_peer_id: [32]u8 = @splat(2);
 const test_local_short = mem.readInt(u64, test_local_id[0..8], .big);
 const test_peer_short = mem.readInt(u64, test_peer_id[0..8], .big);
+const test_empty_hash = testingx.hex(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+);
+const test_empty_blocks = [_]BlockInfo{.{
+    .offset = 0,
+    .size = 0,
+    .hash = test_empty_hash,
+}};
 
 fn openTestHistory(arena: Allocator, state: Io.Dir, share: Io.Dir) !history_mod.History {
     return .open(
@@ -841,6 +995,20 @@ fn expectTestContents(dir: Io.Dir, name: []const u8, expected: []const u8) !void
     const data = try dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1024));
     defer testing.allocator.free(data);
     try testing.expectEqualSlices(u8, expected, data);
+}
+
+fn expectTestMode(dir: Io.Dir, name: []const u8, expected: u32) !void {
+    const stat = try dir.statFile(testing.io, name, .{ .follow_symlinks = false });
+    const actual: u32 = @intCast(@backingInt(stat.permissions) & 0o777);
+    try testing.expectEqual(expected, actual);
+}
+
+fn expectTestAbsent(dir: Io.Dir, name: []const u8) !void {
+    try testing.expectError(error.FileNotFound, dir.statFile(
+        testing.io,
+        name,
+        .{ .follow_symlinks = false },
+    ));
 }
 
 fn testCounter(file: FileInfo, id: u64) ?u64 {
@@ -958,14 +1126,17 @@ test "absent removed cancels a deletion before scanning a user delete" {
     try testing.expect((try history.pending()) == null);
 }
 
-test "sentinels fail closed on non-regular entries" {
+test "sentinels retain no-follow evidence for directories and symlinks" {
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
     try state.dir.createDir(testing.io, "incoming", .default_dir);
-    try testing.expectError(
-        error.InvalidSentinel,
-        sentinelStatus(testing.io, state.dir, "incoming"),
-    );
+    try testing.expectEqual(Sentinel.present, sentinelStatus(testing.io, state.dir, "incoming"));
+    try writeTestFile(state.dir, "victim", "unchanged");
+    try state.dir.symLink(testing.io, "victim", "removed", .{ .is_directory = false });
+    try testing.expectEqual(Sentinel.present, sentinelStatus(testing.io, state.dir, "removed"));
+    try publication.clear(testing.io, state.dir, "incoming");
+    try publication.clear(testing.io, state.dir, "removed");
+    try expectTestContents(state.dir, "victim", "unchanged");
 }
 
 test "case aliases are rejected before a local edit is persisted" {
@@ -1132,4 +1303,278 @@ test "simulation bounds combined tombstones and final live bytes" {
         .{ .name = "large", .size = max_tree_bytes },
         .{ .name = "small", .size = 1 },
     }));
+}
+
+test "remote application creates parents before nested files regardless of input order" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const remote = [_]FileInfo{
+        .{
+            .name = "dir/file",
+            .permissions = 0o644,
+            .block_size = 128 * 1024,
+            .blocks = &test_empty_blocks,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 2 }} },
+        },
+        .{
+            .name = "dir",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .permissions = 0o750,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+        },
+    };
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try expectTestContents(share.dir, "dir/file", "");
+    try expectTestMode(share.dir, "dir", 0o750);
+    try testing.expectEqualStrings("dir", rows[0].name);
+    try testing.expectEqualStrings("dir/file", rows[1].name);
+}
+
+test "ignored history is preserved and consumes sequence space without announcement" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, ".stignore", "ignored\n");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    try history.save(.{
+        .name = "ignored",
+        .deleted = true,
+        .sequence = 7,
+        .version = .{ .counters = &.{.{ .id = test_local_short, .value = 7 }} },
+    });
+
+    const first = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    try testing.expectEqual(@as(usize, 0), first.len);
+    const ignored = try history.load();
+    try testing.expectEqual(@as(usize, 1), ignored.len);
+    try testing.expect(ignored[0].invalid);
+    try writeTestFile(share.dir, "active", "new");
+    const second = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    try testing.expectEqual(@as(usize, 1), second.len);
+    try testing.expectEqualStrings("active", second[0].name);
+    try testing.expectEqual(@as(i64, 8), second[0].sequence);
+    try testing.expectEqual(@as(usize, 2), (try history.load()).len);
+}
+
+test "unignoring an absent live row restores the peer instead of deleting it" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "keep", "");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    var old = try observeTestRow(allocator, share.dir, "keep", 1, 6);
+    old.version = .{ .counters = &.{.{ .id = test_local_short, .value = 6 }} };
+    old.modified_by = test_local_short;
+    try history.save(old);
+    const remote = [_]FileInfo{old};
+    try writeTestFile(share.dir, ".stignore", "keep\n");
+    try share.dir.deleteFile(testing.io, "keep");
+
+    const ignored = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqual(@as(usize, 0), ignored.len);
+    try testing.expect((try history.load())[0].invalid);
+    try writeTestFile(share.dir, ".stignore", "");
+    const restored = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqual(@as(usize, 1), restored.len);
+    try testing.expect(!restored[0].deleted);
+    try testing.expect(!restored[0].invalid);
+    try testing.expectEqual(@as(?u64, 6), testCounter(restored[0], test_local_short));
+    try testing.expect(testCounter(restored[0], test_peer_short) == null);
+    try expectTestContents(share.dir, "keep", "");
+}
+
+test "an edit made while ignored drops peer counters when reactivated" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "keep", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    var old = try observeTestRow(allocator, share.dir, "keep", 1, 6);
+    const counters = try allocator.alloc(Counter, 2);
+    counters[0] = .{ .id = test_local_short, .value = 6 };
+    counters[1] = .{ .id = test_peer_short, .value = 5 };
+    old.version = .{ .counters = counters };
+    old.invalid = true;
+    try history.save(old);
+    try writeTestFile(share.dir, "keep", "new");
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expect(!rows[0].invalid);
+    try testing.expect(testCounter(rows[0], test_local_short).? > 6);
+    try testing.expect(testCounter(rows[0], test_peer_short) == null);
+    try testing.expect(!(try history.load())[0].invalid);
+}
+
+test "an ignored remote parent filters its live child without creating either" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, ".stignore", "ignored\n");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const remote = [_]FileInfo{
+        .{
+            .name = "ignored",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .permissions = 0o755,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+        },
+        .{
+            .name = "ignored/child",
+            .block_size = 128 * 1024,
+            .blocks = &test_empty_blocks,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 2 }} },
+        },
+    };
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqual(@as(usize, 0), rows.len);
+    try expectTestAbsent(share.dir, "ignored");
+    try testing.expectEqual(@as(usize, 0), (try history.load()).len);
+}
+
+test "chmod recovery keeps an offline revert to the old directory mode" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try share.dir.createDir(testing.io, "dir", .default_dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const old = try observeTestRow(allocator, share.dir, "dir", 1, 6);
+    try history.save(old);
+    var intended = old;
+    intended.permissions = if (old.permissions == 0o700) 0o750 else 0o700;
+    intended.sequence = 2;
+    intended.version = try vectors.advance(allocator, old.version.?, test_local_short, 7);
+    try history.prepare(intended);
+    try publication.changeDirMode(testing.io, share.dir, intended);
+    try publication.changeDirMode(testing.io, share.dir, old);
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(@as(i64, 3), rows[0].sequence);
+    try testing.expect(testCounter(rows[0], test_local_short).? > 7);
+    try testing.expectEqual(old.permissions, rows[0].permissions);
+    try expectTestMode(share.dir, "dir", old.permissions);
+    try testing.expect((try history.pending()) == null);
+}
+
+test "a dirty ignored directory fails preflight before any remote mutation" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try share.dir.createDir(testing.io, "src", .default_dir);
+    try writeTestFile(share.dir, ".stignore", "*.o\n");
+    try writeTestFile(share.dir, "src/keep.o", "private");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const initial = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{});
+    const directory = findConst(initial, "src") orelse return error.TestUnexpectedResult;
+    const deleted_version = try vectors.advance(
+        allocator,
+        directory.version.?,
+        test_peer_short,
+        1,
+    );
+    const remote = [_]FileInfo{
+        .{
+            .name = "src",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .deleted = true,
+            .version = deleted_version,
+        },
+        .{
+            .name = "unrelated",
+            .permissions = 0o644,
+            .block_size = 128 * 1024,
+            .blocks = &test_empty_blocks,
+            .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 2 }} },
+        },
+    };
+
+    try testing.expectError(
+        error.DirNotEmpty,
+        reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote),
+    );
+    try expectTestContents(share.dir, "src/keep.o", "private");
+    try expectTestAbsent(share.dir, "unrelated");
+    try testing.expect((try history.pending()) == null);
+}
+
+test "remote symlink tombstones tolerate but never publish residual targets" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try share.dir.symLink(testing.io, "missing", "link", .{ .is_directory = false });
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try openTestHistory(allocator, state.dir, share.dir);
+    defer history.deinit();
+    const old = try observeTestRow(allocator, share.dir, "link", 1, 6);
+    try history.save(old);
+    const counters = try allocator.alloc(Counter, 2);
+    counters[0] = .{ .id = test_local_short, .value = 6 };
+    counters[1] = .{ .id = test_peer_short, .value = 7 };
+    const remote = [_]FileInfo{.{
+        .name = "link",
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .deleted = true,
+        .permissions = 0o777,
+        .modified_s = 99,
+        .symlink_target = "../never-resolve",
+        .version = .{ .counters = counters },
+    }};
+
+    const rows = try reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &remote);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expect(rows[0].deleted);
+    try testing.expectEqual(@as(usize, 0), rows[0].symlink_target.len);
+    try expectTestAbsent(share.dir, "link");
 }

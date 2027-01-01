@@ -2,8 +2,8 @@
 //!
 //! Vectors are sorted by counter ID, as in Syncthing's `lib/protocol/vector.go`.
 //! The caller owns the arena used for results and keeps borrowed FileInfo data
-//! alive for the round. Content hashes are checked by the caller; this module
-//! only compares metadata and chooses an action.
+//! alive for the round. Reconciliation uses the scanner's equivalence rules,
+//! with a digest-only fallback for metadata fixtures that omit block lists.
 
 const std = @import("std");
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -17,6 +17,8 @@ const Counter = bep.messages.Counter;
 const FileInfo = bep.messages.FileInfo;
 const Vector = bep.messages.Vector;
 const testingx = @import("testingx");
+
+const scan = @import("scan.zig");
 
 const max_counters = 64;
 
@@ -164,9 +166,10 @@ pub fn validate(v: Vector) !void {
 /// Reconcile one local and remote version of a file.
 ///
 /// Strict descendants keep or take directly. Concurrent live-versus-deleted
-/// versions keep the live file and merge vectors. Identical content and two
-/// tombstones also merge without a conflict copy. Other concurrent edits use
-/// modification time and then Syncthing's vector tie-break to choose the winner.
+/// versions keep the live entry and merge vectors. Identical payloads, including
+/// permission-only edits and directories, merge without a conflict copy. Other
+/// concurrent edits use modification time and then Syncthing's vector tie-break
+/// to choose the winner. Concurrent live type changes fail closed.
 pub fn decide(local: FileInfo, remote: FileInfo) !Action {
     const local_version = local.version orelse Vector{};
     const remote_version = remote.version orelse Vector{};
@@ -176,7 +179,7 @@ pub fn decide(local: FileInfo, remote: FileInfo) !Action {
     const order = compare(local_version, remote_version);
     switch (order) {
         .equal => {
-            if (!sameContent(local, remote)) return error.InconsistentEqualVersions;
+            if (!equivalent(local, remote)) return error.InconsistentEqualVersions;
             return .keep;
         },
         .before => return .take,
@@ -212,13 +215,16 @@ fn advanceInsert(
     return .{ .counters = counters };
 }
 
-fn decideConcurrent(local: FileInfo, remote: FileInfo, order: Order) Action {
+fn decideConcurrent(local: FileInfo, remote: FileInfo, order: Order) !Action {
     if (local.deleted != remote.deleted) {
         return if (local.deleted) .merge_remote else .merge_local;
     }
+    if (!local.deleted and local.type != remote.type) {
+        return error.ConcurrentTypeMismatch;
+    }
 
     const winner = conflictWinner(local, remote, order);
-    if (local.deleted or sameContent(local, remote)) {
+    if (local.deleted or samePayload(local, remote)) {
         return if (winner == .local) .merge_local else .merge_remote;
     }
     return if (winner == .local) .conflict_local else .conflict_remote;
@@ -234,12 +240,28 @@ fn conflictWinner(local: FileInfo, remote: FileInfo, order: Order) Winner {
     return if (order == .concurrent_after) .local else .remote;
 }
 
-fn sameContent(local: FileInfo, remote: FileInfo) bool {
-    if (local.deleted != remote.deleted) return false;
-    if (local.deleted) return true;
-    if (local.type != remote.type) return false;
-    if (local.size != remote.size) return false;
-    return mem.eql(u8, local.blocks_hash, remote.blocks_hash);
+fn equivalent(local: FileInfo, remote: FileInfo) bool {
+    if (digestOnlyMismatch(local, remote)) return false;
+    return scan.same(local, remote);
+}
+
+fn samePayload(local: FileInfo, remote: FileInfo) bool {
+    var left = local;
+    var right = remote;
+    // Permission-only concurrent edits have a deterministic metadata winner.
+    left.no_permissions = true;
+    right.no_permissions = true;
+    return equivalent(left, right);
+}
+
+fn digestOnlyMismatch(local: FileInfo, remote: FileInfo) bool {
+    if (local.deleted or remote.deleted) return false;
+    if (local.type != .FILE_INFO_TYPE_FILE) return false;
+    if (remote.type != .FILE_INFO_TYPE_FILE) return false;
+    if (local.blocks.len != 0 or remote.blocks.len != 0) return false;
+    if (local.blocks_hash.len == 0 and remote.blocks_hash.len == 0) return false;
+    if (local.size != remote.size) return true;
+    return !mem.eql(u8, local.blocks_hash, remote.blocks_hash);
 }
 
 fn expectVector(expected: []const Counter, actual: Vector) !void {
@@ -517,6 +539,23 @@ fn deletedFile(version: Vector) FileInfo {
     return .{ .version = version, .deleted = true };
 }
 
+fn directoryFile(version: Vector) FileInfo {
+    return .{
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .version = version,
+        .permissions = 0o755,
+    };
+}
+
+fn symlinkFile(version: Vector, target: []const u8) FileInfo {
+    return .{
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .version = version,
+        .no_permissions = true,
+        .symlink_target = target,
+    };
+}
+
 test "decide keeps or takes strict descendants and checks equal-version content" {
     const older: Vector = .{ .counters = &.{.{ .id = 1, .value = 1 }} };
     const newer: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
@@ -609,6 +648,82 @@ test "concurrent edit versus delete keeps the live file and merges" {
     remote.modified_s = 100;
     try testing.expectEqual(Action.merge_local, try decide(local, remote));
     try testing.expectEqual(Action.merge_remote, try decide(remote, local));
+}
+
+test "equal versions reject a tracked mode mismatch" {
+    const version: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    var local = liveFile(version, content_a);
+    var remote = liveFile(version, content_a);
+    local.permissions = 0o644;
+    remote.permissions = 0o600;
+    try testing.expectError(error.InconsistentEqualVersions, decide(local, remote));
+
+    remote.no_permissions = true;
+    try testing.expectEqual(Action.keep, try decide(local, remote));
+    remote.no_permissions = false;
+    remote.permissions = 0o100644;
+    local.permissions = 0o644;
+    try testing.expectEqual(Action.keep, try decide(local, remote));
+}
+
+test "concurrent mode edits merge without a conflict copy" {
+    const local_version: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    const remote_version: Vector = .{ .counters = &.{.{ .id = 2, .value = 1 }} };
+    var local = liveFile(local_version, content_a);
+    var remote = liveFile(remote_version, content_a);
+    local.permissions = 0o644;
+    remote.permissions = 0o600;
+    local.modified_s = 10;
+    remote.modified_s = 11;
+    try testing.expectEqual(Action.merge_remote, try decide(local, remote));
+    try testing.expectEqual(Action.merge_local, try decide(remote, local));
+
+    remote.blocks_hash = content_b;
+    try testing.expectEqual(Action.conflict_remote, try decide(local, remote));
+}
+
+test "concurrent directories use deterministic metadata merges" {
+    const local_version: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    const remote_version: Vector = .{ .counters = &.{.{ .id = 2, .value = 1 }} };
+    var local = directoryFile(local_version);
+    var remote = directoryFile(remote_version);
+    local.size = 0;
+    remote.size = 128;
+    local.permissions = 0o755;
+    remote.permissions = 0o700;
+    local.modified_s = 10;
+    remote.modified_s = 11;
+    try testing.expectEqual(Action.merge_remote, try decide(local, remote));
+    try testing.expectEqual(Action.merge_local, try decide(remote, local));
+
+    remote.version = local.version;
+    try testing.expectError(error.InconsistentEqualVersions, decide(local, remote));
+}
+
+test "concurrent symlink targets merge or conflict like file contents" {
+    const local_version: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    const remote_version: Vector = .{ .counters = &.{.{ .id = 2, .value = 1 }} };
+    var local = symlinkFile(local_version, "target-a");
+    var remote = symlinkFile(remote_version, "target-a");
+    local.modified_s = 10;
+    remote.modified_s = 11;
+    try testing.expectEqual(Action.merge_remote, try decide(local, remote));
+
+    remote.symlink_target = "target-b";
+    try testing.expectEqual(Action.conflict_remote, try decide(local, remote));
+    try testing.expectEqual(Action.conflict_local, try decide(remote, local));
+
+    remote.version = local.version;
+    try testing.expectError(error.InconsistentEqualVersions, decide(local, remote));
+}
+
+test "concurrent live type mismatches fail closed" {
+    const local_version: Vector = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    const remote_version: Vector = .{ .counters = &.{.{ .id = 2, .value = 1 }} };
+    const local = liveFile(local_version, content_a);
+    const remote = directoryFile(remote_version);
+    try testing.expectError(error.ConcurrentTypeMismatch, decide(local, remote));
+    try testing.expectError(error.ConcurrentTypeMismatch, decide(remote, local));
 }
 
 test "decide validates both vectors before reconciling" {

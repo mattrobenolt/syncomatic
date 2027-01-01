@@ -78,7 +78,7 @@ The caller must keep the folder and device slot assignments stable across restar
 
 The experimental `--sync` and `--listen` modes in `syncomatic-pull` are narrow consumers of the store. Device slot 0 holds local rows and slot 2 holds one pending mutation intent. Slot 1 is unused. They do not use peer cursors and are not a general multi-device schema. Complete `FileInfo` protobuf records live in immutable SHA-256-named objects under `STATE_DIR/objects`. `STATE_DIR/index` holds the grouped index. `history.identity` binds the local and peer device IDs, folder, share inode and resolved path. `history.initializing` recovers an interrupted first open. There is no object garbage collection. `STATE_DIR` must be private and initially empty.
 
-Rename evidence is implemented. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. This covers process crashes, not power loss. Keep `STATE_DIR` disposable.
+Rename evidence covers installs and deletes. A pending install consumes `STATE_DIR/incoming`. A pending delete creates `STATE_DIR/removed` by rename. Recovery selects the published revision from that evidence before a later scan reports user edits. A directory chmod has no rename sentinel. Crash recovery commits pending mode as baseline, never replays chmod and lets the next scan compare disk. Ignored paths stay private with an invalid history marker and are never announced. An ignored absence is an empty-version tombstone meaning unknown, so a live remote row can restore it. This covers process crashes, not power loss. Keep `STATE_DIR` disposable.
 
 ## What the index must remember
 

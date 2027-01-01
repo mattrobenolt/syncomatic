@@ -21,6 +21,8 @@ const FileInfo = bep.messages.FileInfo;
 const pb = @import("protobuf");
 const testingx = @import("testingx");
 
+const paths = @import("paths.zig");
+const publication = @import("publication.zig");
 const scan = @import("scan.zig");
 const wire = @import("wire.zig");
 
@@ -274,6 +276,7 @@ fn validateRequest(folder: []const u8, file: *const FileInfo, request: *const be
 fn validateFile(file: *const FileInfo) !void {
     try scan.validate(file.*);
     if (file.deleted) return error.UnsupportedFile;
+    if (file.type != .FILE_INFO_TYPE_FILE) return error.UnsupportedFile;
 }
 
 fn verifyHash(data: []const u8, expected: []const u8) !void {
@@ -283,10 +286,12 @@ fn verifyHash(data: []const u8, expected: []const u8) !void {
     if (!mem.eql(u8, &actual, expected)) return error.BlockHashMismatch;
 }
 
-fn openRegular(io: Io, dir: Io.Dir, name: []const u8, expected_size: i64) !Io.File {
+fn openRegular(io: Io, root: Io.Dir, name: []const u8, expected_size: i64) !Io.File {
     try scan.validateName(name);
     if (expected_size < 0) return error.InvalidBlockMap;
-    const file = try dir.openFile(io, name, .{
+    const parent = try paths.parent(io, root, name);
+    defer parent.close(io);
+    const file = try parent.dir.openFile(io, parent.leaf, .{
         .mode = .read_only,
         .allow_directory = false,
         .path_only = false,
@@ -770,4 +775,160 @@ test "empty files stage and serve without network bytes" {
     try testing.expectEqual(@as(u64, 0), channel.stats.requested);
     try testing.expectEqual(@as(u64, 0), channel.stats.reused);
     try testing.expectEqual(@as(u64, 0), channel.stats.served);
+}
+
+test "block reads reject parent links for local reuse and serving" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer temporary.cleanup();
+    try temporary.dir.createDir(testing.io, "share", .default_dir);
+    try temporary.dir.createDir(testing.io, "state", .default_dir);
+    try temporary.dir.createDir(testing.io, "outside", .default_dir);
+    try writeTestFile(temporary.dir, "outside/secret", "abc");
+    const share = try temporary.dir.openDir(testing.io, "share", .{
+        .access_sub_paths = true,
+        .iterate = false,
+        .follow_symlinks = false,
+    });
+    defer share.close(testing.io);
+    const state = try temporary.dir.openDir(testing.io, "state", .{
+        .access_sub_paths = true,
+        .iterate = false,
+        .follow_symlinks = false,
+    });
+    defer state.close(testing.io);
+    try share.symLink(testing.io, "../outside", "linked", .{ .is_directory = true });
+
+    const source_blocks = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const source: FileInfo = .{
+        .name = "linked/secret",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &source_blocks,
+    };
+    const target: FileInfo = .{
+        .name = "new",
+        .size = 3,
+        .block_size = max_block_size,
+        .blocks = &source_blocks,
+    };
+    const files = [_]FileInfo{source};
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: Channel = .init(&reader, &sent.writer, "interop");
+    try testing.expectError(error.NotDir, channel.serve(
+        testing.allocator,
+        testing.io,
+        share,
+        &files,
+        .{
+            .folder = "interop",
+            .name = source.name,
+            .size = 3,
+            .hash = abc_hash,
+        },
+    ));
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.NotDir, channel.stage(
+        arena.allocator(),
+        testing.io,
+        share,
+        state,
+        source,
+        target,
+    ));
+    try expectContents(temporary.dir, "outside/secret", "abc");
+    try testing.expectEqual(@as(usize, 0), sent.written().len);
+}
+
+test "regular chmod-only staging reuses local blocks and applies mode" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, "nested", .default_dir);
+    try writeTestFile(share.dir, "nested/old", "abc");
+    const source_blocks = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = abc_hash }};
+    const source: FileInfo = .{
+        .name = "nested/old",
+        .size = 3,
+        .permissions = 0o600,
+        .block_size = max_block_size,
+        .blocks = &source_blocks,
+    };
+    const target: FileInfo = .{
+        .name = "nested/new",
+        .size = 3,
+        .permissions = 0o640,
+        .block_size = max_block_size,
+        .blocks = &source_blocks,
+    };
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: Channel = .init(&reader, &sent.writer, "interop");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    try channel.stage(arena.allocator(), testing.io, share.dir, state.dir, source, target);
+    try publication.setStagedMode(testing.io, state.dir, target);
+    try publication.install(testing.io, share.dir, state.dir, target.name, false);
+
+    try expectContents(share.dir, "nested/new", "abc");
+    const stat = try share.dir.statFile(testing.io, "nested/new", .{ .follow_symlinks = false });
+    const mode: u32 = @intCast(@backingInt(stat.permissions) & 0o777);
+    try testing.expectEqual(@as(u32, 0o640), mode);
+    try testing.expectEqual(@as(u64, 3), channel.stats.reused);
+    try testing.expectEqual(@as(u64, 0), channel.stats.requested);
+}
+
+test "block stage and serve reject directory and symlink records" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    const records = [_]FileInfo{
+        .{
+            .name = "dir",
+            .type = .FILE_INFO_TYPE_DIRECTORY,
+            .permissions = 0o700,
+        },
+        .{
+            .name = "link",
+            .type = .FILE_INFO_TYPE_SYMLINK,
+            .no_permissions = true,
+            .symlink_target = "target",
+        },
+    };
+
+    for (records) |file| {
+        var reader: Io.Reader = .fixed("");
+        var sent: Io.Writer.Allocating = .init(testing.allocator);
+        defer sent.deinit();
+        var channel: Channel = .init(&reader, &sent.writer, "interop");
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectError(error.UnsupportedFile, channel.stage(
+            arena.allocator(),
+            testing.io,
+            share.dir,
+            state.dir,
+            null,
+            file,
+        ));
+        const files = [_]FileInfo{file};
+        try testing.expectError(error.UnsupportedFile, channel.serve(
+            testing.allocator,
+            testing.io,
+            share.dir,
+            &files,
+            .{ .folder = "interop", .name = file.name },
+        ));
+        try testing.expectEqual(@as(usize, 0), sent.written().len);
+    }
 }

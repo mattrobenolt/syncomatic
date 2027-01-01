@@ -1,9 +1,9 @@
 //! Bounded, no-follow filesystem observations for the two-way sync sandbox.
 //!
-//! A snapshot is a complete, name-sorted view of the regular files in one flat
-//! share. The required marker and Syncthing's internal entries are never
-//! advertised. All returned storage belongs to the caller's arena and remains
-//! valid for the round; file contents are hashed in one reusable block buffer.
+//! A snapshot is a complete, name-sorted view of regular files, directories,
+//! and safe relative symlinks. The required marker and Syncthing's internal
+//! entries are never advertised. All returned storage belongs to the caller's
+//! arena and remains valid for the round; file contents use a fixed block buffer.
 
 const std = @import("std");
 const ArrayList = std.ArrayList;
@@ -19,9 +19,11 @@ const time = std.time;
 const bep = @import("bep");
 const BlockInfo = bep.messages.BlockInfo;
 const FileInfo = bep.messages.FileInfo;
+const FileInfoType = bep.messages.FileInfoType;
 const testingx = @import("testingx");
 
-const transfer = @import("transfer.zig");
+const ignore = @import("ignore.zig");
+const paths = @import("paths.zig");
 
 const marker_name = ".stfolder";
 const block_size: i32 = 128 * 1024;
@@ -29,71 +31,116 @@ const max_file_size: u64 = 8 * 1024 * 1024;
 const max_tree_size: u64 = 32 * 1024 * 1024;
 const max_files: u32 = 256;
 const max_blocks: u32 = 64;
+const max_depth: u32 = 16;
+const max_path_length = 1024;
+const permissions_mask: u32 = 0o777;
+const reserved_names = [_][]const u8{ marker_name, ".stignore", ".stversions" };
+const temporary_prefixes = [_][]const u8{ ".syncthing.", "~syncthing~" };
 
-/// Return a complete live view, or fail without converting an error to absence.
+const Frame = struct {
+    dir: Io.Dir,
+    iterator: Io.Dir.Iterator,
+    prefix: []const u8,
+    depth: u32,
+
+    fn init(dir: Io.Dir, prefix: []const u8, depth: u32) Frame {
+        return .{
+            .dir = dir,
+            .iterator = dir.iterate(),
+            .prefix = prefix,
+            .depth = depth,
+        };
+    }
+};
+
+const Modified = struct {
+    seconds: i64,
+    nanoseconds: i32,
+};
+
+/// Load the share's ignore rules and return a complete live view.
 pub fn snapshot(arena: Allocator, io: Io, dir: Io.Dir) ![]FileInfo {
     try requireMarker(io, dir);
-    var files: ArrayList(FileInfo) = .empty;
-    var iterator = dir.iterate();
-    var total_size: u64 = 0;
-
-    while (try iterator.next(io)) |entry| {
-        if (isInternal(entry.name)) continue;
-        try validateName(entry.name);
-        if (files.items.len == max_files) return error.TooManyFiles;
-
-        const observed = try observeFile(arena, io, dir, entry.name);
-        // An iterated name that vanishes is an incomplete scan, not a deletion.
-        const file = observed orelse return error.FileChanged;
-        const file_size: u64 = @intCast(file.size);
-        if (file_size > max_tree_size - total_size) return error.TreeTooLarge;
-        total_size += file_size;
-        try files.append(arena, file);
-    }
-
-    const result = try files.toOwnedSlice(arena);
-    mem.sort(FileInfo, result, {}, fileNameLessThan);
-    return result;
+    const rules: ignore.Rules = try .load(arena, io, dir);
+    return scanTree(arena, io, dir, &rules);
 }
 
-/// Observe one basename, returning null only when that basename is absent.
+/// Return a complete live view using rules already loaded by the caller.
+pub fn snapshotFiltered(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    rules: *const ignore.Rules,
+) ![]FileInfo {
+    try requireMarker(io, dir);
+    return scanTree(arena, io, dir, rules);
+}
+
+/// Observe one relative path, returning null only when its leaf is absent.
 pub fn observe(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileInfo {
     try validateName(name);
     try requireMarker(io, dir);
-    return observeFile(arena, io, dir, name);
+    const parent_handle = try paths.parent(io, dir, name);
+    defer parent_handle.close(io);
+    return observeEntry(arena, io, parent_handle.dir, parent_handle.leaf, name);
 }
 
-/// Compare synchronizable content, not metadata or version history.
+/// Compare type, content, and tracked permissions, ignoring times and versions.
 pub fn same(a: FileInfo, b: FileInfo) bool {
-    if (a.deleted or b.deleted) return a.deleted == b.deleted;
     if (a.type != b.type) return false;
-    if (a.type != .FILE_INFO_TYPE_FILE) return false;
-    if (a.size != b.size) return false;
-    return blocksEqual(a.blocks, b.blocks);
+    if (a.deleted != b.deleted) return false;
+    if (a.invalid != b.invalid) return false;
+    if (!a.no_permissions and !b.no_permissions) {
+        if (a.permissions & permissions_mask != b.permissions & permissions_mask) {
+            return false;
+        }
+    }
+    if (a.deleted) return true;
+
+    return switch (a.type) {
+        .FILE_INFO_TYPE_FILE => a.size == b.size and blocksEqual(a.blocks, b.blocks),
+        .FILE_INFO_TYPE_DIRECTORY => true,
+        .FILE_INFO_TYPE_SYMLINK => mem.eql(u8, a.symlink_target, b.symlink_target),
+        else => false,
+    };
 }
 
-/// Validate an untrusted regular-file record without inspecting its version.
+/// Validate an untrusted record without inspecting its version.
 pub fn validate(file: FileInfo) !void {
     try validateName(file.name);
-    if (file.type != .FILE_INFO_TYPE_FILE) return error.UnsupportedFile;
+    switch (file.type) {
+        .FILE_INFO_TYPE_FILE,
+        .FILE_INFO_TYPE_DIRECTORY,
+        .FILE_INFO_TYPE_SYMLINK,
+        => {},
+        else => return error.UnsupportedFile,
+    }
     if (file.invalid) return error.UnsupportedFile;
     if (file.encrypted.len != 0) return error.UnsupportedFile;
     if (file.encryption_trailer_size != 0) return error.UnsupportedFile;
     if (file.size < 0) return error.InvalidBlockMap;
+    if (file.permissions & ~permissions_mask != 0) return error.UnsafePermissions;
 
-    // Stock retains size, block size, and blocks_hash when deleting a file.
-    // None describes content after deletion, but a retained block list would.
+    // Stock clears blocks, their hash, and size when deleting. Other residue,
+    // including a symlink target, can remain but never describes live content.
     if (file.deleted) {
+        if (file.size != 0) return error.InvalidBlockMap;
         if (file.blocks.len != 0) return error.InvalidBlockMap;
+        if (file.blocks_hash.len != 0) return error.InvalidBlockMap;
         return;
     }
-    try validateLive(file);
+    switch (file.type) {
+        .FILE_INFO_TYPE_FILE => try validateLiveFile(file),
+        .FILE_INFO_TYPE_DIRECTORY => try validateLiveDirectory(file),
+        .FILE_INFO_TYPE_SYMLINK => try validateLiveSymlink(file),
+        else => unreachable,
+    }
 }
 
-/// Accept only a printable ASCII basename that is not Syncthing-internal.
+/// Validate a canonical, bounded, non-internal relative path.
 pub fn validateName(name: []const u8) !void {
-    try transfer.validateName(name);
-    if (isInternal(name)) return error.InvalidName;
+    try paths.validate(name);
+    return validateReservedAliases(name);
 }
 
 /// Hash the concatenated block hashes exactly as stock protocol.BlocksHash.
@@ -103,15 +150,166 @@ pub fn blocksHash(blocks: []const BlockInfo) [Sha256.digest_length]u8 {
     return hasher.finalResult();
 }
 
-fn observeFile(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileInfo {
-    const path_stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
+fn scanTree(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    rules: *const ignore.Rules,
+) ![]FileInfo {
+    var files: ArrayList(FileInfo) = .empty;
+    var total_size: u64 = 0;
+    var frames: [max_depth + 1]Frame = undefined;
+    frames[0] = .init(dir, "", 0);
+    var frame_count: u32 = 1;
+    defer closeFrames(io, &frames, frame_count);
+    var name_buffer: [max_path_length]u8 = undefined;
+
+    while (frame_count > 0) {
+        const frame_index = frame_count - 1;
+        const next = try frames[frame_index].iterator.next(io);
+        if (next == null) {
+            if (frame_index > 0) frames[frame_index].dir.close(io);
+            frame_count -= 1;
+            continue;
+        }
+        const entry = next.?;
+        const name = try joinName(&name_buffer, frames[frame_index].prefix, entry.name);
+        if (isInternalPath(name)) continue;
+        try validateName(name);
+        if (rules.matches(name)) continue;
+        try validateDistinctName(files.items, name);
+        if (files.items.len == max_files) return error.TooManyFiles;
+
+        // An iterated name that vanishes is an incomplete scan, not a deletion.
+        const file = (try observeEntry(arena, io, frames[frame_index].dir, entry.name, name)) orelse
+            return error.FileChanged;
+        if (file.type == .FILE_INFO_TYPE_FILE) {
+            const file_size: u64 = @intCast(file.size);
+            if (file_size > max_tree_size - total_size) return error.TreeTooLarge;
+            total_size += file_size;
+        }
+        try files.append(arena, file);
+        if (file.type == .FILE_INFO_TYPE_DIRECTORY) {
+            try pushDirectory(io, &frames, &frame_count, frame_index, entry.name, file.name);
+        }
+    }
+
+    const result = try files.toOwnedSlice(arena);
+    mem.sort(FileInfo, result, {}, fileNameLessThan);
+    return result;
+}
+
+fn pushDirectory(
+    io: Io,
+    frames: *[max_depth + 1]Frame,
+    frame_count: *u32,
+    parent_index: u32,
+    leaf: []const u8,
+    name: []const u8,
+) !void {
+    const depth = frames[parent_index].depth + 1;
+    if (depth > max_depth) return error.InvalidName;
+    const child = frames[parent_index].dir.openDir(io, leaf, .{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| {
+        if (err == error.FileNotFound) return error.FileChanged;
+        return err;
+    };
+    frames[frame_count.*] = .init(child, name, depth);
+    frame_count.* += 1;
+}
+
+fn closeFrames(io: Io, frames: *[max_depth + 1]Frame, count: u32) void {
+    var index: u32 = 1;
+    while (index < count) : (index += 1) frames[index].dir.close(io);
+}
+
+fn joinName(
+    buffer: *[max_path_length]u8,
+    prefix: []const u8,
+    leaf: []const u8,
+) ![]const u8 {
+    if (prefix.len > max_path_length) return error.InvalidName;
+    const separator: usize = if (prefix.len == 0) 0 else 1;
+    if (prefix.len == max_path_length and separator == 1) return error.InvalidName;
+    const leaf_start = prefix.len + separator;
+    if (leaf.len > max_path_length - leaf_start) return error.InvalidName;
+    @memcpy(buffer[0..prefix.len], prefix);
+    if (separator == 1) buffer[prefix.len] = '/';
+    @memcpy(buffer[leaf_start..][0..leaf.len], leaf);
+    return buffer[0 .. leaf_start + leaf.len];
+}
+
+fn isInternalPath(name: []const u8) bool {
+    var components = mem.splitScalar(u8, name, '/');
+    while (components.next()) |component| {
+        if (isExactInternalComponent(component)) return true;
+    }
+    return false;
+}
+
+fn isExactInternalComponent(component: []const u8) bool {
+    for (reserved_names) |reserved| {
+        if (mem.eql(u8, component, reserved)) return true;
+    }
+    for (temporary_prefixes) |prefix| {
+        if (mem.startsWith(u8, component, prefix)) return true;
+    }
+    return false;
+}
+
+fn validateReservedAliases(name: []const u8) !void {
+    var components = mem.splitScalar(u8, name, '/');
+    while (components.next()) |component| {
+        for (reserved_names) |reserved| {
+            if (mem.eql(u8, component, reserved)) continue;
+            if (paths.eqlFold(component, reserved)) return error.CaseCollision;
+        }
+        if (paths.isInternal(component) and !isExactInternalComponent(component)) {
+            return error.CaseCollision;
+        }
+    }
+}
+
+fn validateDistinctName(files: []const FileInfo, name: []const u8) !void {
+    for (files) |file| {
+        if (paths.eqlFold(file.name, name)) return error.CaseCollision;
+    }
+}
+
+fn observeEntry(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    leaf: []const u8,
+    name: []const u8,
+) !?FileInfo {
+    const stat = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
     };
-    if (path_stat.kind != .file) return error.UnsupportedEntry;
-    if (path_stat.size > max_file_size) return error.FileTooLarge;
+    const observed: FileInfo = switch (stat.kind) {
+        .file => (try observeRegular(arena, io, dir, leaf, name, stat)) orelse return null,
+        .directory => try makeDirectoryObservation(arena, name, stat),
+        .sym_link => try makeSymlinkObservation(arena, io, dir, leaf, name),
+        else => return error.UnsupportedEntry,
+    };
+    try validate(observed);
+    return observed;
+}
 
-    const file = dir.openFile(io, name, .{
+fn observeRegular(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    leaf: []const u8,
+    name: []const u8,
+    path_stat: Io.File.Stat,
+) !?FileInfo {
+    if (path_stat.size > max_file_size) return error.FileTooLarge;
+    const file = dir.openFile(io, leaf, .{
         .mode = .read_only,
         .allow_directory = false,
         .path_only = false,
@@ -129,11 +327,11 @@ fn observeFile(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileIn
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.UnsupportedEntry;
     if (stat.size > max_file_size) return error.FileTooLarge;
-    const observation = try makeObservation(arena, io, file, name, stat);
+    const observation = try makeFileObservation(arena, io, file, name, stat);
     return observation;
 }
 
-fn makeObservation(
+fn makeFileObservation(
     arena: Allocator,
     io: Io,
     file: Io.File,
@@ -142,27 +340,66 @@ fn makeObservation(
 ) !FileInfo {
     const blocks = try readBlocks(arena, io, file, stat.size);
     const digest = blocksHash(blocks);
-    const owned_name = try arena.dupe(u8, name);
-    const owned_digest = try arena.dupe(u8, &digest);
-
-    const total_ns = stat.mtime.toNanoseconds();
-    const seconds_ns = @divFloor(total_ns, time.ns_per_s);
-    const modified_s = math.cast(i64, seconds_ns) orelse return error.InvalidTimestamp;
-    const modified_ns: i32 = @intCast(total_ns - seconds_ns * time.ns_per_s);
-    const mode = @backingInt(stat.permissions);
-    const permissions: u32 = @intCast(mode & 0o777);
-
+    const modified = try modifiedTime(stat);
     return .{
-        .name = owned_name,
+        .name = try arena.dupe(u8, name),
         .type = .FILE_INFO_TYPE_FILE,
         .size = @intCast(stat.size),
-        .permissions = permissions,
-        .modified_s = modified_s,
-        .modified_ns = modified_ns,
+        .permissions = permissionBits(stat),
+        .modified_s = modified.seconds,
+        .modified_ns = modified.nanoseconds,
         .block_size = block_size,
         .blocks = blocks,
-        .blocks_hash = owned_digest,
+        .blocks_hash = try arena.dupe(u8, &digest),
     };
+}
+
+fn makeDirectoryObservation(
+    arena: Allocator,
+    name: []const u8,
+    stat: Io.File.Stat,
+) !FileInfo {
+    const modified = try modifiedTime(stat);
+    return .{
+        .name = try arena.dupe(u8, name),
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = permissionBits(stat),
+        .modified_s = modified.seconds,
+        .modified_ns = modified.nanoseconds,
+    };
+}
+
+fn makeSymlinkObservation(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    leaf: []const u8,
+    name: []const u8,
+) !FileInfo {
+    // Linux and macOS both bound link targets below this fixed storage size.
+    var target_storage: [4096]u8 = undefined;
+    const target_len = try dir.readLink(io, leaf, &target_storage);
+    const target = target_storage[0..target_len];
+    try paths.validateTarget(target);
+    return .{
+        .name = try arena.dupe(u8, name),
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .no_permissions = true,
+        .symlink_target = try arena.dupe(u8, target),
+    };
+}
+
+fn modifiedTime(stat: Io.File.Stat) !Modified {
+    const total_ns = stat.mtime.toNanoseconds();
+    const seconds_ns = @divFloor(total_ns, time.ns_per_s);
+    const seconds = math.cast(i64, seconds_ns) orelse return error.InvalidTimestamp;
+    const nanoseconds: i32 = @intCast(total_ns - seconds_ns * time.ns_per_s);
+    return .{ .seconds = seconds, .nanoseconds = nanoseconds };
+}
+
+fn permissionBits(stat: Io.File.Stat) u32 {
+    const mode = @backingInt(stat.permissions);
+    return @intCast(mode & permissions_mask);
 }
 
 fn readBlocks(arena: Allocator, io: Io, file: Io.File, size: u64) ![]BlockInfo {
@@ -196,7 +433,8 @@ fn readBlocks(arena: Allocator, io: Io, file: Io.File, size: u64) ![]BlockInfo {
     return blocks;
 }
 
-fn validateLive(file: FileInfo) !void {
+fn validateLiveFile(file: FileInfo) !void {
+    if (file.symlink_target.len != 0) return error.UnsupportedFile;
     if (file.size > max_file_size) return error.FileTooLarge;
     if (file.block_size != block_size) return error.InvalidBlockMap;
     if (file.blocks.len > max_blocks) return error.TooManyBlocks;
@@ -221,6 +459,28 @@ fn validateLive(file: FileInfo) !void {
     }
 }
 
+fn validateLiveDirectory(file: FileInfo) !void {
+    try requireNoContent(file);
+    if (file.symlink_target.len != 0) return error.UnsupportedFile;
+    if (file.permissions & 0o700 != 0o700) return error.UnsafePermissions;
+}
+
+fn validateLiveSymlink(file: FileInfo) !void {
+    try requireNoContent(file);
+    if (!file.no_permissions) return error.UnsupportedFile;
+    if (file.permissions != 0) return error.UnsafePermissions;
+    if (file.modified_s != 0) return error.UnsupportedFile;
+    if (file.modified_ns != 0) return error.UnsupportedFile;
+    try paths.validateTarget(file.symlink_target);
+}
+
+fn requireNoContent(file: FileInfo) !void {
+    if (file.size != 0) return error.InvalidBlockMap;
+    if (file.block_size != 0) return error.InvalidBlockMap;
+    if (file.blocks.len != 0) return error.InvalidBlockMap;
+    if (file.blocks_hash.len != 0) return error.InvalidBlockMap;
+}
+
 fn validateBlock(file: FileInfo, block: BlockInfo, index: usize) !void {
     const expected_offset: i64 = @intCast(index * @as(usize, block_size));
     if (block.offset != expected_offset) return error.InvalidBlockMap;
@@ -237,12 +497,6 @@ fn requireMarker(io: Io, dir: Io.Dir) !void {
         return err;
     };
     if (stat.kind != .directory) return error.InvalidFolderMarker;
-}
-
-fn isInternal(name: []const u8) bool {
-    if (mem.eql(u8, name, marker_name)) return true;
-    if (mem.eql(u8, name, ".stignore")) return true;
-    return mem.eql(u8, name, ".stversions");
 }
 
 fn blocksEqual(a: []const BlockInfo, b: []const BlockInfo) bool {
@@ -326,11 +580,26 @@ test "blocksHash matches stock for empty, one-block, and multi-block maps" {
     ), &blocksHash(&multi_blocks));
 }
 
-test "validateName rejects traversal, non-ASCII, and stock internals" {
+test "validateName accepts nested NFC and rejects unsafe or reserved paths" {
     try validateName("ordinary file.txt");
-    const invalid = [_][]const u8{ "", "..", "../outside", "dir/file", "caf\u{00e9}" };
+    try validateName("nested/caf\u{00e9}.txt");
+    const invalid = [_][]const u8{
+        "",
+        "..",
+        "../outside",
+        "/absolute",
+        "nested/..",
+        "cafe\u{0301}",
+        "back\\slash",
+    };
     for (invalid) |name| try testing.expectError(error.InvalidName, validateName(name));
-    const reserved = [_][]const u8{ ".stfolder", ".stignore", ".stversions" };
+    const reserved = [_][]const u8{
+        ".stfolder",
+        ".stignore",
+        ".stversions",
+        ".syncthing.unfinished",
+        "~syncthing~unfinished",
+    };
     for (reserved) |name| try testing.expectError(error.InvalidName, validateName(name));
 }
 
@@ -344,19 +613,25 @@ test "validate accepts canonical empty, short-tail, and omitted blocks hash" {
     try validate(with_hash);
 }
 
-test "validate checks tombstones but ignores residual content metadata" {
+test "validate checks tombstone content and tolerates inert residual metadata" {
     const tombstone: FileInfo = .{
         .name = "gone",
+        .type = .FILE_INFO_TYPE_SYMLINK,
         .deleted = true,
-        .size = 12345,
         .block_size = 999,
-        .blocks_hash = abc_hash,
+        .symlink_target = "../residual-is-never-resolved",
     };
     try validate(tombstone);
 
     var with_blocks = tombstone;
     with_blocks.blocks = &abc_blocks;
     try testing.expectError(error.InvalidBlockMap, validate(with_blocks));
+    var with_size = tombstone;
+    with_size.size = 12345;
+    try testing.expectError(error.InvalidBlockMap, validate(with_size));
+    var with_hash = tombstone;
+    with_hash.blocks_hash = abc_hash;
+    try testing.expectError(error.InvalidBlockMap, validate(with_hash));
     var negative = tombstone;
     negative.size = -1;
     try testing.expectError(error.InvalidBlockMap, validate(negative));
@@ -404,21 +679,66 @@ test "validate rejects malformed block maps" {
     try testing.expectError(error.InvalidBlockMap, validate(bad_blocks_hash));
 }
 
-test "validate rejects unsupported live records and oversized files" {
-    var directory = empty_file;
-    directory.type = .FILE_INFO_TYPE_DIRECTORY;
-    try testing.expectError(error.UnsupportedFile, validate(directory));
+test "validate accepts stock directory and symlink metadata" {
+    const directory: FileInfo = .{
+        .name = "nested",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o750,
+        .modified_s = 123,
+        .modified_ns = 456,
+    };
+    try validate(directory);
+    const link: FileInfo = .{
+        .name = "nested/link",
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .no_permissions = true,
+        .symlink_target = "target",
+    };
+    try validate(link);
+}
 
+test "validate rejects unsafe modes and malformed directory or link records" {
+    var directory: FileInfo = .{
+        .name = "nested",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o755,
+    };
+    directory.permissions = 0o4755;
+    try testing.expectError(error.UnsafePermissions, validate(directory));
+    directory.permissions = 0o055;
+    try testing.expectError(error.UnsafePermissions, validate(directory));
+    directory.permissions = 0o700;
+    directory.blocks = &empty_blocks;
+    try testing.expectError(error.InvalidBlockMap, validate(directory));
+
+    var link: FileInfo = .{
+        .name = "link",
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .no_permissions = true,
+        .symlink_target = "target",
+    };
+    link.modified_s = 1;
+    try testing.expectError(error.UnsupportedFile, validate(link));
+    link.modified_s = 0;
+    link.symlink_target = "../outside";
+    try testing.expectError(error.InvalidTarget, validate(link));
+}
+
+test "validate rejects unsupported live records and oversized files" {
     var encrypted = empty_file;
     encrypted.encrypted = "encrypted";
     try testing.expectError(error.UnsupportedFile, validate(encrypted));
+
+    var deprecated = empty_file;
+    deprecated.type = .FILE_INFO_TYPE_SYMLINK_FILE;
+    try testing.expectError(error.UnsupportedFile, validate(deprecated));
 
     var oversized = empty_file;
     oversized.size = max_file_size + 1;
     try testing.expectError(error.FileTooLarge, validate(oversized));
 }
 
-test "same compares content while ignoring metadata and tombstone residue" {
+test "same compares content and tracked modes while ignoring other metadata" {
     var other = abc_file;
     other.name = "different";
     other.permissions = 0o777;
@@ -427,21 +747,50 @@ test "same compares content while ignoring metadata and tombstone residue" {
     other.block_size = 256 * 1024;
     other.sequence = 99;
     other.version = .{ .counters = &.{.{ .id = 1, .value = 2 }} };
+    try testing.expect(!same(abc_file, other));
+    other.no_permissions = true;
     try testing.expect(same(abc_file, other));
 
     const changed_blocks = [_]BlockInfo{.{ .offset = 0, .size = 3, .hash = empty_hash }};
     other.blocks = &changed_blocks;
     try testing.expect(!same(abc_file, other));
 
-    const first_tombstone: FileInfo = .{ .name = "a", .deleted = true, .size = 3 };
+    const first_tombstone: FileInfo = .{ .name = "a", .deleted = true };
     const second_tombstone: FileInfo = .{
         .name = "b",
         .deleted = true,
-        .size = 999,
-        .blocks_hash = abc_hash,
+        .block_size = 999,
+        .symlink_target = "inert",
     };
     try testing.expect(same(first_tombstone, second_tombstone));
     try testing.expect(!same(first_tombstone, abc_file));
+}
+
+test "same handles directories and symlink targets without comparing times" {
+    const first_directory: FileInfo = .{
+        .name = "a",
+        .type = .FILE_INFO_TYPE_DIRECTORY,
+        .permissions = 0o700,
+        .size = 10,
+        .modified_s = 1,
+    };
+    var second_directory = first_directory;
+    second_directory.size = 999;
+    second_directory.modified_s = 2;
+    try testing.expect(same(first_directory, second_directory));
+    second_directory.permissions = 0o701;
+    try testing.expect(!same(first_directory, second_directory));
+
+    const first_link: FileInfo = .{
+        .type = .FILE_INFO_TYPE_SYMLINK,
+        .no_permissions = true,
+        .symlink_target = "first",
+    };
+    var second_link = first_link;
+    second_link.modified_s = 999;
+    try testing.expect(same(first_link, second_link));
+    second_link.symlink_target = "second";
+    try testing.expect(!same(first_link, second_link));
 }
 
 const MarkerCase = enum { missing, file, symlink };
@@ -487,15 +836,25 @@ test "snapshot and observe do not follow a marker symlink" {
     try expectMarkerRejected(.symlink);
 }
 
-test "observe returns null only for an absent basename with a valid marker" {
+test "observe distinguishes an absent leaf from a missing parent" {
     var temporary = testing.tmpDir(.{ .access_sub_paths = true });
     defer temporary.cleanup();
     try makeMarker(temporary.dir);
+    try temporary.dir.createDir(testing.io, "nested", .default_dir);
+    try writeTestFile(temporary.dir, "nested/file", "abc");
 
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const observed = try observe(arena_state.allocator(), testing.io, temporary.dir, "absent");
+    const arena = arena_state.allocator();
+    const nested = (try observe(arena, testing.io, temporary.dir, "nested/file")).?;
+    try testing.expectEqualStrings("nested/file", nested.name);
+    try testing.expectEqual(@as(i64, 3), nested.size);
+    const observed = try observe(arena, testing.io, temporary.dir, "nested/absent");
     try testing.expect(observed == null);
+    try testing.expectError(
+        error.FileNotFound,
+        observe(arena, testing.io, temporary.dir, "missing/absent"),
+    );
 }
 
 fn missingIteratedStatFile(
@@ -610,9 +969,12 @@ test "snapshot sorts live files and never advertises internal entries" {
     for (files) |file| try validate(file);
 }
 
-const UnsupportedCase = enum { directory, symlink };
+fn expectNames(files: []const FileInfo, expected: []const []const u8) !void {
+    try testing.expectEqual(expected.len, files.len);
+    for (expected, files) |name, file| try testing.expectEqualStrings(name, file.name);
+}
 
-fn expectUnsupportedEntry(case: UnsupportedCase) !void {
+test "snapshot walks nested directories and never follows safe symlinks" {
     var temporary = testing.tmpDir(.{
         .access_sub_paths = true,
         .iterate = true,
@@ -620,32 +982,210 @@ fn expectUnsupportedEntry(case: UnsupportedCase) !void {
     });
     defer temporary.cleanup();
     try makeMarker(temporary.dir);
-    switch (case) {
-        .directory => try temporary.dir.createDir(testing.io, "unsupported", .default_dir),
-        .symlink => {
-            try writeTestFile(temporary.dir, "target", "unchanged");
-            try temporary.dir.symLink(testing.io, "target", "unsupported", .{
-                .is_directory = false,
-            });
-        },
+    try temporary.dir.createDir(testing.io, "dir", .default_dir);
+    try temporary.dir.createDir(testing.io, "dir/deep", .default_dir);
+    try writeTestFile(temporary.dir, "dir/deep/file", "contents");
+    try temporary.dir.symLink(testing.io, "deep/file", "dir/link", .{
+        .is_directory = false,
+    });
+    try temporary.dir.symLink(testing.io, "dir", "dir-link", .{
+        .is_directory = true,
+    });
+
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const files = try snapshot(arena_state.allocator(), testing.io, temporary.dir);
+    try expectNames(files, &.{ "dir", "dir-link", "dir/deep", "dir/deep/file", "dir/link" });
+    for (files) |file| try validate(file);
+    try testing.expectEqual(FileInfoType.FILE_INFO_TYPE_DIRECTORY, files[0].type);
+    try testing.expectEqualStrings("dir", files[1].symlink_target);
+    try testing.expectEqualStrings("deep/file", files[4].symlink_target);
+    try testing.expect(files[4].no_permissions);
+    try testing.expectEqual(@as(i64, 0), files[4].modified_s);
+    try testing.expectEqual(@as(i32, 0), files[4].modified_ns);
+}
+
+test "snapshot enforces the sixteen-component depth bound iteratively" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var nested = try arena.dupe(u8, "d00");
+    try temporary.dir.createDirPath(testing.io, nested);
+    for (1..max_depth) |index| {
+        nested = try arena.print("{s}/d{d:0>2}", .{ nested, index });
+        try temporary.dir.createDirPath(testing.io, nested);
     }
+    const files = try snapshot(arena, testing.io, temporary.dir);
+    try testing.expectEqual(@as(usize, max_depth), files.len);
+
+    const too_deep = try arena.print("{s}/d16", .{nested});
+    try temporary.dir.createDirPath(testing.io, too_deep);
+    try testing.expectError(error.InvalidName, snapshot(arena, testing.io, temporary.dir));
+}
+
+fn expectUnsafeLink(target: []const u8) !void {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try temporary.dir.symLink(testing.io, target, "link", .{ .is_directory = false });
 
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectError(error.UnsupportedEntry, snapshot(arena, testing.io, temporary.dir));
+    try testing.expectError(error.InvalidTarget, snapshot(arena, testing.io, temporary.dir));
     try testing.expectError(
-        error.UnsupportedEntry,
-        observe(arena, testing.io, temporary.dir, "unsupported"),
+        error.InvalidTarget,
+        observe(arena, testing.io, temporary.dir, "link"),
     );
 }
 
-test "snapshot fails closed on a directory" {
-    try expectUnsupportedEntry(.directory);
+test "snapshot and observe reject outbound and backslash symlink targets" {
+    try expectUnsafeLink("/absolute");
+    try expectUnsafeLink("../outside");
+    try expectUnsafeLink("..\\outside");
 }
 
-test "snapshot and observe do not follow file symlinks" {
-    try expectUnsupportedEntry(.symlink);
+fn rejectIgnoredOpenDir(
+    userdata: ?*anyopaque,
+    dir: Io.Dir,
+    name: []const u8,
+    options: Io.Dir.OpenOptions,
+) Io.Dir.OpenError!Io.Dir {
+    if (mem.eql(u8, name, "ignored")) return error.AccessDenied;
+    return testing.io.vtable.dirOpenDir(userdata, dir, name, options);
+}
+
+test "snapshot prunes ignored subtrees before opening them" {
+    var temporary = testing.tmpDir(.{
+        .access_sub_paths = true,
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try writeTestFile(temporary.dir, ".stignore", "/ignored\n*.tmp\n");
+    try temporary.dir.createDir(testing.io, "ignored", .default_dir);
+    try writeTestFile(temporary.dir, "ignored/secret", "secret");
+    try temporary.dir.createDir(testing.io, "kept", .default_dir);
+    try writeTestFile(temporary.dir, "kept/ok", "ok");
+    try writeTestFile(temporary.dir, "root.tmp", "ignored");
+
+    var vtable = testing.io.vtable.*;
+    vtable.dirOpenDir = rejectIgnoredOpenDir;
+    const filtered_io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const files = try snapshot(arena_state.allocator(), filtered_io, temporary.dir);
+    try expectNames(files, &.{ "kept", "kept/ok" });
+}
+
+test "snapshot skips stock temporary prefixes without requiring a suffix" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try writeTestFile(temporary.dir, "kept", "visible");
+    try writeTestFile(temporary.dir, ".syncthing.", "partial");
+    try writeTestFile(temporary.dir, ".syncthing.unfinished", "partial");
+    try writeTestFile(temporary.dir, "~syncthing~", "partial");
+    try writeTestFile(temporary.dir, "~syncthing~unfinished", "partial");
+    try temporary.dir.createDir(testing.io, ".syncthing.partial", .default_dir);
+    try writeTestFile(temporary.dir, ".syncthing.partial/child", "partial");
+
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const files = try snapshot(arena_state.allocator(), testing.io, temporary.dir);
+    try expectNames(files, &.{"kept"});
+}
+
+test "snapshot rejects case aliases of temporary prefixes" {
+    const aliases = [_][]const u8{
+        ".Syncthing.unfinished",
+        "~Syncthing~unfinished",
+        ".\u{017f}yncthing.unfinished",
+    };
+    for (aliases) |name| {
+        var temporary = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+        defer temporary.cleanup();
+        try makeMarker(temporary.dir);
+        try writeTestFile(temporary.dir, name, "not temporary");
+        var arena_state: ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        try testing.expectError(
+            error.InvalidName,
+            snapshot(arena_state.allocator(), testing.io, temporary.dir),
+        );
+    }
+}
+
+test "snapshot rejects ordinary case aliases" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try writeTestFile(temporary.dir, "Foo", "first");
+    try writeTestFile(temporary.dir, "foo", "second");
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(
+        error.CaseCollision,
+        snapshot(arena_state.allocator(), testing.io, temporary.dir),
+    );
+}
+
+test "snapshot rejects a case alias of the folder marker" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try writeTestFile(temporary.dir, ".STFOLDER", "not the marker");
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(
+        error.InvalidName,
+        snapshot(arena_state.allocator(), testing.io, temporary.dir),
+    );
+}
+
+fn chmodTestFile(dir: Io.Dir, name: []const u8, mode: u32) !void {
+    const file = try dir.openFile(testing.io, name, .{
+        .mode = .read_only,
+        .allow_directory = false,
+        .path_only = false,
+        .lock = .none,
+        .lock_nonblocking = false,
+        .allow_ctty = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    });
+    defer file.close(testing.io);
+    try file.setPermissions(testing.io, .fromMode(mode));
+}
+
+test "observe reports chmod changes and same honors tracked permissions" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try writeTestFile(temporary.dir, "file", "contents");
+    try chmodTestFile(temporary.dir, "file", 0o600);
+
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = (try observe(arena, testing.io, temporary.dir, "file")).?;
+    try testing.expectEqual(@as(u32, 0o600), first.permissions);
+    try chmodTestFile(temporary.dir, "file", 0o644);
+    const second = (try observe(arena, testing.io, temporary.dir, "file")).?;
+    try testing.expectEqual(@as(u32, 0o644), second.permissions);
+    try testing.expect(!same(first, second));
+    var untracked = second;
+    untracked.no_permissions = true;
+    try testing.expect(same(first, untracked));
 }
 
 test "observe rejects an oversized sparse file before hashing" {
