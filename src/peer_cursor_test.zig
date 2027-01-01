@@ -99,26 +99,26 @@ test "code folder fixtures commit cursors replace update reject checkpoint" {
     defer temporary.cleanup();
     {
         var empty: index.Index = .init(gpa);
-        var store: index.Store = try .create(testing.io, temporary.dir, gpa, &empty);
+        var store: index.Store = try .create(gpa, testing.io, temporary.dir, &empty);
         defer store.deinit();
         try store.replace(0, cursor, &initial_changes);
     }
     {
-        var store: index.Store = try .open(testing.io, temporary.dir, gpa);
+        var store: index.Store = try .open(gpa, testing.io, temporary.dir);
         defer store.deinit();
         try expectCursor(&store, cursor);
         try expectView(&store, initial.value.files, &.{ 41, 42, 43 });
         try store.update(advance, &update_changes);
     }
     {
-        var store: index.Store = try .open(testing.io, temporary.dir, gpa);
+        var store: index.Store = try .open(gpa, testing.io, temporary.dir);
         defer store.deinit();
         try expectCursor(&store, next);
         try expectUpdated(&store, initial.value.files, update.value.files);
         try store.checkpoint();
     }
     {
-        var store: index.Store = try .open(testing.io, temporary.dir, gpa);
+        var store: index.Store = try .open(gpa, testing.io, temporary.dir);
         defer store.deinit();
         try expectCursor(&store, next);
         try expectUpdated(&store, initial.value.files, update.value.files);

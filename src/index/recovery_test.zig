@@ -174,14 +174,14 @@ fn appendBatch(
     const changes = batch.slice();
     try index.apply(changes);
     try sqlite.apply(changes);
-    try journal.append(io, file, gpa, changes);
+    try journal.append(gpa, io, file, changes);
 }
 
 fn recoverIndex(index: *Index, file: Io.File, gpa: Allocator, paths: []const []const u8) !void {
     // The journal holds only update batches; a fresh index rebuilds its sorted
     // base before replay, as startup does from a snapshot.
     try loadIndexBase(index, paths);
-    try journal.recover(io, file, gpa, index);
+    try journal.recover(gpa, io, file, index);
 }
 
 fn expectSameEntry(expected: ?Entry, actual: ?Entry) !void {

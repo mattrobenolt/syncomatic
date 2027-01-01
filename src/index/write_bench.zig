@@ -126,18 +126,18 @@ const Full = struct {
         self.* = undefined;
     }
 
-    fn apply(self: *Full, io: Io, dir: Io.Dir, gpa: Allocator, changes: []const Change) !void {
-        checkpoint.apply(io, self.file.?, gpa, &self.index, changes) catch |err| {
+    fn apply(self: *Full, gpa: Allocator, io: Io, dir: Io.Dir, changes: []const Change) !void {
+        checkpoint.apply(gpa, io, self.file.?, &self.index, changes) catch |err| {
             if (err != error.CheckpointRequired) return err;
-            try self.replace(io, dir, gpa);
-            try checkpoint.apply(io, self.file.?, gpa, &self.index, changes);
+            try self.replace(gpa, io, dir);
+            try checkpoint.apply(gpa, io, self.file.?, &self.index, changes);
         };
     }
 
-    fn replace(self: *Full, io: Io, dir: Io.Dir, gpa: Allocator) !void {
+    fn replace(self: *Full, gpa: Allocator, io: Io, dir: Io.Dir) !void {
         self.file.?.close(io);
         self.file = null;
-        try checkpoint.publish(io, dir, gpa, &self.index);
+        try checkpoint.publish(gpa, io, dir, &self.index);
 
         // Measure the published file rather than estimating its encoded size.
         const actual_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
@@ -147,7 +147,7 @@ const Full = struct {
 
         self.index.deinit();
         self.index = .init(gpa);
-        self.file = try checkpoint.open(io, dir, gpa, &self.index);
+        self.file = try checkpoint.open(gpa, io, dir, &self.index);
     }
 };
 
@@ -175,10 +175,10 @@ const Backend = union(Engine) {
         self.* = undefined;
     }
 
-    fn apply(self: *Backend, io: Io, dir: Io.Dir, gpa: Allocator, changes: []const Change) !void {
+    fn apply(self: *Backend, gpa: Allocator, io: Io, dir: Io.Dir, changes: []const Change) !void {
         switch (self.*) {
             .store => |*store| try store.apply(changes),
-            .full => |*full| try full.apply(io, dir, gpa, changes),
+            .full => |*full| try full.apply(gpa, io, dir, changes),
             .sqlite => |*sqlite| try sqlite.db.apply(changes),
         }
     }
@@ -334,7 +334,7 @@ fn parseOption(args: *cli.Args, config: *Config, option: cli.Option) !void {
     return error.UnknownOption;
 }
 
-fn createRunDirectory(io: Io, arena: Allocator, parent_path: []const u8) !RunDirectory {
+fn createRunDirectory(arena: Allocator, io: Io, parent_path: []const u8) !RunDirectory {
     const parent = try Io.Dir.cwd().openDir(io, parent_path, .{
         .access_sub_paths = true,
         .iterate = true,
@@ -367,7 +367,7 @@ fn createRunDirectory(io: Io, arena: Allocator, parent_path: []const u8) !RunDir
 fn execute(init: std.process.Init, config: Config, arena: Allocator) !u8 {
     const io = init.io;
     const gpa = init.gpa;
-    var run_directory = try createRunDirectory(io, arena, config.parent_path);
+    var run_directory = try createRunDirectory(arena, io, config.parent_path);
     defer run_directory.deinit(io);
     const dir = run_directory.dir;
 
@@ -380,7 +380,7 @@ fn execute(init: std.process.Init, config: Config, arena: Allocator) !u8 {
         .run_path = run_directory.path,
         .dir = dir,
         .workload = workload,
-        .backend = try createBackend(io, dir, gpa, arena, config, run_directory.path),
+        .backend = try createBackend(gpa, arena, io, dir, config, run_directory.path),
     };
     defer {
         if (ctx.backend) |*backend| backend.deinit(io);
@@ -419,10 +419,10 @@ fn execute(init: std.process.Init, config: Config, arena: Allocator) !u8 {
 }
 
 fn createBackend(
-    io: Io,
-    dir: Io.Dir,
     gpa: Allocator,
     arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
     config: Config,
     run_path: []const u8,
 ) !Backend {
@@ -430,18 +430,18 @@ fn createBackend(
         .store => blk: {
             var initial = try loadInitial(gpa, config.paths);
             defer initial.deinit();
-            const store: Store = try .create(io, dir, gpa, &initial);
+            const store: Store = try .create(gpa, io, dir, &initial);
             break :blk .{ .store = store };
         },
         .full => blk: {
             {
                 var initial = try loadInitial(gpa, config.paths);
                 defer initial.deinit();
-                try checkpoint.publish(io, dir, gpa, &initial);
+                try checkpoint.publish(gpa, io, dir, &initial);
             }
             var full: Full = .{ .index = .init(gpa) };
             errdefer full.deinit(io);
-            full.file = try checkpoint.open(io, dir, gpa, &full.index);
+            full.file = try checkpoint.open(gpa, io, dir, &full.index);
             break :blk .{ .full = full };
         },
         .sqlite => blk: {
@@ -453,11 +453,11 @@ fn createBackend(
 
 fn reopenBackend(ctx: *Context) !Backend {
     return switch (ctx.config.engine) {
-        .store => .{ .store = try Store.open(ctx.io, ctx.dir, ctx.gpa) },
+        .store => .{ .store = try .open(ctx.gpa, ctx.io, ctx.dir) },
         .full => blk: {
             var full: Full = .{ .index = .init(ctx.gpa) };
             errdefer full.deinit(ctx.io);
-            full.file = try checkpoint.open(ctx.io, ctx.dir, ctx.gpa, &full.index);
+            full.file = try checkpoint.open(ctx.gpa, ctx.io, ctx.dir, &full.index);
             break :blk .{ .full = full };
         },
         .sqlite => blk: {
@@ -652,7 +652,7 @@ fn benchmarkWrite(b: *testingx.B) !void {
                 ctx.expected_checkpoints += 1;
                 ctx.current_journal_bytes = 0;
             }
-            try ctx.backend.?.apply(ctx.io, ctx.dir, ctx.gpa, changes);
+            try ctx.backend.?.apply(ctx.gpa, ctx.io, ctx.dir, changes);
             ctx.worst_batch_ns = @max(ctx.worst_batch_ns, timer.read());
             ctx.current_journal_bytes += record_size;
             ctx.journal_bytes += record_size;

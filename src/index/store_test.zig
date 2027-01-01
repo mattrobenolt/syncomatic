@@ -158,7 +158,7 @@ test "create, apply, checkpoint and open preserve the bulk index" {
     try initial.append("a", .{ base_a, null, null });
     try initial.append("b", .{ base_b, base_b, null });
 
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     try testing.expectEqual(@as(usize, 0), initial.deltaCount());
     try expectEntry(&initial, "a", 0, null);
     try expectEntry(store.view(), "a", 0, base_a);
@@ -194,7 +194,7 @@ test "create, apply, checkpoint and open preserve the bulk index" {
     try testing.expectEqual(clean_stats.overlay_bytes, store.stats.overlay_bytes);
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     try expectEntry(reopened.view(), "a", 0, base_a);
     try expectEntry(reopened.view(), "a", 1, makeEntry(3, 30, false));
@@ -218,11 +218,11 @@ test "create rejects dirty initial indexes and preserves existing files" {
     defer dirty.deinit();
     try dirty.append("x", .{ makeEntry(1, 1, false), null, null });
     try dirty.apply(&.{.{ .path = "y", .device = 0, .value = null }});
-    try expectFailure(Store.create(io, temporary.dir, gpa, &dirty));
+    try expectFailure(Store.create(gpa, io, temporary.dir, &dirty));
     try testing.expectEqual(@as(usize, 1), dirty.deltaCount());
     try expectEntry(&dirty, "x", 0, makeEntry(1, 1, false));
     try testing.expect(!try exists(temporary.dir, Store.head_filename));
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     var occupied = testing.tmpDir(.{});
     defer occupied.cleanup();
@@ -233,7 +233,7 @@ test "create rejects dirty initial indexes and preserves existing files" {
     var bulk: Index = .init(gpa);
     defer bulk.deinit();
     try bulk.append("x", .{ makeEntry(1, 1, false), null, null });
-    try expectFailure(Store.create(io, occupied.dir, gpa, &bulk));
+    try expectFailure(Store.create(gpa, io, occupied.dir, &bulk));
     try testing.expectEqualSlices(
         u8,
         marker,
@@ -249,7 +249,7 @@ test "create rejects dirty initial indexes and preserves existing files" {
     var inactive = testing.tmpDir(.{});
     defer inactive.cleanup();
     try writeFileBytes(inactive.dir, Store.base_filenames[1], marker);
-    try expectFailure(Store.create(io, inactive.dir, gpa, &bulk));
+    try expectFailure(Store.create(gpa, io, inactive.dir, &bulk));
     try testing.expectEqualSlices(
         u8,
         marker,
@@ -264,7 +264,7 @@ test "apply validation is atomic and leaves the store usable" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     defer store.deinit();
 
     const invalid = [_]Change{
@@ -290,7 +290,7 @@ test "repeated hot overrides keep one delta row and net overlay" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("hot", .{ base_entry, base_entry, base_entry });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
 
     var round: u32 = 0;
     while (round < 32) : (round += 1) {
@@ -318,7 +318,7 @@ test "repeated hot overrides keep one delta row and net overlay" {
     try testing.expectEqual(@as(usize, 1), store.view().deltaCount());
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     try expectEntry(reopened.view(), "hot", 0, last);
     try testing.expectEqual(@as(usize, 1), reopened.view().deltaCount());
@@ -333,7 +333,7 @@ test "automatic 8 MiB rollover checkpoints before journal overflow" {
     defer initial.deinit();
     try initial.append("seed", .{ seed, null, null });
 
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     var long_path: [4096]u8 = @splat('h');
     const large_count = 1022;
     var changes: [large_count]Change = undefined;
@@ -373,7 +373,7 @@ test "automatic 8 MiB rollover checkpoints before journal overflow" {
     head_file.close(io);
     try testing.expectEqual(record_size, head_size - info.end);
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try expectEntry(reopened.view(), "seed", 0, seed);
     try expectEntry(reopened.view(), &long_path, 0, null);
     try testing.expectEqual(@as(usize, 1), reopened.view().deltaCount());
@@ -381,7 +381,7 @@ test "automatic 8 MiB rollover checkpoints before journal overflow" {
     try reopened.apply(&.{.{ .path = "after", .device = 2, .value = after }});
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectEntry(again.view(), &long_path, 0, null);
     try expectEntry(again.view(), "after", 2, after);
@@ -394,7 +394,7 @@ test "limits force path rebase, count checkpoints, and alternate base slots" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     store.limits = .{ .paths = 2, .bytes = 1024 };
 
     const two = [_]Change{
@@ -427,7 +427,7 @@ test "limits force path rebase, count checkpoints, and alternate base slots" {
     try expectEntry(store.view(), "p4", 0, makeEntry(5, 5, true));
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try expectEntry(reopened.view(), "seed", 0, makeEntry(1, 1, false));
     try expectEntry(reopened.view(), "p4", 0, makeEntry(5, 5, true));
     reopened.limits = .{ .paths = 2, .bytes = 1024 };
@@ -445,7 +445,7 @@ test "limits force path rebase, count checkpoints, and alternate base slots" {
     try testing.expect(!try exists(temporary.dir, Store.base_filenames[1]));
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectEntry(again.view(), "q1", 0, makeEntry(6, 6, false));
     try expectEntry(again.view(), "q3", 2, null);
@@ -458,7 +458,7 @@ test "forced byte rebase counts the discarded overlay trial" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     store.limits = .{ .paths = 262_144, .bytes = 1024 };
 
     var changes: [20]Change = undefined;
@@ -483,7 +483,7 @@ test "forced byte rebase counts the discarded overlay trial" {
     try testing.expectEqual(@as(u8, 1), (try headInfo(temporary.dir)).base.slot);
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     for (names, name_lengths, 0..) |name, name_length, index| {
         const path = name[0..name_length];
@@ -507,7 +507,7 @@ test "corruption fails closed and never falls back to the inactive base" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("base", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     try store.apply(&.{.{ .path = "ack", .device = 0, .value = makeEntry(2, 2, false) }});
     try store.checkpoint();
     try store.apply(&.{.{ .path = "tail", .device = 1, .value = makeEntry(3, 3, false) }});
@@ -525,27 +525,27 @@ test "corruption fails closed and never falls back to the inactive base" {
         .truncate = true,
         .exclusive = false,
     });
-    _ = try snapshot.write(io, fallback_file, gpa, &fallback);
+    _ = try snapshot.write(gpa, io, fallback_file, &fallback);
     fallback_file.close(io);
     const fallback_before = try readFileAll(temporary.dir, Store.base_filenames[1], arena);
 
     const damage = fixtures.hex("damage.hex");
     try overwriteAt(temporary.dir, Store.head_filename, 0, damage);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     try replaceFile(temporary.dir, Store.head_filename, head_before);
     try overwriteAt(temporary.dir, Store.head_filename, 40, damage[0..1]);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     try replaceFile(temporary.dir, Store.head_filename, head_before);
     try overwriteAt(temporary.dir, Store.head_filename, 41, damage[0..1]);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     try replaceFile(temporary.dir, Store.head_filename, head_before);
     const journal_len = head_before.len - info.end;
     try testing.expect(journal_len > 20);
     try flipByte(temporary.dir, Store.head_filename, info.end + 20);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
     try testing.expectEqual(head_before.len, (try readFileAll(
         temporary.dir,
         Store.head_filename,
@@ -554,10 +554,10 @@ test "corruption fails closed and never falls back to the inactive base" {
 
     try replaceFile(temporary.dir, Store.head_filename, head_before);
     try flipByte(temporary.dir, Store.base_filenames[0], base_before.len - 1);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
     try replaceFile(temporary.dir, Store.base_filenames[0], base_before);
     try flipByte(temporary.dir, Store.base_filenames[0], 24);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     try replaceFile(temporary.dir, Store.base_filenames[0], base_before);
     try testing.expectEqualSlices(
@@ -583,14 +583,14 @@ test "create refuses orphaned base without a creating marker" {
             .truncate = true,
             .exclusive = false,
         });
-        _ = try snapshot.write(io, file, gpa, &orphan);
+        _ = try snapshot.write(gpa, io, file, &orphan);
         file.close(io);
         const before = try readFileAll(temporary.dir, base_name, arena);
 
         var initial: Index = .init(gpa);
         defer initial.deinit();
         try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-        try expectFailure(Store.create(io, temporary.dir, gpa, &initial));
+        try expectFailure(Store.create(gpa, io, temporary.dir, &initial));
         try testing.expect(!try exists(temporary.dir, Store.creating_filename));
         try testing.expect(!try exists(temporary.dir, Store.head_filename));
         try expectEntry(&initial, "seed", 0, makeEntry(1, 1, false));
@@ -609,17 +609,17 @@ test "advisory lock excludes a second writer until deinit" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
-    try expectFailure(Store.open(io, temporary.dir, gpa));
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
+    try expectFailure(Store.open(gpa, io, temporary.dir));
 
     var second: Index = .init(gpa);
     defer second.deinit();
     try second.append("other", .{ makeEntry(2, 2, false), null, null });
-    try expectFailure(Store.create(io, temporary.dir, gpa, &second));
+    try expectFailure(Store.create(gpa, io, temporary.dir, &second));
     try expectEntry(&second, "other", 0, makeEntry(2, 2, false));
 
     store.deinit();
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     try expectEntry(reopened.view(), "seed", 0, makeEntry(1, 1, false));
 }
@@ -742,7 +742,7 @@ fn expectAfterFaultCut(operation: Operation, point: FaultPoint) !bool {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ makeEntry(1, 1, false), null, null });
-    var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, fault_io, temporary.dir, &initial);
     const ack = [_]Change{
         .{ .path = "ack/a", .device = 0, .value = ack_a },
         .{ .path = "ack/b", .device = 2, .value = ack_b },
@@ -762,7 +762,7 @@ fn expectAfterFaultCut(operation: Operation, point: FaultPoint) !bool {
     }
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try expectEntry(reopened.view(), "seed", 0, makeEntry(1, 1, false));
     try expectEntry(reopened.view(), "ack/a", 0, ack_a);
     try expectEntry(reopened.view(), "ack/b", 2, ack_b);
@@ -771,7 +771,7 @@ fn expectAfterFaultCut(operation: Operation, point: FaultPoint) !bool {
     try reopened.apply(&.{.{ .path = "after", .device = 1, .value = after }});
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectEntry(again.view(), "ack/a", 0, ack_a);
     try expectEntry(again.view(), "ack/b", 2, ack_b);
@@ -786,7 +786,7 @@ test "every file sync, directory sync and rename cut recovers bounds" {
 }
 
 fn verifyCommittedCreate(dir: Io.Dir, gpa: Allocator, seed: Entry) !void {
-    var store: Store = try .open(io, dir, gpa);
+    var store: Store = try .open(gpa, io, dir);
     try expectEntry(store.view(), "seed", 0, seed);
     try testing.expect(!try exists(dir, Store.creating_filename));
     const after = makeEntry(10, 10, false);
@@ -796,10 +796,10 @@ fn verifyCommittedCreate(dir: Io.Dir, gpa: Allocator, seed: Entry) !void {
     var retry: Index = .init(gpa);
     defer retry.deinit();
     try retry.append("retry", .{ makeEntry(11, 11, false), null, null });
-    try expectFailure(Store.create(io, dir, gpa, &retry));
+    try expectFailure(Store.create(gpa, io, dir, &retry));
     try expectEntry(&retry, "retry", 0, makeEntry(11, 11, false));
 
-    var again: Store = try .open(io, dir, gpa);
+    var again: Store = try .open(gpa, io, dir);
     defer again.deinit();
     try expectEntry(again.view(), "seed", 0, seed);
     try expectEntry(again.view(), "after", 1, after);
@@ -811,15 +811,15 @@ fn verifyUncommittedCreate(
     initial: *Index,
     seed: Entry,
 ) !void {
-    try expectFailure(Store.open(io, dir, gpa));
-    var store: Store = try .create(io, dir, gpa, initial);
+    try expectFailure(Store.open(gpa, io, dir));
+    var store: Store = try .create(gpa, io, dir, initial);
     try testing.expect(!try exists(dir, Store.creating_filename));
     try expectEntry(store.view(), "seed", 0, seed);
     const after = makeEntry(10, 10, false);
     try store.apply(&.{.{ .path = "after", .device = 1, .value = after }});
     store.deinit();
 
-    var again: Store = try .open(io, dir, gpa);
+    var again: Store = try .open(gpa, io, dir);
     defer again.deinit();
     try expectEntry(again.view(), "seed", 0, seed);
     try expectEntry(again.view(), "after", 1, after);
@@ -840,7 +840,7 @@ fn expectAfterCreateFault(point: FaultPoint) !bool {
     defer fault.deactivate();
     fault.arm();
 
-    const result = Store.create(fault_io, temporary.dir, gpa, &initial);
+    const result = Store.create(gpa, fault_io, temporary.dir, &initial);
     if (result) |created| {
         var store = created;
         try testing.expect(!fault.triggered);
@@ -882,7 +882,7 @@ test "ambiguous apply sync cut poisons later writes" {
         var initial: Index = .init(gpa);
         defer initial.deinit();
         try initial.append("seed", .{ seed, null, null });
-        var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+        var store: Store = try .create(gpa, fault_io, temporary.dir, &initial);
         try store.apply(&.{.{ .path = "ack", .device = 0, .value = ack }});
 
         fault.arm();
@@ -896,7 +896,7 @@ test "ambiguous apply sync cut poisons later writes" {
         try expectPoisonRejectsWrites(&store);
         store.deinit();
 
-        var reopened: Store = try .open(io, temporary.dir, gpa);
+        var reopened: Store = try .open(gpa, io, temporary.dir);
         try expectEntry(reopened.view(), "seed", 0, seed);
         try expectEntry(reopened.view(), "ack", 0, ack);
         const batch_present = reopened.view().get("batch/a", 0) != null;
@@ -913,7 +913,7 @@ test "ambiguous apply sync cut poisons later writes" {
         try reopened.apply(&.{.{ .path = "after", .device = 2, .value = after }});
         reopened.deinit();
 
-        var again: Store = try .open(io, temporary.dir, gpa);
+        var again: Store = try .open(gpa, io, temporary.dir);
         defer again.deinit();
         try expectEntry(again.view(), "ack", 0, ack);
         try expectEntry(again.view(), "after", 2, after);
@@ -985,7 +985,7 @@ test "multi-cycle rebase matches sqlite across restarts" {
     }
     try sqlite.commit();
 
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     store.limits = .{ .paths = 2, .bytes = 1024 * 1024 };
     var slot_previous: u8 = (try headInfo(temporary.dir)).base.slot;
     var round: u32 = 0;
@@ -1006,7 +1006,7 @@ test "multi-cycle rebase matches sqlite across restarts" {
     try testing.expectEqual(@as(u64, 4), store.stats.rebases);
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try expectSqliteMatch(reopened.view(), &sqlite, &paths);
     reopened.limits = .{ .paths = 2, .bytes = 1024 * 1024 };
     var changes: [4]Change = undefined;
@@ -1017,7 +1017,7 @@ test "multi-cycle rebase matches sqlite across restarts" {
     try expectSqliteMatch(reopened.view(), &sqlite, &paths);
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectSqliteMatch(again.view(), &sqlite, &paths);
 }
@@ -1095,7 +1095,7 @@ test "replace switches IDs, clears old views, and isolates other devices" {
     try initial.append("old/seed", .{ old0, keep1, keep2 });
     try initial.append("other/seed", .{ null, keep1, null });
 
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     try expectStoreCursors(&store, @splat(null));
     try expectEntry(store.view(), "old/seed", 0, old0);
     try expectEntry(store.view(), "old/seed", 1, keep1);
@@ -1144,7 +1144,7 @@ test "replace switches IDs, clears old views, and isolates other devices" {
     try expectEntry(store.view(), "v3/a", 2, null);
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     try expectStoreCursors(&reopened, .{ switched_cursor, null, null });
     try expectEntry(reopened.view(), "v2/a", 0, null);
@@ -1162,7 +1162,7 @@ test "replace rejects invalid batches and accepts empty zero-sequence replacemen
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("base", .{ base_entry, base_entry, base_entry });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
 
     const tracked_cursor: Cursor = .{ .index_id = 10, .sequence = 8 };
     const tracked_entry = makeEntry(2, 8, false);
@@ -1366,7 +1366,7 @@ test "replace rejects invalid batches and accepts empty zero-sequence replacemen
     try expectCursor(&store, 2, updated_cursor);
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     defer reopened.deinit();
     try expectStoreCursors(&reopened, .{ tracked_cursor, null, updated_cursor });
     try expectEntry(reopened.view(), "keep/a", 0, tracked_entry);
@@ -1382,7 +1382,7 @@ test "plain apply rejects tracked devices atomically" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("base", .{ base_entry, base_entry, base_entry });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     defer store.deinit();
 
     const tracked_cursor: Cursor = .{ .index_id = 0x55, .sequence = 4 };
@@ -1441,7 +1441,7 @@ test "updates persist through minor checkpoint, forced rebase and reopen" {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("base", .{ base_entry, base_entry, base_entry });
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
 
     const cursor0: Cursor = .{ .index_id = 0x101, .sequence = 10 };
     const view0 = [_]Change{
@@ -1554,7 +1554,7 @@ test "updates persist through minor checkpoint, forced rebase and reopen" {
     try expectEntry(store.view(), "plain/two", 1, makeEntry(6, 6, false));
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     const expected_cursors_final: Cursors = .{
         .{ .index_id = 0x101, .sequence = 30 },
         null,
@@ -1574,7 +1574,7 @@ test "updates persist through minor checkpoint, forced rebase and reopen" {
     try reopened.update(update2b, &update2b_changes);
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectStoreCursors(&again, .{
         .{ .index_id = 0x101, .sequence = 30 },
@@ -1592,7 +1592,7 @@ test "journal replay restores mixed updates and untracked plain batches" {
     const gpa = testing.allocator;
     var initial: Index = .init(gpa);
     defer initial.deinit();
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
 
     const cursor0: Cursor = .{ .index_id = 0x30, .sequence = 2 };
     const cursor1: Cursor = .{ .index_id = 0x40, .sequence = 1 };
@@ -1637,7 +1637,7 @@ test "journal replay restores mixed updates and untracked plain batches" {
         .{ .index_id = 0x40, .sequence = 4 },
         null,
     };
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try expectStoreCursors(&reopened, expected_cursors);
     try expectEntry(reopened.view(), "a", 0, makeEntry(2, 5, false));
     try expectEntry(reopened.view(), "d", 0, makeEntry(5, 6, false));
@@ -1647,7 +1647,7 @@ test "journal replay restores mixed updates and untracked plain batches" {
     try expectEntry(reopened.view(), "plain/b", 2, makeEntry(2, 2, false));
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectStoreCursors(&again, expected_cursors);
     try expectEntry(again.view(), "a", 0, makeEntry(2, 5, false));
@@ -1709,7 +1709,7 @@ fn expectAfterReplaceFault(point: FaultPoint) !bool {
     defer initial.deinit();
     try initial.append("base/x", .{ makeEntry(1, 1, false), base_keep1, null });
     try initial.append("base/y", .{ null, null, base_keep2 });
-    var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, fault_io, temporary.dir, &initial);
     const old_view = [_]Change{
         .{ .path = "old/a", .device = 0, .value = old_a },
         .{ .path = "old/b", .device = 0, .value = old_b },
@@ -1735,7 +1735,7 @@ fn expectAfterReplaceFault(point: FaultPoint) !bool {
     }
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     const recovered = reopened.cursor(0) orelse return error.TestUnexpectedResult;
     const new_generation = recovered.index_id == new_cursor.index_id and
         recovered.sequence == new_cursor.sequence;
@@ -1780,7 +1780,7 @@ fn expectAfterReplaceFault(point: FaultPoint) !bool {
     try expectEntry(reopened.view(), "after/resume", 0, resume_entry);
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectCursor(&again, 0, .{
         .index_id = recovered.index_id,
@@ -1825,7 +1825,7 @@ fn expectUpdateSyncCut(timing: FaultTiming) !void {
     var initial: Index = .init(gpa);
     defer initial.deinit();
     try initial.append("seed", .{ null, seed_entry, null });
-    var store: Store = try .create(fault_io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, fault_io, temporary.dir, &initial);
     try store.replace(0, old_cursor, &.{
         .{ .path = "old", .device = 0, .value = old_entry },
     });
@@ -1850,7 +1850,7 @@ fn expectUpdateSyncCut(timing: FaultTiming) !void {
     try expectFailure(store.checkpoint());
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     const recovered = reopened.cursor(0) orelse return error.TestUnexpectedResult;
     const advanced = recovered.index_id == new_cursor.index_id and
         recovered.sequence == new_cursor.sequence;
@@ -1889,7 +1889,7 @@ fn expectUpdateSyncCut(timing: FaultTiming) !void {
     try expectEntry(reopened.view(), "resume", 0, resume_entry);
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectCursor(&again, 0, .{
         .index_id = recovered.index_id,

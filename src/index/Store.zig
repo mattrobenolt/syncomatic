@@ -143,7 +143,7 @@ stats: Stats,
 /// Create a new store without replacing any existing active generation.
 /// Only a marked interrupted initial create may discard base0 and restart.
 /// On success ownership of `initial` moves to the store and it is reset empty.
-pub fn create(io: Io, dir: Io.Dir, gpa: Allocator, initial: *Index) !Store {
+pub fn create(gpa: Allocator, io: Io, dir: Io.Dir, initial: *Index) !Store {
     if (initial.phase != .loading) return error.InvalidInitialIndex;
     if (initial.deltaCount() != 0) return error.InvalidInitialIndex;
 
@@ -154,9 +154,9 @@ pub fn create(io: Io, dir: Io.Dir, gpa: Allocator, initial: *Index) !Store {
     try deleteReserved(io, dir, head_temporary_filename);
 
     var base: snapshot.Binding = undefined;
-    var pending_base = try writeBase(io, dir, gpa, initial, 0, &base, null);
+    var pending_base = try writeBase(gpa, io, dir, initial, 0, &base, null);
     defer pending_base.close(io);
-    var pending_head = try writeHead(io, dir, gpa, initial, base, @splat(null));
+    var pending_head = try writeHead(gpa, io, dir, initial, base, @splat(null));
     defer pending_head.close(io);
 
     try dir.rename(base_temporary_filename, dir, base_filenames[0], io);
@@ -188,7 +188,7 @@ pub fn create(io: Io, dir: Io.Dir, gpa: Allocator, initial: *Index) !Store {
 }
 
 /// Open and recover an existing store, never creating missing active files.
-pub fn open(io: Io, dir: Io.Dir, gpa: Allocator) !Store {
+pub fn open(gpa: Allocator, io: Io, dir: Io.Dir) !Store {
     const lock_file = try acquireLock(io, dir, .open);
     errdefer releaseLock(io, lock_file);
     const head = try dir.openFile(io, head_filename, .{
@@ -201,7 +201,7 @@ pub fn open(io: Io, dir: Io.Dir, gpa: Allocator) !Store {
 
     var index: Index = .init(gpa);
     errdefer index.deinit();
-    const recovered = try recover(io, dir, gpa, head, &index);
+    const recovered = try recover(gpa, io, dir, head, &index);
     try cleanRecoveredDirectory(io, dir, recovered.base.slot);
 
     return .{
@@ -284,9 +284,9 @@ pub fn checkpoint(self: *Store) !void {
         return;
     }
     var pending = try writeHead(
+        self.gpa,
         self.io,
         self.dir,
-        self.gpa,
         &self.index,
         self.base,
         self.cursors,
@@ -346,9 +346,9 @@ fn append(self: *Store, advance: ?types.Advance, changes: []const Change) !void 
 
     errdefer self.phase = .poisoned;
     if (advance) |value| {
-        try journal.appendUpdate(self.io, self.head, self.gpa, value, changes);
+        try journal.appendUpdate(self.gpa, self.io, self.head, value, changes);
     } else {
-        try journal.append(self.io, self.head, self.gpa, changes);
+        try journal.append(self.gpa, self.io, self.head, changes);
     }
     self.stats.journal_bytes +|= record_size;
     self.journal_size += record_size;
@@ -367,9 +367,9 @@ fn rebase(self: *Store, replacement: ?Replacement) !void {
     const excluded_device: ?u8 = if (replacement) |value| value.device else null;
     var binding: snapshot.Binding = undefined;
     var pending_base = try writeBase(
+        self.gpa,
         self.io,
         self.dir,
-        self.gpa,
         &self.index,
         new_slot,
         &binding,
@@ -381,7 +381,7 @@ fn rebase(self: *Store, replacement: ?Replacement) !void {
 
     self.index.deinit();
     self.index = .init(self.gpa);
-    _ = try snapshot.read(self.io, pending_base.handle.?, self.gpa, &self.index);
+    _ = try snapshot.read(self.gpa, self.io, pending_base.handle.?, &self.index);
     pending_base.close(self.io);
 
     if (replacement) |value| {
@@ -389,9 +389,9 @@ fn rebase(self: *Store, replacement: ?Replacement) !void {
         self.cursors[value.device] = value.next;
     }
     var pending_head = try writeHead(
+        self.gpa,
         self.io,
         self.dir,
-        self.gpa,
         &self.index,
         binding,
         self.cursors,
@@ -419,7 +419,7 @@ fn commitHead(self: *Store, pending: *PendingFile, base: ?snapshot.Binding) !voi
     try checkpoint_file.syncDirectory(self.io, self.dir);
 }
 
-fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !Recovery {
+fn recover(gpa: Allocator, io: Io, dir: Io.Dir, head: Io.File, index: *Index) !Recovery {
     const info = try snapshot.overlayInfo(io, head);
     if (info.base.slot >= base_filenames.len) return error.CorruptOverlay;
     if (info.end > snapshot.overlay_encoded_size_max) return error.CheckpointRequired;
@@ -435,13 +435,13 @@ fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !R
     defer base_file.close(io);
     const binding = try snapshot.binding(io, base_file, info.base.slot);
     if (!bindingsEqual(binding, info.base)) return error.BaseMismatch;
-    _ = try snapshot.read(io, base_file, gpa, index);
-    const overlay_end = try snapshot.readOverlay(io, head, gpa, index);
+    _ = try snapshot.read(gpa, io, base_file, index);
+    const overlay_end = try snapshot.readOverlay(gpa, io, head, index);
     if (overlay_end != info.end) return error.CorruptOverlay;
 
     var cursors = info.cursors;
     var receiver: RecoveryReceiver = .{ .index = index, .cursors = &cursors };
-    try journal.recoverFrom(io, head, gpa, overlay_end, &receiver);
+    try journal.recoverFrom(gpa, io, head, overlay_end, &receiver);
     const recovered_size = try head.length(io);
     assert(recovered_size >= overlay_end);
     return .{
@@ -452,9 +452,9 @@ fn recover(io: Io, dir: Io.Dir, gpa: Allocator, head: Io.File, index: *Index) !R
 }
 
 fn writeBase(
+    gpa: Allocator,
     io: Io,
     dir: Io.Dir,
-    gpa: Allocator,
     index: *const Index,
     slot: u8,
     binding: *snapshot.Binding,
@@ -463,9 +463,9 @@ fn writeBase(
     const file = try createFresh(io, dir, base_temporary_filename);
     errdefer file.close(io);
     const size = if (excluded_device) |device|
-        try snapshot.writeExcept(io, file, gpa, index, device)
+        try snapshot.writeExcept(gpa, io, file, index, device)
     else
-        try snapshot.write(io, file, gpa, index);
+        try snapshot.write(gpa, io, file, index);
     try durability.sync(io, file);
     binding.* = try snapshot.binding(io, file, slot);
     assert(binding.size == size);
@@ -473,16 +473,16 @@ fn writeBase(
 }
 
 fn writeHead(
+    gpa: Allocator,
     io: Io,
     dir: Io.Dir,
-    gpa: Allocator,
     index: *const Index,
     base: snapshot.Binding,
     cursors: types.Cursors,
 ) !PendingFile {
     const file = try createFresh(io, dir, head_temporary_filename);
     errdefer file.close(io);
-    const size = try snapshot.writeOverlayWithCursors(io, file, gpa, index, base, cursors);
+    const size = try snapshot.writeOverlayWithCursors(gpa, io, file, index, base, cursors);
     try durability.sync(io, file);
     return .{ .handle = file, .size = size };
 }

@@ -138,7 +138,7 @@ const Store = union(Engine) {
         switch (self.*) {
             .sqlite => |*sqlite| try sqlite.apply(changes),
             .index => |*index_store| {
-                try journal.append(io, index_store.journal, gpa, changes);
+                try journal.append(gpa, io, index_store.journal, changes);
                 try index_store.index.apply(changes);
             },
         }
@@ -209,7 +209,7 @@ fn run(init: std.process.Init) !u8 {
 fn execute(init: std.process.Init, parsed: *const CliOptions, arena: Allocator) !u8 {
     const io = init.io;
     const gpa = init.gpa;
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
 
     var random_bytes: [8]u8 = undefined;
     io.random(&random_bytes);
@@ -578,16 +578,16 @@ fn loadSqlite(sqlite: *Sqlite, paths: u32) !void {
 }
 
 fn loadIndex(ctx: *Context, index_store: *IndexStore, arena: Allocator) !void {
-    try loadIndexInto(ctx.io, ctx.gpa, &index_store.index, index_store.journal, ctx.paths, arena);
+    try loadIndexInto(ctx.gpa, arena, ctx.io, &index_store.index, index_store.journal, ctx.paths);
 }
 
 fn loadIndexInto(
-    io: Io,
     gpa: Allocator,
+    arena: Allocator,
+    io: Io,
     index: *Index,
     journal_file: Io.File,
     paths_count: u32,
-    arena: Allocator,
 ) !void {
     const paths = try arena.alloc([128]u8, journal_batch_paths);
     const changes = try arena.alloc(types.Change, journal_batch_changes);
@@ -595,7 +595,7 @@ fn loadIndexInto(
     while (start < paths_count) {
         const batch = @min(journal_batch_paths, paths_count - start);
         const change_count = try loadIndexBatch(index, paths, changes, start, batch);
-        try journal.append(io, journal_file, gpa, changes[0..change_count]);
+        try journal.append(gpa, io, journal_file, changes[0..change_count]);
         start += batch;
     }
     try journal_file.sync(io);
@@ -674,7 +674,7 @@ fn applySparseIndex(
     while (start < total) {
         const end = @min(start + journal_batch_changes, total);
         const batch = changes[start..end];
-        try journal.append(ctx.io, index_store.journal, ctx.gpa, batch);
+        try journal.append(ctx.gpa, ctx.io, index_store.journal, batch);
         try index_store.index.apply(batch);
         start = end;
     }
@@ -691,9 +691,9 @@ fn applySparseSqlite(sqlite: *Sqlite, changes: []const types.Change) !void {
 }
 
 fn applyCheckpointChanges(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     index: *Index,
     changes: []const types.Change,
 ) !void {
@@ -701,7 +701,7 @@ fn applyCheckpointChanges(
     const total: u32 = @intCast(changes.len);
     while (start < total) {
         const end = @min(start + journal_batch_changes, total);
-        try checkpoint.apply(io, file, gpa, index, changes[start..end]);
+        try checkpoint.apply(gpa, io, file, index, changes[start..end]);
         start = end;
     }
 }
@@ -863,7 +863,7 @@ var recover_sqlite_path: [:0]const u8 = undefined;
 fn benchmarkRecoverJournal(b: *testingx.B) !void {
     const ctx = recover_index_context;
     while (try b.loop()) {
-        try journal.recover(ctx.io, ctx.journal, ctx.gpa, &ctx.index);
+        try journal.recover(ctx.gpa, ctx.io, ctx.journal, &ctx.index);
         try ctx.index.compact();
     }
 }
@@ -882,7 +882,7 @@ fn benchmarkReopenSqliteScan(b: *testingx.B) !void {
 fn executeRecover(init: std.process.Init, parsed: *const CliOptions, arena: Allocator) !u8 {
     const io = init.io;
     const gpa = init.gpa;
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
 
     var random_bytes: [8]u8 = undefined;
     io.random(&random_bytes);
@@ -896,23 +896,23 @@ fn executeRecover(init: std.process.Init, parsed: *const CliOptions, arena: Allo
 
     return switch (parsed.engine) {
         .index => if (parsed.checkpoint)
-            checkpointIndex(io, gpa, arena, dir, parsed)
+            checkpointIndex(gpa, arena, io, dir, parsed)
         else
-            recoverIndex(io, gpa, arena, dir, parsed),
+            recoverIndex(gpa, arena, io, dir, parsed),
         .sqlite => blk: {
             const db_path = try arena.printSentinel("{s}/{s}", .{ dir_path, database_filename }, 0);
             break :blk if (parsed.checkpoint)
-                checkpointSqlite(io, arena, dir, db_path, parsed)
+                checkpointSqlite(arena, io, dir, db_path, parsed)
             else
-                recoverSqlite(io, arena, dir, db_path, parsed);
+                recoverSqlite(arena, io, dir, db_path, parsed);
         },
     };
 }
 
 fn recoverIndex(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     parsed: *const CliOptions,
 ) !u8 {
@@ -921,7 +921,7 @@ fn recoverIndex(
         defer initial.deinit();
         const initial_journal = try dir.createFile(io, journal_filename, .{ .read = true });
         defer initial_journal.close(io);
-        try loadIndexInto(io, gpa, &initial, initial_journal, parsed.paths, arena);
+        try loadIndexInto(gpa, arena, io, &initial, initial_journal, parsed.paths);
     }
     const expected = traceChecksum(parsed.paths, parsed.paths);
     stdio.out.print(
@@ -964,8 +964,8 @@ fn recoverIndex(
 }
 
 fn recoverSqlite(
-    io: Io,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     db_path: [:0]const u8,
     parsed: *const CliOptions,
@@ -1030,21 +1030,21 @@ var checkpoint_open_context: *CheckpointOpenContext = undefined;
 fn benchmarkCheckpointPublish(b: *testingx.B) !void {
     const ctx = checkpoint_publish_context;
     while (try b.loop()) {
-        try checkpoint.publish(ctx.io, ctx.dir, ctx.gpa, ctx.index);
+        try checkpoint.publish(ctx.gpa, ctx.io, ctx.dir, ctx.index);
     }
 }
 
 fn benchmarkCheckpointOpen(b: *testingx.B) !void {
     const ctx = checkpoint_open_context;
     while (try b.loop()) {
-        ctx.file = try checkpoint.open(ctx.io, ctx.dir, ctx.gpa, &ctx.index);
+        ctx.file = try checkpoint.open(ctx.gpa, ctx.io, ctx.dir, &ctx.index);
     }
 }
 
 fn runCheckpointPublishSuite(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     parsed: *const CliOptions,
     index: *const Index,
@@ -1079,8 +1079,8 @@ fn verifyCheckpointDigest(index: *const Index, expected: Checksum) !Checksum {
 }
 
 fn checkpointSqlite(
-    io: Io,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     db_path: [:0]const u8,
     parsed: *const CliOptions,
@@ -1128,8 +1128,8 @@ fn checkpointSqlite(
 }
 
 fn verifyReplacementSnapshot(
-    io: Io,
     gpa: Allocator,
+    io: Io,
     dir: Io.Dir,
     parsed: *const CliOptions,
     expected: Checksum,
@@ -1137,7 +1137,7 @@ fn verifyReplacementSnapshot(
 ) !void {
     var fresh: Index = .init(gpa);
     defer fresh.deinit();
-    const file = try checkpoint.open(io, dir, gpa, &fresh);
+    const file = try checkpoint.open(gpa, io, dir, &fresh);
     defer file.close(io);
     const snapshot_end = try snapshot.endOffset(io, file);
     if (try file.length(io) != snapshot_end) return error.ReplacementSuffixNotEmpty;
@@ -1151,9 +1151,9 @@ fn verifyReplacementSnapshot(
 }
 
 fn openCheckpointResult(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     parsed: *const CliOptions,
     snapshot_bytes: u64,
@@ -1195,9 +1195,9 @@ fn openCheckpointResult(
             .{ parsed.paths, snapshot_bytes, suffix_bytes, restored.finish(), restored.count },
         );
         replace_ok = try runCheckpointPublishSuite(
-            io,
             gpa,
             arena,
+            io,
             dir,
             parsed,
             &open_context.index,
@@ -1206,14 +1206,14 @@ fn openCheckpointResult(
         );
         replacement_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
     }
-    try verifyReplacementSnapshot(io, gpa, dir, parsed, expected, replacement_bytes);
+    try verifyReplacementSnapshot(gpa, io, dir, parsed, expected, replacement_bytes);
     return open_ok and replace_ok;
 }
 
 fn checkpointIndex(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
+    io: Io,
     dir: Io.Dir,
     parsed: *const CliOptions,
 ) !u8 {
@@ -1230,9 +1230,9 @@ fn checkpointIndex(
         defer base.deinit();
         try loadIndexBase(&base, parsed.paths);
         const published = try runCheckpointPublishSuite(
-            io,
             gpa,
             arena,
+            io,
             dir,
             parsed,
             &base,
@@ -1247,18 +1247,18 @@ fn checkpointIndex(
     {
         var working: Index = .init(gpa);
         defer working.deinit();
-        const file = try checkpoint.open(io, dir, gpa, &working);
+        const file = try checkpoint.open(gpa, io, dir, &working);
         defer file.close(io);
-        try applyCheckpointChanges(io, file, gpa, &working, changes);
+        try applyCheckpointChanges(gpa, io, file, &working, changes);
     }
     const active_bytes = (try dir.statFile(io, checkpoint.filename, .{})).size;
     if (active_bytes < snapshot_bytes) return error.InvalidCheckpointSize;
     const suffix_bytes = active_bytes - snapshot_bytes;
     if (suffix_bytes > checkpoint.suffix_size_max) return error.InvalidCheckpointSuffix;
     const open_ok = try openCheckpointResult(
-        io,
         gpa,
         arena,
+        io,
         dir,
         parsed,
         snapshot_bytes,

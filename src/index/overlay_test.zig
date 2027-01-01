@@ -131,7 +131,7 @@ fn expectCursors(expected: types.Cursors, actual: types.Cursors) !void {
 fn writeBase(dir: Io.Dir, gpa: Allocator, index: *const Index, slot: u8) !BaseFile {
     const file = try createFile(dir, "base");
     errdefer file.close(io);
-    const end = try snapshot.write(io, file, gpa, index);
+    const end = try snapshot.write(gpa, io, file, index);
     const binding = try snapshot.binding(io, file, slot);
     try testing.expectEqual(end, binding.size);
     return .{ .file = file, .binding = binding, .end = end };
@@ -156,7 +156,7 @@ fn writeHeadWithCursors(
 ) !OverlayFile {
     const file = try createFile(dir, "head");
     errdefer file.close(io);
-    const end = try snapshot.writeOverlayWithCursors(io, file, gpa, index, base, cursors);
+    const end = try snapshot.writeOverlayWithCursors(gpa, io, file, index, base, cursors);
     return .{ .file = file, .end = end };
 }
 
@@ -194,7 +194,7 @@ fn expectReadError(file: Io.File, bytes: []const u8) !void {
     defer recovered.deinit();
     try testing.expectError(
         error.CorruptOverlay,
-        snapshot.readOverlay(io, file, testing.allocator, &recovered),
+        snapshot.readOverlay(testing.allocator, io, file, &recovered),
     );
 }
 
@@ -220,15 +220,15 @@ test "empty overlay is self-delimiting and base binding requires exact length" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &recovered);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    _ = try snapshot.read(gpa, io, base.file, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &recovered));
     try testing.expectEqual(@as(usize, 0), recovered.deltaCount());
     try expectEntry(original, recovered.get("a", 0));
 
     try testing.expectError(error.InvalidSlot, snapshot.binding(io, base.file, 2));
     try testing.expectError(
         error.NonEmptyFile,
-        snapshot.writeOverlay(io, head.file, gpa, &index, base.binding),
+        snapshot.writeOverlay(gpa, io, head.file, &index, base.binding),
     );
     try base.file.writePositionalAll(io, testingx.hex("00"), base.end);
     try testing.expectError(error.CorruptSnapshot, snapshot.binding(io, base.file, 0));
@@ -269,8 +269,8 @@ test "filtered snapshot excludes one device and paths left invisible" {
     defer filtered_file.close(io);
     const expected_file = try createFile(temporary.dir, "expected");
     defer expected_file.close(io);
-    const filtered_end = try snapshot.writeExcept(io, filtered_file, gpa, &source, 1);
-    const expected_end = try snapshot.write(io, expected_file, gpa, &expected);
+    const filtered_end = try snapshot.writeExcept(gpa, io, filtered_file, &source, 1);
+    const expected_end = try snapshot.write(gpa, io, expected_file, &expected);
     try testing.expectEqual(expected_end, filtered_end);
     const filtered_bytes = try readAll(filtered_file, arena);
     try testing.expectEqualSlices(u8, try readAll(expected_file, arena), filtered_bytes);
@@ -278,7 +278,7 @@ test "filtered snapshot excludes one device and paths left invisible" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(filtered_end, try snapshot.read(io, filtered_file, gpa, &recovered));
+    try testing.expectEqual(filtered_end, try snapshot.read(gpa, io, filtered_file, &recovered));
     try expectEntry(next0, recovered.get("a", 0));
     try expectEntry(null, recovered.get("a", 1));
     try expectEntry(null, recovered.get("a", 2));
@@ -288,7 +288,7 @@ test "filtered snapshot excludes one device and paths left invisible" {
     try expectEntry(next2, recovered.get("e", 2));
     try testing.expectError(
         error.InvalidDevice,
-        snapshot.writeExcept(io, filtered_file, gpa, &source, 3),
+        snapshot.writeExcept(gpa, io, filtered_file, &source, 3),
     );
 }
 
@@ -328,8 +328,8 @@ test "overlay v2 round trips three fixed cursor slots" {
     );
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &recovered);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    _ = try snapshot.read(gpa, io, base.file, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &recovered));
 }
 
 test "overlay cursor writer rejects invalid values before writing" {
@@ -351,7 +351,7 @@ test "overlay cursor writer rejects invalid values before writing" {
         const cursors: types.Cursors = .{ cursor, null, null };
         try testing.expectError(
             error.InvalidCursor,
-            snapshot.writeOverlayWithCursors(io, file, gpa, &index, base.binding, cursors),
+            snapshot.writeOverlayWithCursors(gpa, io, file, &index, base.binding, cursors),
         );
         try testing.expectEqual(@as(u64, 0), try file.length(io));
     }
@@ -408,8 +408,8 @@ test "overlay encodes net overrides without materializing inherited devices" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &recovered);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    _ = try snapshot.read(gpa, io, base.file, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &recovered));
     try testing.expectEqual(@as(usize, 4), recovered.deltaCount());
     try expectEntry(tombstone, recovered.get("a", 0));
     try expectEntry(null, recovered.get("a", 1));
@@ -424,8 +424,8 @@ test "overlay encodes net overrides without materializing inherited devices" {
     try testing.expectEqual(head.end, info.end);
     var with_journal: Index = .init(gpa);
     defer with_journal.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &with_journal);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &with_journal));
+    _ = try snapshot.read(gpa, io, base.file, &with_journal);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &with_journal));
     try expectEntry(old2, with_journal.get("a", 2));
 }
 
@@ -474,8 +474,8 @@ test "binary paths and repeated keys recover in arbitrary byte order" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &recovered);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    _ = try snapshot.read(gpa, io, base.file, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &recovered));
     try testing.expectEqual(paths.len, recovered.deltaCount());
     for (paths, 0..) |path, path_index| {
         for (0..3) |device| {
@@ -506,7 +506,7 @@ test "every overlay truncation and single-bit flip is rejected" {
         defer recovered.deinit();
         try testing.expectError(
             error.CorruptOverlay,
-            snapshot.readOverlay(io, fixture.head.file, gpa, &recovered),
+            snapshot.readOverlay(gpa, io, fixture.head.file, &recovered),
         );
     }
 
@@ -700,8 +700,8 @@ test "overlay payloads stream across the bounded I/O buffer" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    _ = try snapshot.read(io, base.file, gpa, &recovered);
-    try testing.expectEqual(head.end, try snapshot.readOverlay(io, head.file, gpa, &recovered));
+    _ = try snapshot.read(gpa, io, base.file, &recovered);
+    try testing.expectEqual(head.end, try snapshot.readOverlay(gpa, io, head.file, &recovered));
     try testing.expectEqual(path_count, recovered.deltaCount());
     for (0..path_count) |path_index| {
         var path: [1024]u8 = @splat('p');
@@ -722,7 +722,7 @@ test "raw delta path bytes force rebase only above 32 MiB" {
 
     var initial: Index = .init(gpa);
     defer initial.deinit();
-    var store: Store = try .create(io, temporary.dir, gpa, &initial);
+    var store: Store = try .create(gpa, io, temporary.dir, &initial);
     var first: u32 = 0;
     while (first < long_paths_at_cap) : (first += long_batch_size) {
         fillLongChanges(paths, changes, first);
@@ -744,7 +744,7 @@ test "raw delta path bytes force rebase only above 32 MiB" {
     }
     store.deinit();
 
-    var reopened: Store = try .open(io, temporary.dir, gpa);
+    var reopened: Store = try .open(gpa, io, temporary.dir);
     try testing.expectEqual(@as(usize, long_paths_at_cap), reopened.view().deltaCount());
     var last_path: [long_path_size]u8 = undefined;
     fillLongPath(&last_path, long_paths_at_cap);
@@ -756,7 +756,7 @@ test "raw delta path bytes force rebase only above 32 MiB" {
     try expectEntry(last_entry, reopened.view().get(&last_path, 0));
     reopened.deinit();
 
-    var again: Store = try .open(io, temporary.dir, gpa);
+    var again: Store = try .open(gpa, io, temporary.dir);
     defer again.deinit();
     try expectEntry(last_entry, again.view().get(&last_path, 0));
 }
@@ -776,7 +776,7 @@ test "recovery rejects excess raw path bytes before the offending row" {
     {
         const base = try createFile(temporary.dir, Store.base_filenames[0]);
         defer base.close(io);
-        _ = try snapshot.write(io, base, gpa, &index);
+        _ = try snapshot.write(gpa, io, base, &index);
         const binding = try snapshot.binding(io, base, 0);
         var first: u32 = 0;
         while (first <= long_paths_at_cap) : (first += long_batch_size) {
@@ -787,14 +787,14 @@ test "recovery rejects excess raw path bytes before the offending row" {
         }
         const head = try createFile(temporary.dir, Store.head_filename);
         defer head.close(io);
-        _ = try snapshot.writeOverlay(io, head, gpa, &index, binding);
+        _ = try snapshot.writeOverlay(gpa, io, head, &index, binding);
 
         var recovered: Index = .init(gpa);
         defer recovered.deinit();
-        _ = try snapshot.read(io, base, gpa, &recovered);
+        _ = try snapshot.read(gpa, io, base, &recovered);
         try testing.expectError(
             error.CheckpointRequired,
-            snapshot.readOverlay(io, head, gpa, &recovered),
+            snapshot.readOverlay(gpa, io, head, &recovered),
         );
         try testing.expectEqual(@as(usize, long_paths_at_cap), recovered.deltaCount());
         var offending_path: [long_path_size]u8 = undefined;
@@ -806,6 +806,6 @@ test "recovery rejects excess raw path bytes before the offending row" {
     lock.close(io);
     try testing.expectError(
         error.CheckpointRequired,
-        Store.open(io, temporary.dir, gpa),
+        Store.open(gpa, io, temporary.dir),
     );
 }

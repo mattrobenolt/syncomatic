@@ -138,7 +138,7 @@ fn expectReadError(file: Io.File, bytes: []const u8, expected_error: anyerror) !
     defer recovered.deinit();
     try testing.expectError(
         expected_error,
-        snapshot.read(io, file, testing.allocator, &recovered),
+        snapshot.read(testing.allocator, io, file, &recovered),
     );
 }
 
@@ -175,7 +175,7 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try appendFixture(&index);
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     try testing.expectEqual(@as(u64, 114), end);
     try testing.expectEqual(end, try snapshot.endOffset(io, file));
 
@@ -195,7 +195,7 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     try expectFixture(&recovered);
 
     const trailing = testingx.hex("de ad be ef 00 ff");
@@ -203,9 +203,9 @@ test "wire fixture round trips and trailing bytes are outside the snapshot" {
     try testing.expectEqual(end, try snapshot.endOffset(io, file));
     var with_trailing: Index = .init(gpa);
     defer with_trailing.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &with_trailing));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &with_trailing));
     try expectFixture(&with_trailing);
-    try testing.expectError(error.NonEmptyFile, snapshot.write(io, file, gpa, &index));
+    try testing.expectError(error.NonEmptyFile, snapshot.write(gpa, io, file, &index));
 }
 
 test "version 2 snapshots are rejected without migration" {
@@ -220,7 +220,7 @@ test "version 2 snapshots are rejected without migration" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try appendFixture(&index);
-    _ = try snapshot.write(io, file, gpa, &index);
+    _ = try snapshot.write(gpa, io, file, &index);
 
     const previous = try readAll(file, arena);
     mem.writeInt(u32, previous[8..12], 2, .little);
@@ -232,7 +232,7 @@ test "version 2 snapshots are rejected without migration" {
     defer recovered.deinit();
     try testing.expectError(
         error.CorruptSnapshot,
-        snapshot.read(io, file, gpa, &recovered),
+        snapshot.read(gpa, io, file, &recovered),
     );
 }
 
@@ -245,12 +245,12 @@ test "empty snapshot has a valid zero-length payload" {
     var index: Index = .init(gpa);
     defer index.deinit();
 
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     try testing.expectEqual(@as(u64, header_size), end);
     try testing.expectEqual(end, try file.length(io));
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     try expectVisibleCount(&recovered, 0);
 }
 
@@ -273,10 +273,10 @@ test "multiple groups preserve sharing, absences, and tombstones" {
         .{ .path = "d", .device = 2, .value = null },
     });
 
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     try expectEntry(live_entry, recovered.get("a", 0));
     try expectEntry(live_entry, recovered.get("a", 1));
     try expectEntry(other_tombstone, recovered.get("a", 2));
@@ -318,13 +318,13 @@ test "front coding handles binary paths and checks previous prefix bounds" {
     // Every transition has a one-byte suffix, including those with no prefix.
     const group_size = 4 + 1 + 3 + revision_size + @sizeOf(u64) + 1;
     const expected_end = header_size + paths.len * group_size;
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     try testing.expectEqual(@as(u64, @intCast(expected_end)), end);
     const encoded = try readAll(file, arena);
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     for (paths, 0..) |path, path_index| {
         var expected = live_entry;
         expected.sequence = path_index;
@@ -368,7 +368,7 @@ test "maximum shared prefix writes only the nonempty suffix" {
     const first_group_size = group_overhead + previous.len;
     const second_group_size = group_overhead + 1;
     const expected_end = header_size + first_group_size + second_group_size;
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     try testing.expectEqual(@as(u64, @intCast(expected_end)), end);
     const encoded = try readAll(file, arena);
     const second_group = header_size + first_group_size;
@@ -384,7 +384,7 @@ test "maximum shared prefix writes only the nonempty suffix" {
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     try expectEntry(live_entry, recovered.get(&previous, 0));
     try expectEntry(live_entry, recovered.get(&next, 0));
 }
@@ -401,7 +401,7 @@ test "every truncation is rejected before a complete snapshot" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try appendFixture(&index);
-    _ = try snapshot.write(io, source, gpa, &index);
+    _ = try snapshot.write(gpa, io, source, &index);
     const original = try readAll(source, arena);
 
     var file = try createSnapshot(temporary.dir, "case");
@@ -413,7 +413,7 @@ test "every truncation is rejected before a complete snapshot" {
         defer recovered.deinit();
         try testing.expectError(
             error.CorruptSnapshot,
-            snapshot.read(io, file, gpa, &recovered),
+            snapshot.read(gpa, io, file, &recovered),
         );
     }
 }
@@ -430,7 +430,7 @@ test "every single-bit flip is rejected and endOffset never scans payload" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try appendFixture(&index);
-    _ = try snapshot.write(io, source, gpa, &index);
+    _ = try snapshot.write(gpa, io, source, &index);
     const original = try readAll(source, arena);
     const damaged = try arena.dupe(u8, original);
 
@@ -451,7 +451,7 @@ test "every single-bit flip is rejected and endOffset never scans payload" {
             defer recovered.deinit();
             try testing.expectError(
                 error.CorruptSnapshot,
-                snapshot.read(io, file, gpa, &recovered),
+                snapshot.read(gpa, io, file, &recovered),
             );
         }
     }
@@ -469,7 +469,7 @@ test "semantic bounds are checked even when checksums are repaired" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try appendFixture(&index);
-    _ = try snapshot.write(io, source, gpa, &index);
+    _ = try snapshot.write(gpa, io, source, &index);
     const original = try readAll(source, arena);
     const damaged = try arena.dupe(u8, original);
 
@@ -514,7 +514,7 @@ test "unreferenced and duplicate revisions are rejected with valid checksums" {
     var index: Index = .init(gpa);
     defer index.deinit();
     try index.append("a", .{ live_entry, tombstone_entry, null });
-    _ = try snapshot.write(io, source, gpa, &index);
+    _ = try snapshot.write(gpa, io, source, &index);
     const original = try readAll(source, arena);
     const damaged = try arena.dupe(u8, original);
     var file = try createSnapshot(temporary.dir, "case");
@@ -548,7 +548,7 @@ test "path order is checked independently of checksum validation" {
     defer index.deinit();
     try appendFixture(&index);
     try index.append("b", .{ live_entry, null, null });
-    _ = try snapshot.write(io, source, gpa, &index);
+    _ = try snapshot.write(gpa, io, source, &index);
     const original = try readAll(source, arena);
     const damaged = try arena.dupe(u8, original);
     var file = try createSnapshot(temporary.dir, "case");
@@ -586,13 +586,13 @@ test "payloads larger than the I/O buffer stream without whole-file storage" {
         entry.revision.version = path_index;
         try index.append(&path, .{ entry, null, null });
     }
-    const end = try snapshot.write(io, file, gpa, &index);
+    const end = try snapshot.write(gpa, io, file, &index);
     try testing.expect(end > 2 * 64 * 1024);
     try testing.expectEqual(end, try snapshot.endOffset(io, file));
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    try testing.expectEqual(end, try snapshot.read(io, file, gpa, &recovered));
+    try testing.expectEqual(end, try snapshot.read(gpa, io, file, &recovered));
     for (0..group_count) |path_index| {
         var path: [1024]u8 = @splat('p');
         _ = try mem.print(path[0..4], "{d:0>4}", .{path_index});

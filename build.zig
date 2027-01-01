@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
 fn addStoreCheck(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
     index: *std.Build.Module,
     testingx: *std.Build.Module,
     runner: std.Build.Step.Compile.TestRunner,
@@ -108,7 +108,7 @@ fn addStoreCheck(
 
 fn addIndex(
     b: *std.Build,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
     testingx: *std.Build.Module,
     stdx: *std.Build.Module,
     cli: *std.Build.Module,
@@ -166,7 +166,7 @@ fn addIndex(
 
 fn addPeerCursor(
     b: *std.Build,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
     imports: []const std.Build.Module.Import,
     runner: std.Build.Step.Compile.TestRunner,
     test_step: *std.Build.Step,
@@ -186,7 +186,7 @@ fn addPeerCursor(
     test_step.dependOn(&run_peer_cursor.step);
 }
 
-fn addSqliteModule(b: *std.Build, optimize: std.builtin.Optimize) *std.Build.Module {
+fn addSqliteModule(b: *std.Build, optimize: std.lang.Optimize) *std.Build.Module {
     // Zig 0.17 removed @cImport; translate the Nix-provided system header and
     // import the result as `sqlite`.
     const header = b.addWriteFiles().add("sqlite3.h", "#include <sqlite3.h>\n");

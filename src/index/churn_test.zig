@@ -63,7 +63,7 @@ const Churn = struct {
         self.paths = try makePaths(arena);
         self.changes = try arena.alloc(Change, key_count);
         try loadBase(&self.index, &self.sqlite, self.paths);
-        try checkpoint.publish(io, dir, gpa, &self.index);
+        try checkpoint.publish(gpa, io, dir, &self.index);
         try self.reopen();
         self.snapshot_min = self.snapshot_bytes;
         self.snapshot_max = self.snapshot_bytes;
@@ -78,7 +78,7 @@ const Churn = struct {
         self.closeFile();
         self.index.deinit();
         self.index = .init(self.gpa);
-        self.file = try checkpoint.open(io, self.dir, self.gpa, &self.index);
+        self.file = try checkpoint.open(self.gpa, io, self.dir, &self.index);
         self.file_open = true;
         self.snapshot_bytes = try self.file.length(io);
     }
@@ -99,7 +99,7 @@ const Churn = struct {
         const before_bytes = try self.file.length(io);
         const suffix_before = before_bytes - self.snapshot_bytes;
         try testing.expect(suffix_before <= checkpoint.suffix_size_max);
-        checkpoint.apply(io, self.file, self.gpa, &self.index, self.changes) catch |err| {
+        checkpoint.apply(self.gpa, io, self.file, &self.index, self.changes) catch |err| {
             if (err != error.CheckpointRequired) return err;
             return self.retryAfterCheckpoint(before_bytes, suffix_before);
         };
@@ -114,12 +114,12 @@ const Churn = struct {
         self.trigger_max = @max(self.trigger_max, suffix_before);
         self.cycles += 1;
         self.closeFile();
-        try checkpoint.publish(io, self.dir, self.gpa, &self.index);
+        try checkpoint.publish(self.gpa, io, self.dir, &self.index);
         try self.reopen();
         self.snapshot_min = @min(self.snapshot_min, self.snapshot_bytes);
         self.snapshot_max = @max(self.snapshot_max, self.snapshot_bytes);
         try self.verify();
-        try checkpoint.apply(io, self.file, self.gpa, &self.index, self.changes);
+        try checkpoint.apply(self.gpa, io, self.file, &self.index, self.changes);
         try self.accept(self.snapshot_bytes);
     }
     fn accept(self: *Churn, before_bytes: u64) !void {

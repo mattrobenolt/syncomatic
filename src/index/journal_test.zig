@@ -189,7 +189,7 @@ fn readAll(file: Io.File) ![]u8 {
 
 fn expectReplay(file: Io.File, expected: []const []const Change) !void {
     var replay: Replay = .{ .expected = expected };
-    try journal.recover(io, file, testing.allocator, &replay);
+    try journal.recover(testing.allocator, io, file, &replay);
     try replay.finish();
 }
 
@@ -200,7 +200,7 @@ fn expectInvalidAppend(
 ) !void {
     try testing.expectError(
         expected_error,
-        journal.append(io, file, testing.allocator, changes),
+        journal.append(testing.allocator, io, file, changes),
     );
     try expectReplay(file, &fixture_log);
 }
@@ -217,7 +217,7 @@ fn expectInvalidUpdate(
     );
     try testing.expectError(
         expected_error,
-        journal.appendUpdate(io, file, testing.allocator, advance, changes),
+        journal.appendUpdate(testing.allocator, io, file, advance, changes),
     );
     try expectReplay(file, &fixture_log);
 }
@@ -248,7 +248,7 @@ fn expectTruncationCase(
     try expectReplay(file, all_batches[0..complete]);
     try testing.expectEqual(boundaries[complete], try file.length(io));
 
-    try journal.append(io, file, testing.allocator, &replacement_batch);
+    try journal.append(testing.allocator, io, file, &replacement_batch);
     var expected: [4][]const Change = undefined;
     for (all_batches[0..complete], 0..) |batch, index| expected[index] = batch;
     expected[complete] = &replacement_batch;
@@ -266,7 +266,7 @@ fn expectCorruptionCase(dir: Io.Dir, original: []const u8, index: u32) !void {
     var replay: Replay = .{ .expected = all_batches[0..2] };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
     const after = try readAll(file);
     defer testing.allocator.free(after);
@@ -302,7 +302,7 @@ fn expectFullSizedTailRejected(
     var replay: Replay = .{ .expected = &fixture_log };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
     try testing.expectEqual(@as(u32, 1), replay.index);
 
@@ -365,7 +365,7 @@ fn expectUpdateDamage(
     var replay: ModernReplay = .{ .expected = &.{} };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
     try testing.expectEqual(@as(u32, 0), replay.index);
     const after = try readAll(file);
@@ -380,7 +380,7 @@ test "wire fixture and empty recovery" {
     defer file.close(io);
 
     try expectReplay(file, &.{});
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
     const actual = try readAll(file);
     defer testing.allocator.free(actual);
     const expected = testingx.hex(
@@ -403,7 +403,7 @@ test "multiple batches round trip every entry field" {
     defer file.close(io);
 
     for (all_batches) |batch| {
-        try journal.append(io, file, testing.allocator, batch);
+        try journal.append(testing.allocator, io, file, batch);
     }
     try expectReplay(file, &all_batches);
 }
@@ -416,7 +416,7 @@ test "truncation at every byte preserves only complete batches" {
 
     var boundaries: [4]u64 = .{ 0, 0, 0, 0 };
     for (all_batches, 0..) |batch, index| {
-        try journal.append(io, source, testing.allocator, batch);
+        try journal.append(testing.allocator, io, source, batch);
         boundaries[index + 1] = try source.length(io);
     }
     const original = try readAll(source);
@@ -434,7 +434,7 @@ test "single-bit corruption at every byte is rejected without truncation" {
     var source = try createJournal(temporary.dir, "source");
     defer source.close(io);
     for (all_batches[0..2]) |batch| {
-        try journal.append(io, source, testing.allocator, batch);
+        try journal.append(testing.allocator, io, source, batch);
     }
     const original = try readAll(source);
     defer testing.allocator.free(original);
@@ -452,9 +452,9 @@ test "full-sized zero and missing-page tails fail closed" {
 
     var long_path: [4096]u8 = @splat('p');
     const large_batch = [_]Change{.{ .path = &long_path, .device = 1, .value = null }};
-    try journal.append(io, source, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, source, &fixture_batch);
     const prefix_size = try source.length(io);
-    try journal.append(io, source, testing.allocator, &large_batch);
+    try journal.append(testing.allocator, io, source, &large_batch);
     const expected = [_][]const Change{ &fixture_batch, &large_batch };
     try expectReplay(source, &expected);
 
@@ -471,7 +471,7 @@ test "length corruption is not classified as an incomplete tail" {
     defer temporary.cleanup();
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
 
     const damaged = try readAll(file);
     defer testing.allocator.free(damaged);
@@ -480,7 +480,7 @@ test "length corruption is not classified as an incomplete tail" {
     var replay: Replay = .{ .expected = &fixture_log };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
     try testing.expectEqual(@as(u64, @intCast(damaged.len)), try file.length(io));
 }
@@ -490,7 +490,7 @@ test "invalid presence is rejected even with repaired checksums" {
     defer temporary.cleanup();
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
 
     const damaged = try readAll(file);
     defer testing.allocator.free(damaged);
@@ -500,7 +500,7 @@ test "invalid presence is rejected even with repaired checksums" {
     var replay: Replay = .{ .expected = &fixture_log };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
 }
 
@@ -511,14 +511,14 @@ test "reopened recovery repairs a torn tail before append" {
     {
         var file = try createJournal(temporary.dir, "journal");
         defer file.close(io);
-        try journal.append(io, file, testing.allocator, &fixture_batch);
+        try journal.append(testing.allocator, io, file, &fixture_batch);
         first_size = try file.length(io);
     }
     {
         var file = try openJournal(temporary.dir, "journal");
         defer file.close(io);
         try expectReplay(file, &fixture_log);
-        try journal.append(io, file, testing.allocator, &second_batch);
+        try journal.append(testing.allocator, io, file, &second_batch);
         try file.setLength(io, first_size + 11);
         try file.sync(io);
     }
@@ -527,7 +527,7 @@ test "reopened recovery repairs a torn tail before append" {
         defer file.close(io);
         try expectReplay(file, &fixture_log);
         try testing.expectEqual(first_size, try file.length(io));
-        try journal.append(io, file, testing.allocator, &replacement_batch);
+        try journal.append(testing.allocator, io, file, &replacement_batch);
     }
 
     var file = try openJournal(temporary.dir, "journal");
@@ -541,7 +541,7 @@ test "invalid batches leave the file unchanged" {
     defer temporary.cleanup();
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
     const original = try readAll(file);
     defer testing.allocator.free(original);
 
@@ -573,7 +573,7 @@ test "update wire fixture and apply-only receiver failure" {
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
 
-    try journal.appendUpdate(io, file, testing.allocator, fixture_advance, &fixture_batch);
+    try journal.appendUpdate(testing.allocator, io, file, fixture_advance, &fixture_batch);
     const actual = try readAll(file);
     defer testing.allocator.free(actual);
     const expected = testingx.hex(
@@ -594,13 +594,13 @@ test "update wire fixture and apply-only receiver failure" {
         .changes = &fixture_batch,
     } }};
     var modern: ModernReplay = .{ .expected = &events };
-    try journal.recover(io, file, testing.allocator, &modern);
+    try journal.recover(testing.allocator, io, file, &modern);
     try modern.finish();
 
     var plain: Replay = .{ .expected = &.{} };
     try testing.expectError(
         error.UpdateUnsupported,
-        journal.recover(io, file, testing.allocator, &plain),
+        journal.recover(testing.allocator, io, file, &plain),
     );
     try testing.expectEqual(@as(u32, 0), plain.index);
     try testing.expectEqual(@as(u64, @intCast(actual.len)), try file.length(io));
@@ -612,21 +612,21 @@ test "plain and update records replay together and from a suffix" {
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
 
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
     const update_offset = try file.length(io);
-    try journal.appendUpdate(io, file, testing.allocator, fixture_advance, &fixture_batch);
-    try journal.append(io, file, testing.allocator, &replacement_batch);
+    try journal.appendUpdate(testing.allocator, io, file, fixture_advance, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &replacement_batch);
     const events = [_]ModernEvent{
         .{ .plain = &fixture_batch },
         .{ .update = .{ .advance = fixture_advance, .changes = &fixture_batch } },
         .{ .plain = &replacement_batch },
     };
     var all: ModernReplay = .{ .expected = &events };
-    try journal.recover(io, file, testing.allocator, &all);
+    try journal.recover(testing.allocator, io, file, &all);
     try all.finish();
 
     var suffix: ModernReplay = .{ .expected = events[1..] };
-    try journal.recoverFrom(io, file, testing.allocator, update_offset, &suffix);
+    try journal.recoverFrom(testing.allocator, io, file, update_offset, &suffix);
     try suffix.finish();
 }
 
@@ -635,9 +635,9 @@ test "update truncation at every byte preserves only complete records" {
     defer temporary.cleanup();
     var source = try createJournal(temporary.dir, "source");
     defer source.close(io);
-    try journal.append(io, source, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, source, &fixture_batch);
     const prefix_size = try source.length(io);
-    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    try journal.appendUpdate(testing.allocator, io, source, fixture_advance, &fixture_batch);
     const original = try readAll(source);
     defer testing.allocator.free(original);
     const events = [_]ModernEvent{
@@ -657,7 +657,7 @@ test "update truncation at every byte preserves only complete records" {
         else
             0;
         var replay: ModernReplay = .{ .expected = events[0..complete] };
-        try journal.recover(io, file, testing.allocator, &replay);
+        try journal.recover(testing.allocator, io, file, &replay);
         try replay.finish();
         const expected_size: u64 = if (complete == 2)
             original.len
@@ -674,9 +674,9 @@ test "update single-bit corruption at every byte fails without truncation" {
     defer temporary.cleanup();
     var source = try createJournal(temporary.dir, "source");
     defer source.close(io);
-    try journal.append(io, source, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, source, &fixture_batch);
     const prefix_size = try source.length(io);
-    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    try journal.appendUpdate(testing.allocator, io, source, fixture_advance, &fixture_batch);
     const original = try readAll(source);
     defer testing.allocator.free(original);
     const events = [_]ModernEvent{
@@ -694,7 +694,7 @@ test "update single-bit corruption at every byte fails without truncation" {
         var replay: ModernReplay = .{ .expected = &events };
         try testing.expectError(
             error.CorruptJournal,
-            journal.recover(io, file, testing.allocator, &replay),
+            journal.recover(testing.allocator, io, file, &replay),
         );
         const expected_index: u32 = if (index < prefix_size) 0 else 1;
         try testing.expectEqual(expected_index, replay.index);
@@ -709,7 +709,7 @@ test "update semantic corruption is rejected with repaired checksums" {
     defer temporary.cleanup();
     var source = try createJournal(temporary.dir, "source");
     defer source.close(io);
-    try journal.appendUpdate(io, source, testing.allocator, fixture_advance, &fixture_batch);
+    try journal.appendUpdate(testing.allocator, io, source, fixture_advance, &fixture_batch);
     const original = try readAll(source);
     defer testing.allocator.free(original);
 
@@ -731,7 +731,7 @@ test "invalid updates leave the journal unchanged" {
     defer temporary.cleanup();
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
     const original = try readAll(file);
     defer testing.allocator.free(original);
 
@@ -769,7 +769,7 @@ test "tracked updates reject mixed and removal-only rows" {
     defer temporary.cleanup();
     var file = try createJournal(temporary.dir, "journal");
     defer file.close(io);
-    try journal.append(io, file, testing.allocator, &fixture_batch);
+    try journal.append(testing.allocator, io, file, &fixture_batch);
 
     const absent = [_]Change{.{
         .path = "absent",
@@ -809,7 +809,7 @@ test "update recovery rejects a checksummed removal-only record" {
     var replay: ModernReplay = .{ .expected = &.{} };
     try testing.expectError(
         error.CorruptJournal,
-        journal.recover(io, file, testing.allocator, &replay),
+        journal.recover(testing.allocator, io, file, &replay),
     );
     try testing.expectEqual(@as(u32, 0), replay.index);
     const after = try readAll(file);
@@ -858,7 +858,7 @@ test "update payload limit includes the cursor prefix" {
     advance.sequence = @intCast(count);
     const encoded_size = try journal.encodedUpdateSize(advance, batch);
     try testing.expectEqual(@as(u32, 4 * 1024 * 1024 + 32), encoded_size);
-    try journal.appendUpdate(io, file, testing.allocator, advance, batch);
+    try journal.appendUpdate(testing.allocator, io, file, advance, batch);
     try testing.expectEqual(@as(u64, encoded_size), try file.length(io));
 
     const events = [_]ModernEvent{.{ .update = .{
@@ -866,7 +866,7 @@ test "update payload limit includes the cursor prefix" {
         .changes = batch,
     } }};
     var replay: ModernReplay = .{ .expected = &events };
-    try journal.recover(io, file, testing.allocator, &replay);
+    try journal.recover(testing.allocator, io, file, &replay);
     try replay.finish();
 
     changes[count - 1].path = path[0 .. last_path_size + 1];
@@ -876,7 +876,7 @@ test "update payload limit includes the cursor prefix" {
     );
     try testing.expectError(
         error.BatchTooLarge,
-        journal.appendUpdate(io, file, testing.allocator, advance, batch),
+        journal.appendUpdate(testing.allocator, io, file, advance, batch),
     );
     try testing.expectEqual(@as(u64, encoded_size), try file.length(io));
 }

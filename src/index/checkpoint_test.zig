@@ -116,7 +116,7 @@ test "open requires a preexisting active file" {
 
     try testing.expectError(
         error.FileNotFound,
-        checkpoint.open(io, temporary.dir, gpa, &recovered),
+        checkpoint.open(gpa, io, temporary.dir, &recovered),
     );
     try testing.expectError(error.FileNotFound, openRaw(temporary.dir));
 }
@@ -128,7 +128,7 @@ test "snapshot and suffix survive publication and untrusted temp files are ignor
     var index: Index = .init(gpa);
     defer index.deinit();
     try index.append("old", .{ old_entry, null, null });
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
 
     const untrusted = try temporary.dir.createFile(
         io,
@@ -140,17 +140,17 @@ test "snapshot and suffix survive publication and untrusted temp files are ignor
 
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    const file = try checkpoint.open(io, temporary.dir, gpa, &recovered);
+    const file = try checkpoint.open(gpa, io, temporary.dir, &recovered);
     try expectGeneration(&recovered, .old);
-    try checkpoint.apply(io, file, gpa, &recovered, &new_changes);
+    try checkpoint.apply(gpa, io, file, &recovered, &new_changes);
     file.close(io);
 
     // Closing the writable handle before publication keeps the old suffix and
     // new snapshot from ever being live as separate writable files.
-    try checkpoint.publish(io, temporary.dir, gpa, &recovered);
+    try checkpoint.publish(gpa, io, temporary.dir, &recovered);
     var replayed: Index = .init(gpa);
     defer replayed.deinit();
-    const replayed_file = try checkpoint.open(io, temporary.dir, gpa, &replayed);
+    const replayed_file = try checkpoint.open(gpa, io, temporary.dir, &replayed);
     defer replayed_file.close(io);
     try expectGeneration(&replayed, .new);
     try testing.expectEqual(
@@ -165,7 +165,7 @@ test "a torn suffix is truncated without damaging the snapshot" {
     const gpa = testing.allocator;
     var index: Index = .init(gpa);
     defer index.deinit();
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
 
     const snapshot_end = blk: {
         const file = try openRaw(temporary.dir);
@@ -174,8 +174,8 @@ test "a torn suffix is truncated without damaging the snapshot" {
     };
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    const file = try checkpoint.open(io, temporary.dir, gpa, &recovered);
-    try checkpoint.apply(io, file, gpa, &recovered, &new_changes);
+    const file = try checkpoint.open(gpa, io, temporary.dir, &recovered);
+    try checkpoint.apply(gpa, io, file, &recovered, &new_changes);
     file.close(io);
 
     const damaged = try openRaw(temporary.dir);
@@ -185,15 +185,15 @@ test "a torn suffix is truncated without damaging the snapshot" {
 
     var truncated: Index = .init(gpa);
     defer truncated.deinit();
-    const truncated_file = try checkpoint.open(io, temporary.dir, gpa, &truncated);
+    const truncated_file = try checkpoint.open(gpa, io, temporary.dir, &truncated);
     try expectEntry(&truncated, "new", 1, null);
     try testing.expectEqual(snapshot_end, try truncated_file.length(io));
-    try checkpoint.apply(io, truncated_file, gpa, &truncated, &suffix_changes);
+    try checkpoint.apply(gpa, io, truncated_file, &truncated, &suffix_changes);
     truncated_file.close(io);
 
     var replayed: Index = .init(gpa);
     defer replayed.deinit();
-    const replayed_file = try checkpoint.open(io, temporary.dir, gpa, &replayed);
+    const replayed_file = try checkpoint.open(gpa, io, temporary.dir, &replayed);
     defer replayed_file.close(io);
     try expectEntry(&replayed, "suffix", 2, suffix_entry);
 }
@@ -204,9 +204,9 @@ test "suffix corruption fails closed without truncation" {
     const gpa = testing.allocator;
     var index: Index = .init(gpa);
     defer index.deinit();
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
-    const file = try checkpoint.open(io, temporary.dir, gpa, &index);
-    try checkpoint.apply(io, file, gpa, &index, &new_changes);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
+    const file = try checkpoint.open(gpa, io, temporary.dir, &index);
+    try checkpoint.apply(gpa, io, file, &index, &new_changes);
     file.close(io);
 
     const damaged_size = blk: {
@@ -224,7 +224,7 @@ test "suffix corruption fails closed without truncation" {
     defer recovered.deinit();
     try testing.expectError(
         error.CorruptJournal,
-        checkpoint.open(io, temporary.dir, gpa, &recovered),
+        checkpoint.open(gpa, io, temporary.dir, &recovered),
     );
     const damaged = try openRaw(temporary.dir);
     defer damaged.close(io);
@@ -240,7 +240,7 @@ const overflow_changes = [_]Change{.{ .path = "overflow", .device = 0, .value = 
 
 fn applyLargeBatch(file: Io.File, index: *Index, changes: []const Change) !void {
     try testing.expectEqual(large_record_size, try journal.encodedSize(changes));
-    try checkpoint.apply(io, file, testing.allocator, index, changes);
+    try checkpoint.apply(testing.allocator, io, file, index, changes);
 }
 
 test "apply permits exactly 8 MiB and open refuses a larger suffix before replay" {
@@ -249,8 +249,8 @@ test "apply permits exactly 8 MiB and open refuses a larger suffix before replay
     const gpa = testing.allocator;
     var index: Index = .init(gpa);
     defer index.deinit();
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
-    const file = try checkpoint.open(io, temporary.dir, gpa, &index);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
+    const file = try checkpoint.open(gpa, io, temporary.dir, &index);
 
     var long_path: [4096]u8 = @splat('p');
     var large_changes: [large_change_count]Change = undefined;
@@ -267,13 +267,13 @@ test "apply permits exactly 8 MiB and open refuses a larger suffix before replay
         .value = suffix_entry,
     }};
     try testing.expectEqual(4056, try journal.encodedSize(&final_changes));
-    try checkpoint.apply(io, file, gpa, &index, &final_changes);
+    try checkpoint.apply(gpa, io, file, &index, &final_changes);
     const snapshot_end = try snapshot.endOffset(io, file);
     try testing.expectEqual(snapshot_end + checkpoint.suffix_size_max, try file.length(io));
 
     try testing.expectError(
         error.CheckpointRequired,
-        checkpoint.apply(io, file, gpa, &index, &overflow_changes),
+        checkpoint.apply(gpa, io, file, &index, &overflow_changes),
     );
     try testing.expectEqual(snapshot_end + checkpoint.suffix_size_max, try file.length(io));
     try expectEntry(&index, "overflow", 0, null);
@@ -281,16 +281,16 @@ test "apply permits exactly 8 MiB and open refuses a larger suffix before replay
 
     var exact: Index = .init(gpa);
     defer exact.deinit();
-    const exact_file = try checkpoint.open(io, temporary.dir, gpa, &exact);
+    const exact_file = try checkpoint.open(gpa, io, temporary.dir, &exact);
     try expectEntry(&exact, &final_path, 0, suffix_entry);
-    try journal.append(io, exact_file, gpa, &overflow_changes);
+    try journal.append(gpa, io, exact_file, &overflow_changes);
     exact_file.close(io);
 
     var refused: Index = .init(gpa);
     defer refused.deinit();
     try testing.expectError(
         error.CheckpointRequired,
-        checkpoint.open(io, temporary.dir, gpa, &refused),
+        checkpoint.open(gpa, io, temporary.dir, &refused),
     );
     try expectEntry(&refused, &final_path, 0, null);
 }
@@ -302,15 +302,15 @@ test "fatal apply OOM leaves the appended batch recoverable" {
     var failing: FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     var index: Index = .init(failing.allocator());
     defer index.deinit();
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
 
     {
-        const file = try checkpoint.open(io, temporary.dir, gpa, &index);
+        const file = try checkpoint.open(gpa, io, temporary.dir, &index);
         defer file.close(io);
         const before = try file.length(io);
         try testing.expectError(
             error.OutOfMemory,
-            checkpoint.apply(io, file, gpa, &index, &new_changes),
+            checkpoint.apply(gpa, io, file, &index, &new_changes),
         );
         try testing.expect(failing.has_induced_failure);
         const record_size = try journal.encodedSize(&new_changes);
@@ -322,7 +322,7 @@ test "fatal apply OOM leaves the appended batch recoverable" {
     // fatal caller can discard its memory and recover the acknowledged batch.
     var recovered: Index = .init(gpa);
     defer recovered.deinit();
-    const file = try checkpoint.open(io, temporary.dir, gpa, &recovered);
+    const file = try checkpoint.open(gpa, io, temporary.dir, &recovered);
     defer file.close(io);
     try expectEntry(&recovered, "new", 1, new_entry);
 }
@@ -491,14 +491,14 @@ fn expectPublicationFault(stop: Stop) !void {
     var index: Index = .init(gpa);
     defer index.deinit();
     try index.append("old", .{ old_entry, null, null });
-    try checkpoint.publish(io, temporary.dir, gpa, &index);
+    try checkpoint.publish(gpa, io, temporary.dir, &index);
 
     index.deinit();
     index = .init(gpa);
     {
-        const file = try checkpoint.open(io, temporary.dir, gpa, &index);
+        const file = try checkpoint.open(gpa, io, temporary.dir, &index);
         defer file.close(io);
-        try checkpoint.apply(io, file, gpa, &index, &acknowledged_changes);
+        try checkpoint.apply(gpa, io, file, &index, &acknowledged_changes);
     }
     try index.apply(&new_changes);
 
@@ -507,7 +507,7 @@ fn expectPublicationFault(stop: Stop) !void {
     const result = blk: {
         const fault_io = fault.activate();
         defer fault.deactivate();
-        break :blk checkpoint.publish(fault_io, temporary.dir, gpa, &index);
+        break :blk checkpoint.publish(gpa, fault_io, temporary.dir, &index);
     };
     if (stop == .none) {
         try result;
@@ -523,11 +523,11 @@ fn expectPublicationFault(stop: Stop) !void {
     {
         const recovery_io = recovery.activate();
         defer recovery.deactivate();
-        const file = try checkpoint.open(recovery_io, temporary.dir, gpa, &recovered);
+        const file = try checkpoint.open(gpa, recovery_io, temporary.dir, &recovered);
         defer file.close(recovery_io);
         try expectGeneration(&recovered, fault.generation);
         try expectEntry(&recovered, "acknowledged", 0, acknowledged_entry);
-        try checkpoint.apply(recovery_io, file, gpa, &recovered, &suffix_changes);
+        try checkpoint.apply(gpa, recovery_io, file, &recovered, &suffix_changes);
     }
     try testing.expectEqual(1, recovery.directory_syncs);
     try testing.expectEqual(0, recovery.writes_before_directory_sync);
@@ -536,7 +536,7 @@ fn expectPublicationFault(stop: Stop) !void {
     // written after recovery belongs to the same active file on the next open.
     var replayed: Index = .init(gpa);
     defer replayed.deinit();
-    const replayed_file = try checkpoint.open(io, temporary.dir, gpa, &replayed);
+    const replayed_file = try checkpoint.open(gpa, io, temporary.dir, &replayed);
     defer replayed_file.close(io);
     try expectGeneration(&replayed, fault.generation);
     try expectEntry(&replayed, "acknowledged", 0, acknowledged_entry);

@@ -117,27 +117,27 @@ const PayloadKind = enum {
 
 /// Write a complete snapshot at offset zero and return its exclusive end.
 /// The file must be empty. Publication owns syncing and renaming the file.
-pub fn write(io: Io, file: Io.File, gpa: Allocator, index: *const Index) !u64 {
-    return writeSnapshot(io, file, gpa, index, null);
+pub fn write(gpa: Allocator, io: Io, file: Io.File, index: *const Index) !u64 {
+    return writeSnapshot(gpa, io, file, index, null);
 }
 
 /// Write visible bulk state except for one caller-owned device slot.
 /// Paths left without any visible device are omitted.
 pub fn writeExcept(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     index: *const Index,
     device: u8,
 ) !u64 {
     if (device >= device_count) return error.InvalidDevice;
-    return writeSnapshot(io, file, gpa, index, device);
+    return writeSnapshot(gpa, io, file, index, device);
 }
 
 fn writeSnapshot(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     index: *const Index,
     excluded_device: ?u8,
 ) !u64 {
@@ -163,7 +163,7 @@ fn writeSnapshot(
 
 /// Fill a fresh index through its sorted bulk-loading interface.
 /// Bytes after the returned offset are not interpreted as snapshot data.
-pub fn read(io: Io, file: Io.File, gpa: Allocator, out: *Index) !u64 {
+pub fn read(gpa: Allocator, io: Io, file: Io.File, out: *Index) !u64 {
     const header = try readHeader(io, file);
     const buffer = try gpa.alloc(u8, io_buffer_size);
     defer gpa.free(buffer);
@@ -208,22 +208,22 @@ pub fn binding(io: Io, file: Io.File, slot: u8) !Binding {
 /// Write only the sorted net delta at offset zero and return its exclusive end.
 /// The file must be empty. Publication owns syncing and renaming the file.
 pub fn writeOverlay(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     index: *const Index,
     base: Binding,
 ) !u64 {
     const cursors: types.Cursors = @splat(null);
-    return writeOverlayWithCursors(io, file, gpa, index, base, cursors);
+    return writeOverlayWithCursors(gpa, io, file, index, base, cursors);
 }
 
 /// Write a net delta together with all three durable device cursors.
 /// Non-null cursors require a nonzero index ID and a nonnegative-i64 sequence.
 pub fn writeOverlayWithCursors(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     index: *const Index,
     base: Binding,
     cursors: types.Cursors,
@@ -261,7 +261,7 @@ pub fn overlayInfo(io: Io, file: Io.File) !OverlayInfo {
 
 /// Apply sorted overlay rows to an index whose base snapshot is already loaded.
 /// The caller discards the partially updated index after any read error.
-pub fn readOverlay(io: Io, file: Io.File, gpa: Allocator, index: *Index) !u64 {
+pub fn readOverlay(gpa: Allocator, io: Io, file: Io.File, index: *Index) !u64 {
     const header = try readOverlayHeader(io, file);
     const buffer = try gpa.alloc(u8, io_buffer_size);
     defer gpa.free(buffer);

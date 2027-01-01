@@ -104,7 +104,7 @@ pub fn encodedUpdateSize(advance: Advance, changes: []const Change) !u32 {
 /// does not inspect existing records. Input validation finishes before the file
 /// is modified. A non-sync error requires successful recovery before another
 /// append; a sync/writeback error is fatal for the file as described above.
-pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !void {
+pub fn append(gpa: Allocator, io: Io, file: Io.File, changes: []const Change) !void {
     const record_size = try encodedSize(changes);
     const payload_size = record_size - record_overhead;
     const record = try gpa.alloc(u8, record_size);
@@ -116,9 +116,9 @@ pub fn append(io: Io, file: Io.File, gpa: Allocator, changes: []const Change) !v
 /// Append one cursor transition and its rows as a single atomic record.
 /// Validation finishes before the file is modified; durability matches `append`.
 pub fn appendUpdate(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     advance: Advance,
     changes: []const Change,
 ) !void {
@@ -135,22 +135,22 @@ pub fn appendUpdate(
 /// The file must be opened read/write. The initial sync surfaces deferred
 /// writeback failure before any replay; such failure is fatal for the file.
 /// `receiver.apply` and `receiver.update` must copy data needed after return.
-pub fn recover(io: Io, file: Io.File, gpa: Allocator, receiver: anytype) !void {
-    try recoverFrom(io, file, gpa, 0, receiver);
+pub fn recover(gpa: Allocator, io: Io, file: Io.File, receiver: anytype) !void {
+    try recoverFrom(gpa, io, file, 0, receiver);
 }
 
 /// Recover only the journal suffix beginning at a verified snapshot boundary.
 /// The prefix is neither scanned nor truncated. All other semantics are the
 /// same as `recover`; an offset past EOF is `error.CorruptJournal`.
 pub fn recoverFrom(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     offset: u64,
     receiver: anytype,
 ) !void {
     try durability.sync(io, file);
-    try scan(io, file, gpa, offset, receiver);
+    try scan(gpa, io, file, offset, receiver);
 }
 
 fn appendEncoded(io: Io, file: Io.File, record: []const u8) !void {
@@ -256,9 +256,9 @@ fn encodeEntry(writer: *Io.Writer, entry: Entry) void {
 }
 
 fn scan(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     start: u64,
     receiver: anytype,
 ) !void {
@@ -281,9 +281,9 @@ fn scan(
         }
 
         const status = try scanRecord(
+            gpa,
             io,
             file,
-            gpa,
             offset,
             &header_bytes,
             header,
@@ -299,9 +299,9 @@ fn scan(
 }
 
 fn scanRecord(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     offset: u64,
     header_bytes: *const [header_size]u8,
     header: Header,

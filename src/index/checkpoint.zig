@@ -39,7 +39,7 @@ const temporary_filename = filename ++ ".tmp";
 /// A stale temporary file is unlinked, never read or promoted. A stop before
 /// rename retains the old active path; a stop after rename exposes the new one.
 /// A true sync/writeback error is fatal and cannot prove which state is durable.
-pub fn publish(io: Io, dir: Io.Dir, gpa: Allocator, index: *const Index) !void {
+pub fn publish(gpa: Allocator, io: Io, dir: Io.Dir, index: *const Index) !void {
     dir.deleteFile(io, temporary_filename) catch |err| switch (err) {
         error.FileNotFound => {},
         else => |delete_error| return delete_error,
@@ -51,7 +51,7 @@ pub fn publish(io: Io, dir: Io.Dir, gpa: Allocator, index: *const Index) !void {
     });
     {
         defer temporary.close(io);
-        _ = try snapshot.write(io, temporary, gpa, index);
+        _ = try snapshot.write(gpa, io, temporary, index);
         try durability.sync(io, temporary);
     }
 
@@ -61,7 +61,7 @@ pub fn publish(io: Io, dir: Io.Dir, gpa: Allocator, index: *const Index) !void {
 
 /// Open and recover the existing active file without creating it implicitly.
 /// On error the file is closed and the caller discards `out`.
-pub fn open(io: Io, dir: Io.Dir, gpa: Allocator, out: *Index) !Io.File {
+pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, out: *Index) !Io.File {
     const file = try dir.openFile(io, filename, .{
         .mode = .read_write,
         .allow_directory = false,
@@ -77,9 +77,9 @@ pub fn open(io: Io, dir: Io.Dir, gpa: Allocator, out: *Index) !Io.File {
         return error.CheckpointRequired;
     }
 
-    const recovered_end = try snapshot.read(io, file, gpa, out);
+    const recovered_end = try snapshot.read(gpa, io, file, out);
     assert(recovered_end == snapshot_end);
-    try journal.recoverFrom(io, file, gpa, snapshot_end, out);
+    try journal.recoverFrom(gpa, io, file, snapshot_end, out);
     return file;
 }
 
@@ -87,9 +87,9 @@ pub fn open(io: Io, dir: Io.Dir, gpa: Allocator, out: *Index) !Io.File {
 /// `file` must come from `open` for `out`, with no intervening writer. Validation
 /// and the bound check complete before either state is modified.
 pub fn apply(
+    gpa: Allocator,
     io: Io,
     file: Io.File,
-    gpa: Allocator,
     out: *Index,
     changes: []const Change,
 ) !void {
@@ -103,7 +103,7 @@ pub fn apply(
         return error.CheckpointRequired;
     }
 
-    try journal.append(io, file, gpa, changes);
+    try journal.append(gpa, io, file, changes);
     try out.apply(changes);
 }
 

@@ -41,13 +41,13 @@ test "public store create apply checkpoint close reopen and get" {
     }};
 
     {
-        var store: index.Store = try .create(testing.io, temporary.dir, gpa, &initial);
+        var store: index.Store = try .create(gpa, testing.io, temporary.dir, &initial);
         defer store.deinit();
         try store.apply(&changes);
         try store.checkpoint();
     }
 
-    var reopened: index.Store = try .open(testing.io, temporary.dir, gpa);
+    var reopened: index.Store = try .open(gpa, testing.io, temporary.dir);
     defer reopened.deinit();
     const actual = reopened.view().get("smoke", 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(entry.sequence, actual.sequence);
