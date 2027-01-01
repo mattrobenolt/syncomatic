@@ -29,6 +29,8 @@ Keep this file short. Update it when commands, constraints or project decisions 
 - [Project plan](docs/slop/PLAN.md): proposed scope, independent components and interop tests.
 - [Storage decision](docs/slop/STORAGE.md): use `@import("index").Store` for the three-device metadata index. The pull sandbox uses local slot 0, remote slot 1 and pending slot 2 with immutable SHA objects. Keep SQLite as a test control. The disk format is not stable.
 
+Before subsystem work, check its existing decision or contract. At integration, update relevant notes and resolve or record concrete debt with a revisit trigger in the project plan. At each milestone, review debt, re-evaluate prior designs against evidence and prune stale notes.
+
 ## Development
 
 Use the Nix shell through `direnv allow` or `nix develop`. Add tools to `flake.nix`, not the global environment. The flake selects Zig from `minimum_zig_version` in `build.zig.zon` and provides Go for `tools/bepref`, a separate Go module.

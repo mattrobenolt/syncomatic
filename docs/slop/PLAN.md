@@ -4,7 +4,7 @@ Syncomatic is a personal Zig project. The goal is to replace Syncthing on Linux 
 
 This is a scope proposal. The library names below describe possible homes, not commitments to new repositories.
 
-Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The same client has experimental one-shot `--sync` and `--listen` modes for one bounded nested two-way round. The current checkout adds a Linux-only experimental `--watch` sandbox over one persistent connection. These pull-client modes are not a daemon.
+Status: the main `syncomatic` executable still prints help. A separate pull client (`zig build pull`, `just interop`, `zig build pull-test`) has a verified Milestone 1 one-file pull proof. It pulls from stock Syncthing v2.2.0 on Linux over loopback TCP. The verified two-way sandbox is current on Linux: one-shot `--sync` and `--listen` modes for one bounded nested two-way round and `--watch` over one persistent connection. These pull-client modes are not a daemon.
 
 ## Gaps in baskingspot
 
@@ -61,16 +61,16 @@ The initial target is Syncthing v2.2.0. The current Linux daemon shares `code` w
 
 The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2.9 million distinct names and 7.5 million per-device rows. Neither count represents live local files. A rescan recovers present bytes, not prior version vectors or deletion records. A full peer index alone does not resolve that ambiguity.
 
-### Milestones and exit tests
+### Roadmap and exit tests
 
-1. **Verified proof of concept: pull one file from stock Syncthing.** Two fresh `syncthing generate` identities share one disposable send-only folder over fixed loopback TCP `127.0.0.1`. Syncomatic keeps no persistent database. The stock daemon uses a temporary home with watching, discovery and relays disabled. Syncomatic dials TLS 1.3, pins the peer leaf SHA-256 and `bep/1.0` ALPN, then exchanges Hello, ClusterConfig and Index. It verifies every block hash and final length before a non-overwriting publish.
+1. **Verified proof of concept: pull one file from stock Syncthing (done).** Two fresh `syncthing generate` identities share one disposable send-only folder over fixed loopback TCP `127.0.0.1`. Syncomatic keeps no persistent database. The stock daemon uses a temporary home with watching, discovery and relays disabled. Syncomatic dials TLS 1.3, pins the peer leaf SHA-256 and `bep/1.0` ALPN, then exchanges Hello, ClusterConfig and Index. It verifies every block hash and final length before a non-overwriting publish.
    - **Scope:** one nonempty printable ASCII basename and a nonempty file up to 1 GiB. Interop exercised 262181 bytes. Payload sizes above that, non-ASCII names, subpaths, empty files, macOS, other transports and session controls are untested.
    - **Evidence:** On Linux, six consecutive `just interop` runs pulled the same 262181-byte file (two 128 KiB blocks plus a 37-byte tail) from stock Syncthing v2.2.0 byte for byte. No temporary leftovers remained. A second pull over an existing destination failed with `PathAlreadyExists` and preserved it.
    - **Negative cases:** Tests use a Go TLS peer, not stock Syncthing. A wrong device ID fails with `PeerMismatch` before any BEP bytes. A corrupted tail block fails with `BlockHashMismatch`. Neither leaves final or temporary files.
    - **Limits:** The Go harness bounds each pull process (45 s stock, 15 s negative) and fake-peer I/O (10 s). Standalone `syncomatic-pull` sets socket timeout `.none` and has no session deadline.
-2. **Two-way sync in a sandbox.** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
-3. **Linux and Mac working trees.** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares.
-4. **Replacement rehearsal.** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
+2. **Two-way sync in a sandbox (current, verified).** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
+3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, packed metadata, incremental filesystem events checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test.
+4. **Performance/runtime, WAN and migration (later).** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
 
 ### Sandbox modes
 
@@ -125,6 +125,17 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 - **State and migration:** The sandbox starts with fresh test identities. Identity reuse and history import need a separate cutover design.
 - **WAN:** The replacement rehearsal needs tests for direct QUIC, TCP fallback, discovery and relay access.
 - **Operations:** A native config and CLI are enough for the sandbox. The replacement needs an inventory of callers that depend on Syncthing XML, REST or service conventions.
+
+## Technical debt
+
+| Liability | Consequence | Revisit or retire when |
+| --- | --- | --- |
+| `src/pull/history.zig` stores each `FileInfo` record as a separate SHA-named object file ([storage decision](STORAGE.md)). | One inode per row, and reopen reads every object in full. | Pack metadata into the index and compare inode count, RSS and restart time on the same 100k tree before and after packing. |
+| Folder state is owned by the watch client, and `edit.lock` is cooperative ([storage decision](STORAGE.md)). | No independent folder owner, and uncooperative writers are unsupported. | Folder-owned state independent of the connection, incremental events passing the full-scan oracle and concurrent-writer tests without `edit.lock`. |
+| Every idle `--watch` tick reopens `History` and does a full scan and reconcile. | Idle CPU and index reads grow with tree size and hold `edit.lock`. | No full scan or `History` reopen in a 60 s idle window on the same 100k tree. |
+| Block requests are serial: `Transfer` allows one in flight and `Channel.fetch` waits for the response. | Round-trip latency bounds throughput on large files or WAN links. | Measure requests in flight and transfer time on a multi-block file at fixed RTT before and after bounded concurrency. |
+| `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
+| State is disposable and the format unstable, with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
 
 Parallel connections, encrypted folders, version archives, ownership, extended attributes and a web GUI are outside the proposed first replacement.
 
