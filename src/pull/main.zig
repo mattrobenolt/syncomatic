@@ -27,6 +27,8 @@ const tls = tls_std.core;
 
 const blocks = @import("blocks.zig");
 const device_id = @import("device_id.zig");
+const folder_mod = @import("folder.zig");
+const Folder = folder_mod.Folder;
 const history = @import("history.zig");
 const scan = @import("scan.zig");
 const session = @import("session.zig");
@@ -102,6 +104,54 @@ const WatchBackoff = struct {
 
     fn reset(self: *WatchBackoff) void {
         self.failures = 0;
+    }
+};
+
+const watch_offline_interval_ms = 2_000;
+const watch_backoff_reset_ms = 60_000;
+
+const WatchAction = union(enum) {
+    offline,
+    dial,
+    wait: Timestamp,
+};
+
+const WatchSchedule = struct {
+    backoff: WatchBackoff,
+    next_offline: Timestamp,
+    retry_deadline: ?Timestamp,
+
+    fn init(now: Timestamp) WatchSchedule {
+        return .{
+            .backoff = .init(),
+            .next_offline = now,
+            .retry_deadline = null,
+        };
+    }
+
+    fn next(self: *const WatchSchedule, now: Timestamp) WatchAction {
+        if (self.retry_deadline) |deadline| {
+            if (now.compare(.gte, deadline)) return .dial;
+            if (now.compare(.gte, self.next_offline)) return .offline;
+            const wait_until = if (deadline.compare(.lt, self.next_offline))
+                deadline
+            else
+                self.next_offline;
+            return .{ .wait = wait_until };
+        }
+        if (now.compare(.gte, self.next_offline)) return .offline;
+        return .dial;
+    }
+
+    fn didOffline(self: *WatchSchedule, now: Timestamp) void {
+        // Measuring from completion prevents a slow scan from causing catch-up spins.
+        self.next_offline = now.addDuration(.fromMilliseconds(watch_offline_interval_ms));
+    }
+
+    fn retry(self: *WatchSchedule, now: Timestamp) u32 {
+        const delay_ms = self.backoff.next();
+        self.retry_deadline = now.addDuration(.fromMilliseconds(delay_ms));
+        return delay_ms;
     }
 };
 
@@ -221,6 +271,30 @@ fn runWatch(gpa: Allocator, io: Io, arguments: SyncArguments) !void {
     const peer_id = try device_id.parse(arguments.peer_device_id);
     const directories = try openSyncDirectories(io, arguments.share_path, arguments.state_path);
     defer directories.close(io);
+
+    var arena_state: ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var credentials = try loadCredentials(
+        arena,
+        io,
+        arguments.cert_path,
+        arguments.key_path,
+    );
+    defer credentials.private_key.deinit();
+
+    var owner: Folder = undefined;
+    try owner.init(
+        gpa,
+        io,
+        credentials.local_id,
+        peer_id,
+        arguments.folder,
+        directories.share,
+        directories.state,
+    );
+    defer owner.deinit();
+
     const connection_arguments: ConnectionArguments = .{
         .cert_path = arguments.cert_path,
         .key_path = arguments.key_path,
@@ -228,49 +302,68 @@ fn runWatch(gpa: Allocator, io: Io, arguments: SyncArguments) !void {
         .port = arguments.port,
         .folder = arguments.folder,
     };
-
-    var backoff: WatchBackoff = .init();
+    var schedule: WatchSchedule = .init(.now(io, .awake));
     var retry_policy: watch_transport.RetryPolicy = .init();
     while (true) {
-        const started: Timestamp = .now(io, .awake);
-        runWatchAttempt(gpa, io, connection_arguments, directories) catch |err| {
-            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 60_000) {
-                backoff.reset();
-                retry_policy.reset();
-            }
-            if (!retry_policy.shouldRetry(err)) return err;
-            const delay_ms = backoff.next();
-            stdio.err.print("syncomatic-pull: watch retrying after {s} in {d}ms\n", .{
-                @errorName(err),
-                delay_ms,
-            });
-            stdio.err.flush();
-            const duration: Io.Clock.Duration = .{
-                .raw = .fromMilliseconds(delay_ms),
-                .clock = .awake,
-            };
-            try duration.sleep(io);
-            continue;
-        };
-        return error.RemoteClosed;
+        switch (schedule.next(.now(io, .awake))) {
+            .offline => {
+                try reportWatchOffline(&owner);
+                schedule.didOffline(.now(io, .awake));
+            },
+            .wait => |deadline| try deadline.withClock(.awake).wait(io),
+            .dial => try runWatchDial(
+                gpa,
+                io,
+                connection_arguments,
+                &credentials,
+                &owner,
+                &schedule,
+                &retry_policy,
+            ),
+        }
     }
+}
+
+fn reportWatchOffline(owner: *Folder) !void {
+    const sequence = try owner.offline();
+    stdio.err.print("watch offline sequence={d}\n", .{sequence});
+    stdio.err.flush();
+}
+
+fn runWatchDial(
+    gpa: Allocator,
+    io: Io,
+    arguments: ConnectionArguments,
+    credentials: *LoadedCredentials,
+    owner: *Folder,
+    schedule: *WatchSchedule,
+    retry_policy: *watch_transport.RetryPolicy,
+) !void {
+    const started: Timestamp = .now(io, .awake);
+    runWatchAttempt(gpa, io, arguments, credentials, owner) catch |err| {
+        if (started.durationTo(.now(io, .awake)).toMilliseconds() >= watch_backoff_reset_ms) {
+            schedule.backoff.reset();
+            retry_policy.reset();
+        }
+        if (!retry_policy.shouldRetry(err)) return err;
+        const delay_ms = schedule.retry(.now(io, .awake));
+        stdio.err.print("syncomatic-pull: watch retrying after {s} in {d}ms\n", .{
+            @errorName(err),
+            delay_ms,
+        });
+        stdio.err.flush();
+        return;
+    };
+    return error.RemoteClosed;
 }
 
 fn runWatchAttempt(
     gpa: Allocator,
     io: Io,
     arguments: ConnectionArguments,
-    directories: SyncDirectories,
+    credentials: *LoadedCredentials,
+    owner: *Folder,
 ) !void {
-    var arena_state: ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    var credentials = try loadCredentials(
-        arena_state.allocator(),
-        io,
-        arguments.cert_path,
-        arguments.key_path,
-    );
-    defer credentials.private_key.deinit();
     const cert_chain: [1][]const u8 = .{credentials.leaf_der};
 
     const address: net.IpAddress = .{ .ip4 = .loopback(arguments.port) };
@@ -307,11 +400,7 @@ fn runWatchAttempt(
         io,
         guarded.input(),
         guarded.output(),
-        credentials.local_id,
-        arguments.peer_id,
-        arguments.folder,
-        directories.share,
-        directories.state,
+        owner,
     ) catch |err| return guarded.normalizeError(err);
     return error.RemoteClosed;
 }
@@ -802,6 +891,70 @@ test "watch backoff is exponential, bounded, and resettable" {
     try testing.expectEqual(@as(u32, 100), backoff.next());
 }
 
+fn testWatchTime(milliseconds: i64) Timestamp {
+    return Timestamp.zero.addDuration(.fromMilliseconds(milliseconds));
+}
+
+fn expectWatchWait(expected: Timestamp, action: WatchAction) !void {
+    switch (action) {
+        .wait => |deadline| try testing.expectEqual(expected.nanoseconds, deadline.nanoseconds),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "watch schedule scans before dialing and on cadence between retries" {
+    var schedule: WatchSchedule = .init(testWatchTime(0));
+    try testing.expect(schedule.next(testWatchTime(0)) == .offline);
+    schedule.didOffline(testWatchTime(0));
+    try testing.expect(schedule.next(testWatchTime(0)) == .dial);
+
+    try testing.expectEqual(@as(u32, 100), schedule.retry(testWatchTime(0)));
+    try expectWatchWait(testWatchTime(100), schedule.next(testWatchTime(0)));
+    try testing.expect(schedule.next(testWatchTime(100)) == .dial);
+    try testing.expectEqual(@as(u32, 200), schedule.retry(testWatchTime(100)));
+    try expectWatchWait(testWatchTime(300), schedule.next(testWatchTime(100)));
+    try testing.expect(schedule.next(testWatchTime(300)) == .dial);
+    try testing.expectEqual(@as(u32, 400), schedule.retry(testWatchTime(300)));
+    try expectWatchWait(testWatchTime(700), schedule.next(testWatchTime(300)));
+    try testing.expect(schedule.next(testWatchTime(700)) == .dial);
+    try testing.expectEqual(@as(u32, 800), schedule.retry(testWatchTime(700)));
+    try expectWatchWait(testWatchTime(1500), schedule.next(testWatchTime(700)));
+    try testing.expect(schedule.next(testWatchTime(1500)) == .dial);
+
+    try testing.expectEqual(@as(u32, 1600), schedule.retry(testWatchTime(1500)));
+    try expectWatchWait(testWatchTime(2000), schedule.next(testWatchTime(1500)));
+    try testing.expect(schedule.next(testWatchTime(2000)) == .offline);
+    schedule.didOffline(testWatchTime(2000));
+    try expectWatchWait(testWatchTime(3100), schedule.next(testWatchTime(2000)));
+    try testing.expect(schedule.next(testWatchTime(3100)) == .dial);
+
+    try testing.expectEqual(@as(u32, 3200), schedule.retry(testWatchTime(3100)));
+    try expectWatchWait(testWatchTime(4000), schedule.next(testWatchTime(3100)));
+    try testing.expect(schedule.next(testWatchTime(4000)) == .offline);
+    schedule.didOffline(testWatchTime(4000));
+    try expectWatchWait(testWatchTime(6000), schedule.next(testWatchTime(4000)));
+    try testing.expect(schedule.next(testWatchTime(6000)) == .offline);
+    schedule.didOffline(testWatchTime(6000));
+    try expectWatchWait(testWatchTime(6300), schedule.next(testWatchTime(6000)));
+    try testing.expect(schedule.next(testWatchTime(6300)) == .dial);
+}
+
+test "watch schedule resumes offline scans after an established session" {
+    var schedule: WatchSchedule = .init(testWatchTime(0));
+    schedule.didOffline(testWatchTime(0));
+    try testing.expectEqual(@as(u32, 100), schedule.retry(testWatchTime(60_000)));
+    try testing.expect(schedule.next(testWatchTime(60_000)) == .offline);
+    schedule.didOffline(testWatchTime(60_000));
+    try expectWatchWait(testWatchTime(60_100), schedule.next(testWatchTime(60_000)));
+    try testing.expect(schedule.next(testWatchTime(60_100)) == .dial);
+
+    var tied: WatchSchedule = .init(testWatchTime(0));
+    tied.didOffline(testWatchTime(0));
+    try testing.expectEqual(@as(u32, 100), tied.retry(testWatchTime(1900)));
+    try expectWatchWait(testWatchTime(2000), tied.next(testWatchTime(1900)));
+    try testing.expect(tied.next(testWatchTime(2000)) == .dial);
+}
+
 test "parseCommand rejects invalid sync arity, options, and ports" {
     var missing: cli.Args = .fromSlice(&.{ "--sync", "c", "k", "p", "1", "f", "s" });
     try testing.expectError(error.InvalidArgument, parseCommand(&missing));
@@ -978,6 +1131,7 @@ test "peer authorization checks the pin before requiring exact ALPN" {
 test {
     _ = blocks;
     _ = device_id;
+    _ = folder_mod;
     _ = history;
     _ = scan;
     _ = session;

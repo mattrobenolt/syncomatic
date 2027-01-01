@@ -28,6 +28,7 @@ const blocks = @import("blocks.zig");
 const history_mod = @import("history.zig");
 const ignore = @import("ignore.zig");
 const max_files = @import("limits.zig").max_files;
+const mirror = @import("mirror.zig");
 const paths = @import("paths.zig");
 const publication = @import("publication.zig");
 const scan = @import("scan.zig");
@@ -55,7 +56,7 @@ const Engine = struct {
     share: Io.Dir,
     state: Io.Dir,
     history: *history_mod.History,
-    channel: *blocks.Channel,
+    channel: ?*blocks.Channel,
     rules: ignore.Rules,
     ignored_count: u32,
     local_short: u64,
@@ -69,6 +70,58 @@ const Engine = struct {
     actions: []vectors.Action,
     apply_order: []const usize,
     conflict_selections: []?ConflictSelection,
+
+    fn init(
+        self: *Engine,
+        arena: Allocator,
+        io: Io,
+        share: Io.Dir,
+        state: Io.Dir,
+        history: *history_mod.History,
+        channel: ?*blocks.Channel,
+        local_id: [32]u8,
+        remote: []const FileInfo,
+    ) !void {
+        try requireMarker(io, share);
+        const rules: ignore.Rules = try .load(arena, io, share);
+        self.* = .{
+            .arena = arena,
+            .io = io,
+            .share = share,
+            .state = state,
+            .history = history,
+            .channel = channel,
+            .rules = rules,
+            .ignored_count = 0,
+            .local_short = mem.readInt(u64, local_id[0..8], .big),
+            .now = 0,
+            .last_sequence = 0,
+            .rows = .empty,
+            .rows_index = .init(arena),
+            .local_changes = .empty,
+            .remote = remote,
+            .remote_index = .init(arena),
+            .actions = &.{},
+            .apply_order = &.{},
+            .conflict_selections = &.{},
+        };
+    }
+
+    fn deinit(self: *Engine) void {
+        self.rows_index.deinit();
+        self.remote_index.deinit();
+        self.* = undefined;
+    }
+
+    fn recoverAndLoad(self: *Engine) !void {
+        try self.recover();
+        try self.load();
+    }
+
+    fn observe(self: *Engine) !void {
+        self.now = try unixSeconds(self.io);
+        try self.scanLocal();
+    }
 
     fn recover(self: *Engine) !void {
         const saved = try self.history.load();
@@ -157,6 +210,8 @@ const Engine = struct {
         const observed = try scan.snapshotFiltered(self.arena, self.io, self.share, &self.rules);
         if (observed.len > max_files) return error.TooManyFiles;
         try tree_plan.validateAliases(self.arena, self.rows.items, observed, self.remote);
+        // A complete, valid live topology must precede every derived absence.
+        _ = try tree_plan.order(self.arena, &.{}, &.{}, observed);
         var observed_index = try indexRows(self.arena, observed);
         defer observed_index.deinit();
         for (self.rows.items) |*old| {
@@ -305,6 +360,12 @@ const Engine = struct {
         try upsertSimulation(self.arena, simulated, simulated_index, copy);
     }
 
+    fn preflightLocal(self: *Engine) !void {
+        if (self.rows.items.len + self.ignored_count > max_files) return error.TooManyFiles;
+        try validateLiveBudget(self.rows.items);
+        _ = try tree_plan.order(self.arena, self.rows.items, &.{}, self.rows.items);
+    }
+
     fn persistLocalChanges(self: *Engine) !void {
         for (self.local_changes.items) |file| try self.history.save(file);
     }
@@ -446,7 +507,7 @@ const Engine = struct {
         try self.validateWritable(output_name);
         try publication.clear(self.io, self.state, "incoming");
         switch (final.type) {
-            .FILE_INFO_TYPE_FILE => try self.channel.stage(
+            .FILE_INFO_TYPE_FILE => try (self.channel orelse unreachable).stage(
                 self.arena,
                 self.io,
                 self.share,
@@ -638,6 +699,25 @@ const Engine = struct {
     }
 };
 
+/// Persist one complete local observation without reading or applying a peer mirror.
+/// The caller holds edit.lock throughout recovery, scanning, and publication.
+pub fn recordLocal(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    local_id: [32]u8,
+) !void {
+    var engine: Engine = undefined;
+    try engine.init(arena, io, share, state, history, null, local_id, &.{});
+    defer engine.deinit();
+    try engine.recoverAndLoad();
+    try engine.observe();
+    try engine.preflightLocal();
+    try engine.persistLocalChanges();
+}
+
 /// Reconcile local observations and one complete remote index into final rows.
 pub fn reconcile(
     arena: Allocator,
@@ -649,36 +729,12 @@ pub fn reconcile(
     local_id: [32]u8,
     remote: []const FileInfo,
 ) ![]FileInfo {
-    try requireMarker(io, share);
-    const rules: ignore.Rules = try .load(arena, io, share);
-    var engine: Engine = .{
-        .arena = arena,
-        .io = io,
-        .share = share,
-        .state = state,
-        .history = history,
-        .channel = channel,
-        .rules = rules,
-        .ignored_count = 0,
-        .local_short = mem.readInt(u64, local_id[0..8], .big),
-        .now = 0,
-        .last_sequence = 0,
-        .rows = .empty,
-        .rows_index = .init(arena),
-        .local_changes = .empty,
-        .remote = remote,
-        .remote_index = .init(arena),
-        .actions = &.{},
-        .apply_order = &.{},
-        .conflict_selections = &.{},
-    };
-    defer engine.rows_index.deinit();
-    defer engine.remote_index.deinit();
-    try engine.recover();
-    try engine.load();
+    var engine: Engine = undefined;
+    try engine.init(arena, io, share, state, history, channel, local_id, remote);
+    defer engine.deinit();
+    try engine.recoverAndLoad();
     try engine.validateRemote();
-    engine.now = try unixSeconds(io);
-    try engine.scanLocal();
+    try engine.observe();
     try engine.plan();
     try engine.preflight();
     try engine.persistLocalChanges();
@@ -975,6 +1031,15 @@ fn reconcileWithoutPeer(
     );
 }
 
+fn recordTestLocal(
+    arena: Allocator,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+) !void {
+    return recordLocal(arena, testing.io, share, state, history, test_local_id);
+}
+
 fn writeTestFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
     try dir.writeFile(testing.io, .{
         .sub_path = name,
@@ -1052,6 +1117,126 @@ fn testCounter(file: FileInfo, id: u64) ?u64 {
         if (counter.id == id) return counter.value;
     }
     return null;
+}
+
+test "recordLocal persists offline edits and deletes without using the peer mirror" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history = try openTestHistory(gpa, state.dir, share.dir);
+    defer history.deinit();
+    const stale = [_]FileInfo{.{
+        .name = "peer-only",
+        .sequence = 1,
+        .permissions = 0o644,
+        .block_size = 128 * 1024,
+        .blocks = &test_empty_blocks,
+        .version = .{ .counters = &.{.{ .id = test_peer_short, .value = 1 }} },
+    }};
+    try mirror.replace(&history, 1, 1, &stale);
+
+    try writeTestFile(share.dir, "a", "old");
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const first = try history.load();
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqual(@as(i64, 1), first[0].sequence);
+    const first_counter = testCounter(first[0], test_local_short).?;
+    try expectTestAbsent(share.dir, "peer-only");
+
+    try writeTestFile(share.dir, "a", "new");
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const second = try history.load();
+    try testing.expectEqual(@as(i64, 2), second[0].sequence);
+    try testing.expect(!scan.same(first[0], second[0]));
+    const second_counter = testCounter(second[0], test_local_short).?;
+    try testing.expect(second_counter > first_counter);
+
+    try share.dir.deleteFile(testing.io, "a");
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const third = try history.load();
+    try testing.expectEqual(@as(usize, 1), third.len);
+    try testing.expectEqual(@as(i64, 3), third[0].sequence);
+    try testing.expect(third[0].deleted);
+    try testing.expectEqual(@as(i64, 0), third[0].size);
+    try testing.expectEqual(@as(usize, 0), third[0].blocks.len);
+    try testing.expect(testCounter(third[0], test_local_short).? > second_counter);
+    try expectTestAbsent(share.dir, "peer-only");
+
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    try testing.expectEqual(@as(i64, 3), (try history.load())[0].sequence);
+}
+
+test "recordLocal scan failure preserves prior rows and permits a later scan" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "gone", "old");
+    try writeTestFile(share.dir, "keep", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history = try openTestHistory(gpa, state.dir, share.dir);
+    defer history.deinit();
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+
+    try writeTestFile(share.dir, "keep", "changed");
+    try share.dir.deleteFile(testing.io, "gone");
+    try share.dir.symLink(testing.io, "../outside", "bad", .{ .is_directory = false });
+    try testing.expectError(
+        error.InvalidTarget,
+        recordTestLocal(gpa, share.dir, state.dir, &history),
+    );
+    const failed = try history.load();
+    const old_gone = findConst(failed, "gone") orelse return error.TestUnexpectedResult;
+    const old_keep = findConst(failed, "keep") orelse return error.TestUnexpectedResult;
+    try testing.expect(!old_gone.deleted);
+    try testing.expectEqual(@as(i64, 1), old_gone.sequence);
+    try testing.expectEqual(@as(i64, 2), old_keep.sequence);
+    try testing.expectEqual(@as(i64, 3), old_keep.size);
+
+    try share.dir.deleteFile(testing.io, "bad");
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const recovered = try history.load();
+    const deleted = findConst(recovered, "gone") orelse return error.TestUnexpectedResult;
+    const edited = findConst(recovered, "keep") orelse return error.TestUnexpectedResult;
+    try testing.expect(deleted.deleted);
+    try testing.expect(deleted.sequence > old_gone.sequence);
+    try testing.expectEqual(@as(i64, 7), edited.size);
+    try testing.expect(edited.sequence > old_keep.sequence);
+}
+
+test "recordLocal crash recovery commits a published rename without a new edit" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    try share.dir.createDir(testing.io, ".stfolder", .default_dir);
+    try writeTestFile(share.dir, "a", "old");
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history = try openTestHistory(gpa, state.dir, share.dir);
+    defer history.deinit();
+    const old = try observeTestRow(gpa, share.dir, "a", 1, 6);
+    try history.save(old);
+    try writeTestFile(share.dir, "a", "new");
+    const intended = try observeTestRow(gpa, share.dir, "a", 2, 7);
+    try history.prepare(intended);
+
+    try recordTestLocal(gpa, share.dir, state.dir, &history);
+    const saved = try history.load();
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqual(@as(i64, 2), saved[0].sequence);
+    try testing.expectEqual(@as(?u64, 7), testCounter(saved[0], test_local_short));
+    try testing.expect(scan.same(saved[0], intended));
+    try testing.expect((try history.pending()) == null);
 }
 
 test "absent incoming saves a rename before scanning a user revert" {
@@ -1197,6 +1382,10 @@ test "case aliases are rejected before a local edit is persisted" {
     try testing.expectError(
         error.CaseCollision,
         reconcileWithoutPeer(allocator, share.dir, state.dir, &history, &.{}),
+    );
+    try testing.expectError(
+        error.CaseCollision,
+        recordTestLocal(allocator, share.dir, state.dir, &history),
     );
     const saved = try history.load();
     try testing.expectEqual(@as(usize, 1), saved.len);

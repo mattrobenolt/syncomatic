@@ -11,13 +11,13 @@ Status: the main `syncomatic` executable still prints help. A separate pull clie
 | Primitive | Proposed home | What proves it works |
 | --- | --- | --- |
 | Path globs | Candidate `glob` library | A compiled match respects separators, `**`, classes, alternatives and escapes. Adversarial patterns stay within a fixed work budget. |
-| Recursive filesystem events | Candidate `watch` library | Linux inotify and macOS FSEvents report dirty paths or subtrees. Queue overflow, event loss and root replacement trigger an explicit rescan signal. |
+| Recursive filesystem events | In-tree Syncomatic `watch` module when reached, then upstream baskingspot library after isolated oracle, benchmark and integration. No new repository. | Linux inotify and macOS FSEvents report generic dirty-path or subtree hints. Queue loss and root changes trigger an explicit rescan signal. Isolated tests use disposable trees and stay independent of BEP. |
 
 Two earlier gaps are closed in the pinned dependencies. `stdx` 0.12.0 packages the unpadded RFC 4648 Base32 codec as `stdx.base32.rfc4648`: 32 bytes produce 52 uppercase symbols and decode rejects nonzero tail bits. Syncomatic's device ID parser uses it and owns the four check digits and display groups.
 
 `tls` `000b427` and `compress` `558c453` are git-pinned in `build.zig.zon`. `compress` needs the pin because its raw LZ4 block decoder is not in a release tag. `tls` uses its default native crypto backend and exposes `leaf_fingerprint` identity for client and server roles. This is the SHA-256 of the exact leaf DER after proof of key possession. The pull proof uses the client policy to pin its peer before exchanging BEP. Syncomatic owns the allowlist. Discovery HTTPS still needs its own server trust policy. `compress` supplies the raw LZ4 block decoder for BEP metadata.
 
-The watcher reports hints, not an exact change log. Syncomatic owns debounce, scan schedules and recovery. The glob library knows nothing about `.stignore` precedence or directory pruning.
+The watcher reports hints, not an exact change log. Syncomatic owns debounce, ignore rules, scan schedules and reconciliation. The glob library knows nothing about `.stignore` precedence or directory pruning.
 
 ### No new library yet
 
@@ -70,6 +70,7 @@ The Linux index occupied 3.2 GiB at inspection. The `code` database held about 2
    - **Limits:** The Go harness bounds each pull process (45 s stock, 15 s negative) and fake-peer I/O (10 s). Standalone `syncomatic-pull` sets socket timeout `.none` and has no session deadline.
 2. **Two-way sync in a sandbox (current, verified).** Either peer can dial. A scan on either side propagates creates, edits and deletions. Concurrent edits preserve both copies. A restart after an offline deletion does not resurrect the file. A crash between rename and database commit does not create a new local edit.
 3. **Linux and Mac working trees (next).** Both hosts pass the same directory, symlink, permission, normalization, ignore and case-collision tests. Watch loss converges through a rescan. A missing folder marker stops the folder. A third stock peer receives only the folders it shares. Proposed next exit target: folder-owned state independent of the connection, packed metadata, incremental filesystem events checked against a full-scan oracle, cooperative `edit.lock` removal and a disposable Linux/macOS multi-peer 100k-path test.
+   - **Folder state:** `--watch` folder state outlives TLS sessions. `Folder` in `src/pull/folder.zig` borrows the share and state handles, owns the locks and identity, and opens `History` for offline passes before dial and between retries while stock is unavailable. Those passes persist offline revisions and tombstones, hold `edit.lock` across scans and publication, keep generation rules consistent, never reconcile stale peer rows offline and preserve `--sync`, `--listen` and pull without adding a native filesystem watcher.
 4. **Performance/runtime, WAN and migration (later).** A representative copy of the tree converges after disconnects and restarts over the intended WAN route. Compare cold scan time, idle CPU, peak RSS, index size and reconnect traffic against stock on the same tree. A cutover and rollback rehearsal preserves offline changes and deletions. No two daemons use one identity at once.
 
 ### Sandbox modes
@@ -131,8 +132,8 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 | Liability | Consequence | Revisit or retire when |
 | --- | --- | --- |
 | `src/pull/history.zig` stores each `FileInfo` record as a separate SHA-named object file ([storage decision](STORAGE.md)). | One inode per row, and reopen reads every object in full. | Pack metadata into the index and compare inode count, RSS and restart time on the same 100k tree before and after packing. |
-| Folder state is owned by the watch client, and `edit.lock` is cooperative ([storage decision](STORAGE.md)). | No independent folder owner, and uncooperative writers are unsupported. | Folder-owned state independent of the connection, incremental events passing the full-scan oracle and concurrent-writer tests without `edit.lock`. |
-| Every idle `--watch` tick reopens `History` and does a full scan and reconcile. | Idle CPU and index reads grow with tree size and hold `edit.lock`. | No full scan or `History` reopen in a 60 s idle window on the same 100k tree. |
+| `edit.lock` is cooperative and reconciliation still needs the watch session ([storage decision](STORAGE.md)). | Uncooperative writers are unsupported and full folder decoupling is unfinished. | Concurrent-writer tests pass without `edit.lock` and reconciliation runs without a watch session. |
+| `--watch` has no native filesystem watcher, so idle ticks and offline passes run full scans. | Idle CPU and index reads grow with tree size and hold `edit.lock`. | No full scan or `History` reopen in a 60 s idle window on the same 100k tree. |
 | Block requests are serial: `Transfer` allows one in flight and `Channel.fetch` waits for the response. | Round-trip latency bounds throughput on large files or WAN links. | Measure requests in flight and transfer time on a multi-block file at fixed RTT before and after bounded concurrency. |
 | `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
 | State is disposable and the format unstable, with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |

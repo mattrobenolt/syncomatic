@@ -1,16 +1,17 @@
-//! One persistent Linux watch session over an authenticated BEP connection.
+//! One Linux watch session over an authenticated BEP connection.
 //!
-//! Cooperative writer contract: the client creates `STATE_DIR/edit.lock` only
-//! after its first `History.open`. An external writer must open that existing
-//! file and hold an exclusive advisory flock across its local edits and forced
-//! stock scan. The client holds the same lock across each generation check,
-//! offline scan, reconciliation, and incoming transfer, then releases it before
-//! serving requests. Concurrent uncooperative writers are not supported.
+//! The caller's Folder owns identity and lock files across TLS reconnects.
+//! Cooperative writers open the existing `STATE_DIR/edit.lock` and hold an
+//! exclusive advisory flock across local edits and forced stock scans. Each
+//! session holds that lease across generation checks, reconciliation, and
+//! incoming transfers, but never while waiting for transport. Concurrent
+//! uncooperative writers are not supported.
 //!
 //! One History remains open between passes so idle updates persist without a
 //! reopen per request. Two fixed pass arenas retain the previous advertised
-//! snapshot while the next snapshot is built. Receive and decode scratch are
-//! separate, including while a block fetch handles interleaved traffic.
+//! snapshot while the next snapshot is built; one borrows the Folder's offline
+//! storage because offline scans and connected sessions never overlap. Receive
+//! and decode scratch remain separate during interleaved block-fetch traffic.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -27,7 +28,7 @@ const stdio = @import("stdx").stdio;
 
 const blocks = @import("blocks.zig");
 const collect = @import("collect.zig");
-const generation = @import("generation.zig");
+const Folder = @import("folder.zig").Folder;
 const History = @import("history.zig").History;
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
@@ -63,14 +64,21 @@ const Counts = struct {
 const PassArena = struct {
     storage: []u8,
     fixed: FixedBufferAllocator,
+    ownership: Ownership,
+
+    const Ownership = enum { owned, borrowed };
 
     fn init(gpa: Allocator) !PassArena {
         const storage = try gpa.alloc(u8, pass_memory_size);
-        return .{ .storage = storage, .fixed = .init(storage) };
+        return .{ .storage = storage, .fixed = .init(storage), .ownership = .owned };
+    }
+
+    fn borrow(storage: []u8) PassArena {
+        return .{ .storage = storage, .fixed = .init(storage), .ownership = .borrowed };
     }
 
     fn deinit(self: *PassArena, gpa: Allocator) void {
-        gpa.free(self.storage);
+        if (self.ownership == .owned) gpa.free(self.storage);
         self.* = undefined;
     }
 
@@ -86,11 +94,7 @@ const PassArena = struct {
 const Session = struct {
     gpa: Allocator,
     io: Io,
-    local_id: [32]u8,
-    peer_id: [32]u8,
-    folder: []const u8,
-    share: Io.Dir,
-    state: Io.Dir,
+    owner: *Folder,
     arenas: [2]PassArena,
     arena_index: u1,
     inbox_storage: []u8,
@@ -98,7 +102,6 @@ const Session = struct {
     inbox: Inbox,
     channel: blocks.Channel,
     history: ?History,
-    lock_file: ?Io.File,
     locked: bool,
     link: watch_protocol.Link,
     local_generation: u64,
@@ -115,16 +118,11 @@ const Session = struct {
         io: Io,
         reader: *Io.Reader,
         writer: *Io.Writer,
-        local_id: [32]u8,
-        peer_id: [32]u8,
-        folder: []const u8,
-        share: Io.Dir,
-        state: Io.Dir,
+        owner: *Folder,
     ) !Session {
         var first: PassArena = try .init(gpa);
         errdefer first.deinit(gpa);
-        var second: PassArena = try .init(gpa);
-        errdefer second.deinit(gpa);
+        const second: PassArena = .borrow(owner.offline_storage);
         const inbox_storage = try gpa.alloc(u8, message_memory_size);
         errdefer gpa.free(inbox_storage);
         const decode_storage = try gpa.alloc(u8, message_memory_size);
@@ -132,19 +130,14 @@ const Session = struct {
         return .{
             .gpa = gpa,
             .io = io,
-            .local_id = local_id,
-            .peer_id = peer_id,
-            .folder = folder,
-            .share = share,
-            .state = state,
+            .owner = owner,
             .arenas = .{ first, second },
             .arena_index = 0,
             .inbox_storage = inbox_storage,
             .decode_storage = decode_storage,
             .inbox = undefined,
-            .channel = .init(reader, writer, folder),
+            .channel = .init(reader, writer, owner.folder),
             .history = null,
-            .lock_file = null,
             .locked = false,
             .link = undefined,
             .local_generation = 0,
@@ -163,7 +156,6 @@ const Session = struct {
         self.inbox.deinit();
         self.closeHistory();
         self.releaseLock();
-        if (self.lock_file) |file| file.close(self.io);
         self.gpa.free(self.decode_storage);
         self.gpa.free(self.inbox_storage);
         self.arenas[1].deinit(self.gpa);
@@ -172,36 +164,17 @@ const Session = struct {
     }
 
     fn openInitial(self: *Session) !void {
-        const initial: History = try .open(
-            self.arena(),
-            self.io,
-            self.state,
-            self.local_id,
-            self.peer_id,
-            self.folder,
-            self.share,
-        );
-        self.history = initial;
-        self.lock_file = try self.state.createFile(self.io, "edit.lock", .{
-            .read = true,
-            .truncate = false,
-            .exclusive = false,
-            .lock = .none,
-            .lock_nonblocking = false,
-            .permissions = .default_file,
-            .resolve_beneath = true,
-        });
-        try self.acquireLock();
-        self.local_generation = try generation.ensure(self.io, self.state, self.share);
+        self.history = try self.owner.openHistory(self.arena());
+        self.local_generation = try self.initialGeneration();
         self.link = try watch_protocol.handshake(
             self.io,
             self.channel.reader,
             self.channel.writer,
             self.inbox_storage,
             self.currentHistory(),
-            self.local_id,
-            self.peer_id,
-            self.folder,
+            self.owner.local_id,
+            self.owner.peer_id,
+            self.owner.folder,
             self.local_generation,
         );
         self.channel.receive_hook = .{
@@ -219,19 +192,8 @@ const Session = struct {
         self.current_is_advertised = false;
         // A failed pass reuses its arena; the other retains the live snapshot.
         self.arenas[self.arena_index].reset();
-        const renewed: History = try .open(
-            self.arena(),
-            self.io,
-            self.state,
-            self.local_id,
-            self.peer_id,
-            self.folder,
-            self.share,
-        );
-        self.history = renewed;
-        try self.acquireLockWhileServing();
-        const current = try generation.ensure(self.io, self.state, self.share);
-        if (current != self.local_generation) return error.WatchGenerationChanged;
+        self.history = try self.owner.openHistory(self.arena());
+        try self.acquirePass();
     }
 
     fn reconcilePass(self: *Session) !void {
@@ -247,18 +209,20 @@ const Session = struct {
         const files = try sync_engine.reconcile(
             self.arena(),
             self.io,
-            self.share,
-            self.state,
+            self.owner.share,
+            self.owner.state,
             self.currentHistory(),
             &self.channel,
-            self.local_id,
+            self.owner.local_id,
             remote,
         );
         _ = try collect.sweep(self.arena(), self.io, self.currentHistory());
+        // A blocked peer must not exclude cooperative local writers.
+        self.releaseLock();
         const sent = try watch_protocol.announce(
             &self.link,
             self.channel.writer,
-            self.folder,
+            self.owner.folder,
             files,
         );
         self.counts.sent = @intCast(sent);
@@ -375,7 +339,7 @@ const Session = struct {
                 const count = try watch_protocol.accept(
                     &self.link,
                     self.currentHistory(),
-                    self.folder,
+                    self.owner.folder,
                     message,
                     fixed.allocator(),
                 );
@@ -388,11 +352,22 @@ const Session = struct {
             },
             .MESSAGE_TYPE_REQUEST => {
                 const request = try session.decodeBody(bep.Request, decode, message.body);
-                try self.channel.serveWatch(decode, self.io, self.share, self.advertised, request);
+                try self.channel.serveWatch(
+                    decode,
+                    self.io,
+                    self.owner.share,
+                    self.advertised,
+                    request,
+                );
             },
             .MESSAGE_TYPE_CLUSTER_CONFIG => {
                 const config = try session.decodeBody(bep.ClusterConfig, decode, message.body);
-                try session.authorizeFolder(&config, self.local_id, self.peer_id, self.folder);
+                try session.authorizeFolder(
+                    &config,
+                    self.owner.local_id,
+                    self.owner.peer_id,
+                    self.owner.folder,
+                );
             },
             .MESSAGE_TYPE_PING => _ = try session.decodeBody(bep.Ping, decode, message.body),
             .MESSAGE_TYPE_CLOSE => return error.RemoteClosed,
@@ -402,25 +377,36 @@ const Session = struct {
         return null;
     }
 
+    fn initialGeneration(self: *Session) !u64 {
+        try self.acquireLock();
+        defer self.releaseLock();
+        return self.owner.generation();
+    }
+
     fn acquireLock(self: *Session) !void {
         assert(!self.locked);
-        const file = self.lock_file orelse return error.EditLockUnavailable;
-        try file.lock(self.io, .exclusive);
+        try self.owner.lock_file.lock(self.io, .exclusive);
         self.locked = true;
     }
 
     fn acquireLockWhileServing(self: *Session) !void {
         assert(!self.locked);
-        const file = self.lock_file orelse return error.EditLockUnavailable;
-        while (!try file.tryLock(self.io, .exclusive)) {
+        while (!try self.owner.lock_file.tryLock(self.io, .exclusive)) {
             _ = try self.serviceOne();
         }
         self.locked = true;
     }
 
+    fn acquirePass(self: *Session) !void {
+        try self.acquireLockWhileServing();
+        errdefer self.releaseLock();
+        const current = try self.owner.generation();
+        if (current != self.local_generation) return error.WatchGenerationChanged;
+    }
+
     fn releaseLock(self: *Session) void {
         if (!self.locked) return;
-        self.lock_file.?.unlock(self.io);
+        self.owner.lock_file.unlock(self.io);
         self.locked = false;
     }
 
@@ -466,22 +452,14 @@ pub fn run(
     io: Io,
     reader: *Io.Reader,
     writer: *Io.Writer,
-    local_id: [32]u8,
-    peer_id: [32]u8,
-    folder: []const u8,
-    share: Io.Dir,
-    state: Io.Dir,
+    owner: *Folder,
 ) !void {
     var watch: Session = try .init(
         gpa,
         io,
         reader,
         writer,
-        local_id,
-        peer_id,
-        folder,
-        share,
-        state,
+        owner,
     );
     watch.inbox.init(io, reader, watch.inbox_storage);
     defer watch.deinit();
@@ -490,6 +468,7 @@ pub fn run(
     while (watch.link.received_through < watch.link.peer_max) {
         _ = try watch.serviceOne();
     }
+    try watch.acquirePass();
     try watch.reconcileWithRetry();
     watch.emit(.ready);
 
@@ -509,6 +488,18 @@ fn fetchReceive(context: *anyopaque, gpa: Allocator) anyerror!wire.Message {
     while (true) {
         if (try self.receiveOne(.deliver)) |message| return message;
     }
+}
+
+test "borrowed pass storage survives reset and arena deinit" {
+    var storage: [16]u8 = undefined;
+    var arena: PassArena = .borrow(&storage);
+    const first = try arena.allocator().alloc(u8, 8);
+    first[0] = 1;
+    arena.reset();
+    const second = try arena.allocator().alloc(u8, 8);
+    second[0] = 2;
+    arena.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 2), storage[0]);
 }
 
 test "only stale responses and incomplete remote views retry" {
@@ -533,7 +524,7 @@ test "stock-sized batches extend draining until a later frame or quiet" {
 
 test {
     _ = collect;
-    _ = generation;
+    _ = Folder;
     _ = inbox;
     _ = mirror;
     _ = watch_protocol;
