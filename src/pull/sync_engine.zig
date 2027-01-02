@@ -43,6 +43,18 @@ const max_conflict_timestamp = 253402300799;
 const pause_attempts = 600;
 const pause_interval_ms = 50;
 
+pub const Baseline = struct {
+    sequence: i64,
+    local_bytes: u64,
+    remote_bytes: u64,
+};
+
+pub const Overwrite = struct {
+    file: FileInfo,
+    previous_remote_size: u64,
+    baseline: Baseline,
+};
+
 const Publication = enum { create, replace };
 const Sentinel = enum { absent, present };
 const Reload = enum { skip, perform };
@@ -67,6 +79,7 @@ const Engine = struct {
     channel: ?*blocks.Channel,
     rules: ignore.Rules,
     ignored_count: u32,
+    had_invalid: bool,
     local_short: u64,
     now: u64,
     last_sequence: i64,
@@ -101,6 +114,7 @@ const Engine = struct {
             .channel = channel,
             .rules = rules,
             .ignored_count = 0,
+            .had_invalid = false,
             .local_short = mem.readInt(u64, local_id[0..8], .big),
             .now = 0,
             .last_sequence = 0,
@@ -193,6 +207,7 @@ const Engine = struct {
         self.rows.items.len = 0;
         for (saved, 0..) |file, saved_position| {
             try validateSaved(file);
+            if (file.invalid) self.had_invalid = true;
             const saved_entry = try saved_index.getOrPut(file.name);
             if (saved_entry.found_existing) return error.DuplicateLocalName;
             saved_entry.value_ptr.* = saved_position;
@@ -864,6 +879,36 @@ pub fn reconcileObserved(
     remote: []FileInfo,
     observed: ?[]const FileInfo,
 ) ![]FileInfo {
+    var baseline: ?Baseline = null;
+    return reconcileObservedTracked(
+        arena,
+        io,
+        share,
+        state,
+        history,
+        channel,
+        local_id,
+        remote,
+        observed,
+        &baseline,
+    );
+}
+
+/// Reconcile and certify a later one-file overwrite only for a keep-only,
+/// unignored, fully validated result. The certificate owns no borrowed storage.
+pub fn reconcileObservedTracked(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    channel: *blocks.Channel,
+    local_id: [32]u8,
+    remote: []FileInfo,
+    observed: ?[]const FileInfo,
+    out: *?Baseline,
+) ![]FileInfo {
+    out.* = null;
     if (observed != null) {
         if (try history.pending() != null) return error.PendingIntent;
     }
@@ -877,7 +922,10 @@ pub fn reconcileObserved(
     const apply_mode = try engine.preflightPlan();
     try engine.persistLocalChanges();
     if (apply_mode == .perform) try engine.apply();
-    return engine.finish();
+    const baseline = certifiedBaseline(&engine, apply_mode == .skip);
+    const rows = try engine.finish();
+    out.* = baseline;
+    return rows;
 }
 
 /// Persist one scoped local observation when every remote action stays `keep`.
@@ -898,6 +946,36 @@ pub fn reconcileScoped(
     remote: []FileInfo,
     prefixes: []const []const u8,
 ) ![]FileInfo {
+    var baseline: ?Baseline = null;
+    return reconcileScopedTracked(
+        arena,
+        io,
+        share,
+        state,
+        history,
+        channel,
+        local_id,
+        remote,
+        prefixes,
+        &baseline,
+    );
+}
+
+/// Persist a scoped keep-only pass and return a certificate when its complete
+/// saved and remote views satisfy the one-file overwrite preconditions.
+pub fn reconcileScopedTracked(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    channel: *blocks.Channel,
+    local_id: [32]u8,
+    remote: []FileInfo,
+    prefixes: []const []const u8,
+    out: *?Baseline,
+) ![]FileInfo {
+    out.* = null;
     if (try history.pending() != null) return error.FullScanRequired;
     try requireNoRecovery(io, state);
     var engine: Engine = undefined;
@@ -919,10 +997,130 @@ pub fn reconcileScoped(
     try engine.requireScopedKeep();
     try engine.preflightScoped();
     try engine.persistLocalChanges();
-    return engine.finish();
+    const baseline = certifiedBaseline(&engine, true);
+    const rows = try engine.finish();
+    out.* = baseline;
+    return rows;
 }
 
-fn requireNoRecovery(io: Io, state: Io.Dir) !void {
+/// Prepare one changed regular file without loading or scanning the whole tree.
+///
+/// A null result requests the ordinary scoped path. Pending recovery retains its
+/// usual `error.FullScanRequired` behavior; corruption and I/O errors propagate.
+/// The session's checked baseline and backing stamp prove that no other pending
+/// intent exists; a slot-2 point read rejects one for this name without a scan.
+/// The returned row and its nested storage belong to `arena`; no state is written.
+pub fn prepareOverwrite(
+    arena: Allocator,
+    io: Io,
+    share: Io.Dir,
+    state: Io.Dir,
+    history: *history_mod.History,
+    local_id: [32]u8,
+    baseline: Baseline,
+    name: []const u8,
+) !?Overwrite {
+    try scan.validateName(name);
+    if (try history.lookup(2, name) != null) return error.FullScanRequired;
+    try requireNoRecovery(io, state);
+    var engine: Engine = undefined;
+    try engine.init(arena, io, share, state, history, null, local_id, &.{});
+    defer engine.deinit();
+    if (engine.rules.patterns.len != 0) return null;
+
+    const local = (try history.lookup(0, name)) orelse return null;
+    if (!activeRegular(local)) return null;
+    try validateSaved(local);
+    const remote_input = (try history.lookup(1, name)) orelse return null;
+    if (!activeRegular(remote_input)) return null;
+    const remote = canonicalRemote(remote_input);
+    try scan.validate(remote);
+    try vectors.validate(remote.version.?);
+    if (local.sequence > baseline.sequence or
+        baseline.local_bytes > max_tree_bytes or
+        baseline.remote_bytes > max_tree_bytes) return null;
+
+    const previous_local_size: u64 = @intCast(local.size);
+    const previous_remote_size: u64 = @intCast(remote.size);
+    if (baseline.local_bytes < previous_local_size or
+        baseline.remote_bytes < previous_remote_size) return null;
+    const before = vectors.decide(local, remote) catch return null;
+    if (before != .keep) return null;
+
+    const maybe_observed = scan.observeScopedFile(arena, io, share, name) catch |err| switch (err) {
+        error.FullScanRequired => return null,
+        else => return err,
+    };
+    const observed = maybe_observed orelse return null;
+    if (observed.deleted or observed.invalid or observed.type != .FILE_INFO_TYPE_FILE) return null;
+
+    engine.last_sequence = baseline.sequence;
+    engine.now = try unixSeconds(io);
+    const file = (try engine.localChange(local, observed)) orelse return null;
+    try validateSaved(file);
+    const after = vectors.decide(file, remote) catch return null;
+    if (after != .keep) return null;
+
+    const new_size: u64 = @intCast(file.size);
+    const other_local_bytes = baseline.local_bytes - previous_local_size;
+    if (new_size > max_tree_bytes - other_local_bytes) return error.TreeTooLarge;
+    return .{
+        .file = file,
+        .previous_remote_size = previous_remote_size,
+        .baseline = .{
+            .sequence = file.sequence,
+            .local_bytes = other_local_bytes + new_size,
+            .remote_bytes = baseline.remote_bytes,
+        },
+    };
+}
+
+/// Certify the echoed remote row after its durable one-row update. The caller
+/// checks recovery, generation, and backing state around this point-read check.
+pub fn confirmEcho(
+    history: *history_mod.History,
+    name: []const u8,
+    previous_remote_size: u64,
+    baseline: Baseline,
+) !?Baseline {
+    try scan.validateName(name);
+    const local = (try history.lookup(0, name)) orelse return null;
+    if (!activeRegular(local)) return null;
+    try validateSaved(local);
+    const remote_input = (try history.lookup(1, name)) orelse return null;
+    if (!activeRegular(remote_input)) return null;
+    const remote = canonicalRemote(remote_input);
+    try scan.validate(remote);
+    try vectors.validate(remote.version.?);
+    if (local.sequence != baseline.sequence or
+        vectors.compare(local.version.?, remote.version.?) != .equal) return null;
+    const action = vectors.decide(local, remote) catch return null;
+    if (action != .keep) return null;
+
+    const local_size: u64 = @intCast(local.size);
+    const remote_size: u64 = @intCast(remote.size);
+    if (baseline.local_bytes > max_tree_bytes or
+        baseline.local_bytes < local_size or
+        baseline.remote_bytes > max_tree_bytes or
+        baseline.remote_bytes < previous_remote_size) return null;
+    const other_remote_bytes = baseline.remote_bytes - previous_remote_size;
+    if (remote_size > max_tree_bytes - other_remote_bytes) return null;
+    return .{
+        .sequence = baseline.sequence,
+        .local_bytes = baseline.local_bytes,
+        .remote_bytes = other_remote_bytes + remote_size,
+    };
+}
+
+fn activeRegular(file: FileInfo) bool {
+    return !file.deleted and
+        !file.invalid and
+        file.type == .FILE_INFO_TYPE_FILE and
+        file.version != null;
+}
+
+/// Require no pending recovery evidence before reconciliation or echo acceptance.
+pub fn requireNoRecovery(io: Io, state: Io.Dir) !void {
     if (try sentinelStatus(io, state, "incoming") != .absent) return error.FullScanRequired;
     if (try sentinelStatus(io, state, "removed") != .absent) return error.FullScanRequired;
 }
@@ -1033,7 +1231,21 @@ fn upsertSimulation(
     try index.put(final.name, row_position);
 }
 
-fn validateLiveBudget(rows: []const FileInfo) !void {
+fn certifiedBaseline(engine: *const Engine, all_keep: bool) ?Baseline {
+    if (!all_keep or
+        engine.rules.patterns.len != 0 or
+        engine.ignored_count != 0 or
+        engine.had_invalid) return null;
+    const local_bytes = liveRegularBytes(engine.rows.items) catch return null;
+    const remote_bytes = liveRegularBytes(engine.remote) catch return null;
+    return .{
+        .sequence = engine.last_sequence,
+        .local_bytes = local_bytes,
+        .remote_bytes = remote_bytes,
+    };
+}
+
+fn liveRegularBytes(rows: []const FileInfo) !u64 {
     var live_bytes: u64 = 0;
     for (rows) |file| {
         if (file.deleted or file.type != .FILE_INFO_TYPE_FILE) continue;
@@ -1041,6 +1253,11 @@ fn validateLiveBudget(rows: []const FileInfo) !void {
         if (size > max_tree_bytes - live_bytes) return error.TreeTooLarge;
         live_bytes += size;
     }
+    return live_bytes;
+}
+
+fn validateLiveBudget(rows: []const FileInfo) !void {
+    _ = try liveRegularBytes(rows);
 }
 
 fn findConst(rows: []const FileInfo, name: []const u8) ?FileInfo {
@@ -1205,6 +1422,7 @@ fn testEngine(arena: Allocator, remote: []FileInfo) Engine {
         .channel = null,
         .rules = .empty,
         .ignored_count = 0,
+        .had_invalid = false,
         .local_short = test_local_short,
         .now = 0,
         .last_sequence = 0,
@@ -2925,4 +3143,229 @@ test "reconcile preserves borrowed remote rows during canonicalization" {
     try testing.expectEqualStrings("dir", rows[0].name);
     try testing.expectEqual(@as(u32, 0o755), rows[0].permissions);
     try testing.expectEqual(@as(usize, 1), (try history.load()).len);
+}
+
+test "overwrite certificates track one changed row through its echo" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try seedObservedTree(allocator, share.dir, state.dir);
+    defer history.deinit();
+    const local = (try history.load())[0];
+    try mirror.replace(&history, 1, 1, &.{local});
+    var reader: Io.Reader = .fixed("");
+    var sent: Io.Writer.Allocating = .init(testing.allocator);
+    defer sent.deinit();
+    var channel: blocks.Channel = .init(&reader, &sent.writer, "interop");
+
+    var certified: ?Baseline = null;
+    const observed = try scan.snapshot(allocator, testing.io, share.dir);
+    _ = try reconcileObservedTracked(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        &channel,
+        test_local_id,
+        try allocator.dupe(FileInfo, &.{local}),
+        observed,
+        &certified,
+    );
+    const initial = certified.?;
+    try testing.expectEqual(Baseline{
+        .sequence = 1,
+        .local_bytes = 4,
+        .remote_bytes = 4,
+    }, initial);
+
+    try writeTestFile(state.dir, "incoming", "staged");
+    try testing.expectError(error.FullScanRequired, prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        initial,
+        "local",
+    ));
+    try publication.clear(testing.io, state.dir, "incoming");
+    try testing.expect((try prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        initial,
+        "missing",
+    )) == null);
+
+    try writeTestFile(share.dir, "local", "changed");
+    var too_large = initial;
+    too_large.local_bytes = max_tree_bytes;
+    try testing.expectError(error.TreeTooLarge, prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        too_large,
+        "local",
+    ));
+    const prepared = (try prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        initial,
+        "local",
+    )).?;
+    try testing.expectEqual(@as(i64, 2), prepared.file.sequence);
+    try testing.expectEqual(@as(u64, 4), prepared.previous_remote_size);
+    try testing.expectEqual(Baseline{
+        .sequence = 2,
+        .local_bytes = 7,
+        .remote_bytes = 4,
+    }, prepared.baseline);
+    try testing.expectEqual(@as(i64, 1), (try history.lookup(0, "local")).?.sequence);
+
+    try history.save(prepared.file);
+    var echo = prepared.file;
+    echo.sequence = 2;
+    try mirror.update(&history, 1, 1, 2, &.{echo});
+    var excessive_echo = prepared.baseline;
+    excessive_echo.remote_bytes = max_tree_bytes;
+    try testing.expect((try confirmEcho(
+        &history,
+        "local",
+        prepared.previous_remote_size,
+        excessive_echo,
+    )) == null);
+    const confirmed = (try confirmEcho(
+        &history,
+        "local",
+        prepared.previous_remote_size,
+        prepared.baseline,
+    )).?;
+    try testing.expectEqual(Baseline{
+        .sequence = 2,
+        .local_bytes = 7,
+        .remote_bytes = 7,
+    }, confirmed);
+
+    var scoped_certificate: ?Baseline = null;
+    _ = try reconcileScopedTracked(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        &channel,
+        test_local_id,
+        try allocator.dupe(FileInfo, &.{echo}),
+        &.{},
+        &scoped_certificate,
+    );
+    try testing.expectEqual(confirmed, scoped_certificate.?);
+}
+
+test "overwrite preparation falls back for missing and unsettled rows" {
+    var share = testing.tmpDir(.{ .access_sub_paths = true, .iterate = true });
+    defer share.cleanup();
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var history = try seedObservedTree(allocator, share.dir, state.dir);
+    defer history.deinit();
+    const local = (try history.load())[0];
+    const baseline: Baseline = .{
+        .sequence = 1,
+        .local_bytes = 4,
+        .remote_bytes = 4,
+    };
+    try testing.expect((try prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        baseline,
+        "local",
+    )) == null);
+
+    var remote = local;
+    remote.permissions = if (local.permissions == 0o600) 0o644 else 0o600;
+    try mirror.replace(&history, 1, 1, &.{remote});
+    try testing.expect((try prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        baseline,
+        "local",
+    )) == null);
+
+    const invalid_counters = try allocator.alloc(Counter, 2);
+    invalid_counters[0] = .{ .id = 2, .value = 1 };
+    invalid_counters[1] = .{ .id = 1, .value = 1 };
+    remote.permissions = local.permissions;
+    remote.version = .{ .counters = invalid_counters };
+    try mirror.replace(&history, 2, 1, &.{remote});
+    try testing.expectError(error.InvalidVector, prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        baseline,
+        "local",
+    ));
+
+    var invalid = local;
+    invalid.sequence = 2;
+    invalid.block_size = 0;
+    try history.save(invalid);
+    try testing.expectError(error.InvalidBlockMap, prepareOverwrite(
+        allocator,
+        testing.io,
+        share.dir,
+        state.dir,
+        &history,
+        test_local_id,
+        baseline,
+        "local",
+    ));
+}
+
+test "saved invalid rows block certification after ignore removal" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var engine = testEngine(allocator, &.{});
+    defer engine.deinit();
+    const saved = try allocator.dupe(FileInfo, &.{.{
+        .name = "reactivated",
+        .deleted = true,
+        .invalid = true,
+        .sequence = 1,
+        .version = test_version,
+    }});
+    try engine.load(saved, .normal);
+    try testing.expect(engine.had_invalid);
+    try testing.expect(certifiedBaseline(&engine, true) == null);
 }

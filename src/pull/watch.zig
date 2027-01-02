@@ -20,6 +20,12 @@
 //! rows share its Workspace. The independent advertised snapshot survives work
 //! resets and failed passes. Receive and decode scratch remain separate during
 //! interleaved block-fetch traffic.
+//!
+//! A keep-only, unignored reconcile can certify one existing regular-file
+//! overwrite. The shortcut still hashes and saves under edit.lock, announces
+//! before replacing the independent snapshot, and accepts only the matching
+//! durable echo. Ambiguity, 32 updates, or 1 MiB of pack growth returns to the
+//! ordinary reconciler and its sweep.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -50,6 +56,7 @@ const FileInfo = metadata.FileInfo;
 const mirror = @import("mirror.zig");
 const monitor_mod = @import("monitor.zig");
 const Plan = monitor_mod.Plan;
+const pack_mod = @import("pack.zig");
 const scan = @import("scan.zig");
 const session = @import("session.zig");
 const sync_engine = @import("sync_engine.zig");
@@ -68,6 +75,10 @@ const pass_retry_wait_ms: u32 = 250;
 const pass_retry_timeout_ms: u32 = 30_000;
 const stock_batch_files: u32 = 1000;
 const stock_batch_blocks: u32 = 5000;
+const fast_overwrite_max: u8 = 32;
+const fast_pack_growth_bytes: u64 = 1024 * 1024;
+// Leave room for two largest records, including their 44-byte headers.
+const fast_pack_headroom_bytes: u64 = 2 * (pack_mod.max_payload_size + pack_mod.header_size);
 
 const PassKind = enum { ready, tick };
 const ResponseMode = enum {
@@ -113,6 +124,47 @@ const Session = struct {
     dirty: bool,
     last_message: Timestamp,
     last_ping: Timestamp,
+    fast: FastState,
+
+    const FastState = struct {
+        baseline: ?sync_engine.Baseline = null,
+        pack_end: u64 = 0,
+        previous_name: [1024]u8 = undefined,
+        previous_name_len: u16 = 0,
+        previous_remote_size: u64 = 0,
+        echo_received: bool = false,
+        fast_count: u8 = 0,
+
+        fn clear(self: *FastState) void {
+            self.* = .{};
+        }
+
+        fn issue(self: *FastState, baseline: sync_engine.Baseline, pack_end: u64) void {
+            self.* = .{ .baseline = baseline, .pack_end = pack_end };
+        }
+
+        fn previousName(self: *const FastState) ?[]const u8 {
+            if (self.previous_name_len == 0) return null;
+            return self.previous_name[0..self.previous_name_len];
+        }
+
+        fn rememberOverwrite(self: *FastState, name: []const u8, remote_size: u64) void {
+            assert(self.previous_name_len == 0);
+            assert(name.len > 0);
+            assert(name.len <= self.previous_name.len);
+            @memcpy(self.previous_name[0..name.len], name);
+            self.previous_name_len = @intCast(name.len);
+            self.previous_remote_size = remote_size;
+            self.echo_received = false;
+        }
+
+        fn completeEcho(self: *FastState, baseline: sync_engine.Baseline) void {
+            self.baseline = baseline;
+            self.previous_name_len = 0;
+            self.previous_remote_size = 0;
+            self.echo_received = false;
+        }
+    };
 
     fn init(
         gpa: Allocator,
@@ -144,6 +196,7 @@ const Session = struct {
             .dirty = false,
             .last_message = .zero,
             .last_ping = .zero,
+            .fast = .{},
         };
     }
 
@@ -199,8 +252,12 @@ const Session = struct {
 
     fn reconcilePass(self: *Session, input: ReconcileInput) !void {
         // Interleaved incoming rows must never be compared with a pre-pass stamp.
+        self.fast.clear();
         self.stamp = null;
-        errdefer self.stamp = null;
+        errdefer {
+            self.stamp = null;
+            self.fast.clear();
+        }
         defer self.releaseLock();
         self.dirty = false;
         const remote = try watch_protocol.effective(self.currentHistory());
@@ -210,7 +267,8 @@ const Session = struct {
             self.counts.requested += self.channel.stats.requested - requested_before;
             self.counts.reused += self.channel.stats.reused - reused_before;
         }
-        const files = try self.reconcileInput(input, remote);
+        var baseline: ?sync_engine.Baseline = null;
+        const files = try self.reconcileInput(input, remote, &baseline);
         _ = try collect.sweep(self.owner.work.allocator(), self.io, self.currentHistory());
         self.stamp = try .capture(self.io, self.owner.state, self.currentHistory());
         // A blocked peer must not exclude cooperative local writers.
@@ -227,12 +285,24 @@ const Session = struct {
         var retired = self.advertised;
         self.advertised = candidate;
         retired.deinit(self.gpa);
+        if (baseline) |value| {
+            if (!self.dirty and !self.link.full_send) {
+                if (self.link.sent_through == value.sequence) {
+                    self.fast.issue(value, self.currentHistory().pack.end);
+                }
+            }
+        }
         self.resetWork();
     }
 
-    fn reconcileInput(self: *Session, input: ReconcileInput, remote: []FileInfo) ![]FileInfo {
+    fn reconcileInput(
+        self: *Session,
+        input: ReconcileInput,
+        remote: []FileInfo,
+        baseline: *?sync_engine.Baseline,
+    ) ![]FileInfo {
         switch (input) {
-            .full => |observed| return sync_engine.reconcileObserved(
+            .full => |observed| return sync_engine.reconcileObservedTracked(
                 self.owner.work.allocator(),
                 self.io,
                 self.owner.share,
@@ -242,9 +312,10 @@ const Session = struct {
                 self.owner.local_id,
                 remote,
                 observed,
+                baseline,
             ),
             .scoped => |prefixes| {
-                const files = try sync_engine.reconcileScoped(
+                const files = try sync_engine.reconcileScopedTracked(
                     self.owner.work.allocator(),
                     self.io,
                     self.owner.share,
@@ -254,6 +325,7 @@ const Session = struct {
                     self.owner.local_id,
                     remote,
                     prefixes,
+                    baseline,
                 );
                 if (self.owner.monitor) |*monitor| monitor.refreshed();
                 return files;
@@ -297,7 +369,10 @@ const Session = struct {
 
     fn tickAt(self: *Session, now: Timestamp) !void {
         assert(self.history != null);
-        errdefer self.stamp = null;
+        errdefer {
+            self.stamp = null;
+            self.fast.clear();
+        }
         try self.acquirePass();
         errdefer self.releaseLock();
         self.resetWork();
@@ -365,7 +440,10 @@ const Session = struct {
         now: Timestamp,
     ) !void {
         // Prefixes stay in work until the scoped reconcile has consumed them.
-        errdefer self.stamp = null;
+        errdefer {
+            self.stamp = null;
+            self.fast.clear();
+        }
         if (self.stamp) |*stamp| {
             stamp.check(self.io, self.owner.state, self.currentHistory()) catch |err| {
                 self.closeHistory();
@@ -375,6 +453,8 @@ const Session = struct {
             self.closeHistory();
             self.history = try self.owner.openHistory(self.owner.work.allocator());
         }
+        if (try self.fastEchoPass(prefixes)) return;
+        if (try self.fastOverwritePass(prefixes)) return;
         self.reconcilePass(.{ .scoped = prefixes }) catch |err| switch (err) {
             error.FullScanRequired => {
                 try self.renewHistory();
@@ -383,6 +463,99 @@ const Session = struct {
             },
             else => return err,
         };
+    }
+
+    fn fastLinkReady(self: *const Session) bool {
+        if (self.link.full_send) return false;
+        if (self.link.full_receive) return false;
+        if (self.link.full_snapshot) return false;
+        return !self.full_batch_pending;
+    }
+
+    fn fastEligible(self: *const Session) bool {
+        const baseline = self.fast.baseline orelse return false;
+        if (self.stamp == null) return false;
+        if (!self.fastLinkReady()) return false;
+        if (self.link.sent_through != baseline.sequence) return false;
+        if (self.fast.fast_count >= fast_overwrite_max) return false;
+        const history = if (self.history) |*open| open else return false;
+        if (history.pack.end < self.fast.pack_end) return false;
+        if (history.pack.end - self.fast.pack_end >= fast_pack_growth_bytes) return false;
+        if (history.pack.end > pack_mod.max_bytes - fast_pack_headroom_bytes) return false;
+        return history.pack.count() < pack_mod.max_records - 1;
+    }
+
+    fn fastOverwritePass(self: *Session, prefixes: []const []const u8) !bool {
+        if (self.dirty) return false;
+        if (prefixes.len != 1) return false;
+        if (self.fast.previousName() != null) return false;
+        if (!self.fastEligible()) return false;
+        assert(self.locked);
+        const prepared = sync_engine.prepareOverwrite(
+            self.owner.work.allocator(),
+            self.io,
+            self.owner.share,
+            self.owner.state,
+            self.currentHistory(),
+            self.owner.local_id,
+            self.fast.baseline.?,
+            prefixes[0],
+        ) catch |err| switch (err) {
+            error.FullScanRequired => return false,
+            else => return err,
+        } orelse return false;
+        if (!mem.eql(u8, prepared.file.name, prefixes[0])) return error.InvalidName;
+        if (prepared.file.sequence != prepared.baseline.sequence) return error.InvalidSequence;
+        if (!try self.advertised.canReplace(prepared.file)) return false;
+
+        try self.currentHistory().save(prepared.file);
+        self.stamp = try .capture(self.io, self.owner.state, self.currentHistory());
+        // A blocked peer must not exclude cooperative local writers.
+        self.releaseLock();
+        const rows: [1]FileInfo = .{prepared.file};
+        const sent = try watch_protocol.announce(
+            &self.link,
+            self.channel.writer,
+            self.owner.folder,
+            &rows,
+        );
+        if (sent != 1) return error.InvalidSequence;
+        if (self.link.full_send) return error.InvalidSequence;
+        if (self.link.sent_through != prepared.baseline.sequence) return error.InvalidSequence;
+        self.advertised.replace(prepared.file);
+        self.counts.sent = @intCast(sent);
+        self.fast.baseline = prepared.baseline;
+        self.fast.rememberOverwrite(prepared.file.name, prepared.previous_remote_size);
+        assert(self.fast.fast_count < fast_overwrite_max);
+        self.fast.fast_count += 1;
+        self.resetWork();
+        if (self.owner.monitor) |*monitor| monitor.refreshed();
+        return true;
+    }
+
+    fn fastEchoPass(self: *Session, prefixes: []const []const u8) !bool {
+        if (prefixes.len != 0) return false;
+        if (!self.dirty) return false;
+        if (!self.fast.echo_received) return false;
+        if (!self.fastEligible()) return false;
+        assert(self.locked);
+        const name = self.fast.previousName() orelse return false;
+        sync_engine.requireNoRecovery(self.io, self.owner.state) catch |err| switch (err) {
+            error.FullScanRequired => return false,
+            else => return err,
+        };
+        const baseline = (try sync_engine.confirmEcho(
+            self.currentHistory(),
+            name,
+            self.fast.previous_remote_size,
+            self.fast.baseline.?,
+        )) orelse return false;
+        self.fast.completeEcho(baseline);
+        self.dirty = false;
+        self.releaseLock();
+        self.resetWork();
+        if (self.owner.monitor) |*monitor| monitor.refreshed();
+        return true;
     }
 
     fn waitForRetry(self: *Session, retry_deadline: Timestamp) !void {
@@ -460,8 +633,27 @@ const Session = struct {
         self.last_ping = now;
     }
 
+    fn fastEchoCandidate(
+        self: *const Session,
+        kind: bep.messages.MessageType,
+        files: []const FileInfo,
+    ) bool {
+        if (kind != .MESSAGE_TYPE_INDEX_UPDATE) return false;
+        if (files.len != 1) return false;
+        if (self.dirty) return false;
+        if (self.fast.echo_received) return false;
+        if (self.fast.baseline == null) return false;
+        if (self.stamp == null) return false;
+        if (!self.fastLinkReady()) return false;
+        const name = self.fast.previousName() orelse return false;
+        return mem.eql(u8, files[0].name, name);
+    }
+
     fn handleMessage(self: *Session, message: wire.Message, mode: ResponseMode) !?wire.Message {
-        errdefer self.stamp = null;
+        errdefer {
+            self.stamp = null;
+            self.fast.clear();
+        }
         var fixed: FixedBufferAllocator = .init(self.decode_storage);
         const decode = fixed.allocator();
         switch (message.kind) {
@@ -470,6 +662,8 @@ const Session = struct {
                     try stamp.check(self.io, self.owner.state, self.currentHistory());
                 }
                 const view = try sync_session.decodeIndex(message, decode);
+                const preserve_echo = self.fastEchoCandidate(message.kind, view.files);
+                if (!preserve_echo) self.fast.clear();
                 self.full_batch_pending = batchMayContinue(view.files);
                 fixed.reset();
                 const mark = self.owner.work.fixed.end_index;
@@ -493,6 +687,10 @@ const Session = struct {
                         self.owner.state,
                         self.currentHistory(),
                     );
+                }
+                if (preserve_echo) {
+                    assert(count == 1);
+                    self.fast.echo_received = true;
                 }
                 self.counts.received = math.add(
                     u64,
@@ -571,6 +769,7 @@ const Session = struct {
     }
 
     fn closeHistory(self: *Session) void {
+        self.fast.clear();
         self.stamp = null;
         if (self.history) |*history| {
             history.dropScratch();
@@ -832,6 +1031,7 @@ const TestWatch = struct {
             .dirty = false,
             .last_message = .zero,
             .last_ping = .zero,
+            .fast = .{},
         };
         self.session.inbox.init(testing.io, &self.reader, self.inbox_storage);
     }
@@ -878,6 +1078,74 @@ const TestWatch = struct {
         try testing.expectEqual(storage_live, self.owner.storage.live);
     }
 
+    /// Install matching durable peer rows and reconcile them into a baseline.
+    fn seedRemoteBaseline(self: *TestWatch) !void {
+        const active = &self.session;
+        try active.acquirePass();
+        errdefer active.releaseLock();
+        active.resetWork();
+        const local = try active.currentHistory().load();
+        const remote = try active.owner.work.allocator().alloc(FileInfo, local.len);
+        for (local, remote, 0..) |row, *copy, index| {
+            copy.* = row;
+            copy.sequence = @intCast(index + 1);
+        }
+        const last: i64 = @intCast(remote.len);
+        try mirror.replace(active.currentHistory(), 1, last, remote);
+        active.link.received_through = last;
+        active.link.peer_max = last;
+        try active.reconcilePass(.{ .full = null });
+        active.counts = .{};
+        try testing.expect(active.fast.baseline != null);
+        try expectBackingCurrent(active);
+    }
+
+    /// Accept the durable peer echo of one current local row.
+    fn acceptLocalEcho(self: *TestWatch, name: []const u8) !void {
+        const active = &self.session;
+        const cursor = mirror.cursor(active.currentHistory()) orelse {
+            return error.TestUnexpectedResult;
+        };
+        const previous: i64 = @intCast(cursor.sequence);
+        var echo = (try active.currentHistory().lookup(0, name)) orelse {
+            return error.TestUnexpectedResult;
+        };
+        echo.sequence = previous + 1;
+        var messages: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer messages.deinit();
+        const message = try encodeWatchUpdate(
+            messages.allocator(),
+            previous,
+            echo.sequence,
+            &.{echo},
+        );
+        _ = try active.handleMessage(message, .reject);
+    }
+
+    /// Reopen the durable store and verify both selected rows survive.
+    fn expectDurableReopen(
+        self: *TestWatch,
+        name: []const u8,
+        local_sequence: i64,
+        remote_sequence: i64,
+    ) !void {
+        const active = &self.session;
+        try active.renewHistory();
+        defer active.releaseLock();
+        const local = (try active.currentHistory().lookup(0, name)) orelse {
+            return error.TestUnexpectedResult;
+        };
+        const remote = (try active.currentHistory().lookup(1, name)) orelse {
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqualStrings(name, local.name);
+        try testing.expectEqualStrings(name, remote.name);
+        try testing.expectEqual(local_sequence, local.sequence);
+        try testing.expectEqual(remote_sequence, remote.sequence);
+        try scan.validate(local);
+        try scan.validate(remote);
+    }
+
     /// Assert one quiet tick leaves the advertised state and lock untouched.
     fn expectQuietTick(self: *TestWatch, now: Timestamp) !void {
         const active = &self.session;
@@ -901,6 +1169,300 @@ const TestWatch = struct {
         try testing.expect(after_scan.?.compare(.eq, last_scan.?));
     }
 };
+
+test "fast overwrite and matching echo skip scoped reconciliation" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    var old_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old = try findAdvertisedRow(&active.advertised, "file.txt", &old_blocks);
+    const old_hash: [32]u8 = old.blocks[0].hash[0..32].*;
+    const writer_before = harness.writer.written().len;
+
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(2)));
+    try testing.expectEqual(@as(u8, 1), active.fast.fast_count);
+    try testing.expectEqual(old.sequence + 1, active.fast.baseline.?.sequence);
+    try testing.expectEqualStrings("file.txt", active.fast.previousName().?);
+    try testing.expect(!active.fast.echo_received);
+    try testing.expect(!active.dirty);
+    try testing.expect(!active.locked);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try testing.expectEqual(@as(u64, 1), active.counts.sent);
+    try testing.expect(harness.writer.written().len > writer_before);
+    var new_blocks: [64]bep.messages.BlockInfo = undefined;
+    const current = try findAdvertisedRow(&active.advertised, "file.txt", &new_blocks);
+    const new_hash: [32]u8 = current.blocks[0].hash[0..32].*;
+    try testing.expectEqual(old.sequence + 1, current.sequence);
+    try testing.expectEqual(@as(i64, 9), current.size);
+    try testing.expect(!mem.eql(u8, &old_hash, &new_hash));
+
+    // The replacement owns its name and hashes after every work byte is reused.
+    @memset(active.owner.work.fixed.buffer, 0xa5);
+    var independent_blocks: [64]bep.messages.BlockInfo = undefined;
+    const independent = try findAdvertisedRow(
+        &active.advertised,
+        "file.txt",
+        &independent_blocks,
+    );
+    try testing.expectEqualStrings("file.txt", independent.name);
+    try testing.expectEqualSlices(u8, &new_hash, independent.blocks[0].hash);
+    const before_echo = active.fast.baseline.?;
+    const previous_remote_size = active.fast.previous_remote_size;
+    active.counts = .{};
+    try harness.acceptLocalEcho("file.txt");
+    try testing.expect(active.dirty);
+    try testing.expect(active.fast.echo_received);
+    const pack_end = active.currentHistory().pack.end;
+    const writer_echo = harness.writer.written().len;
+
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(4)));
+    try testing.expect(!active.dirty);
+    try testing.expect(!active.fast.echo_received);
+    try testing.expect(active.fast.previousName() == null);
+    try testing.expectEqual(@as(u8, 1), active.fast.fast_count);
+    try testing.expectEqual(before_echo.sequence, active.fast.baseline.?.sequence);
+    try testing.expectEqual(
+        before_echo.remote_bytes - previous_remote_size + @as(u64, 9),
+        active.fast.baseline.?.remote_bytes,
+    );
+    try testing.expectEqual(pack_end, active.currentHistory().pack.end);
+    try testing.expectEqual(writer_echo, harness.writer.written().len);
+    try testing.expectEqual(@as(u64, 1), active.counts.received);
+    try testing.expectEqual(@as(u64, 0), active.counts.sent);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try expectBackingCurrent(active);
+}
+
+test "one hinted create rejects the overwrite shortcut and uses scoped reconcile" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    const writer_before = harness.writer.written().len;
+
+    try writeTestFile(harness.share.dir, "new.txt", "new contents");
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(2)));
+    try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+    try testing.expect(active.fast.previousName() == null);
+    try testing.expect(active.fast.baseline != null);
+    try testing.expectEqual(@as(u64, 1), active.counts.sent);
+    try testing.expect(harness.writer.written().len > writer_before);
+    try testing.expectEqual(@as(usize, 2), active.advertised.count());
+    var blocks_storage: [64]bep.messages.BlockInfo = undefined;
+    const created = try findAdvertisedRow(&active.advertised, "new.txt", &blocks_storage);
+    try testing.expectEqual(@as(i64, 12), created.size);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try expectBackingCurrent(active);
+}
+
+test "a second unrelated inbound batch invalidates echo eligibility" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try writeTestFile(harness.share.dir, "other.txt", "other");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(2)));
+    try testing.expectEqual(@as(u8, 1), active.fast.fast_count);
+    active.counts = .{};
+    const writer_before = harness.writer.written().len;
+
+    try harness.acceptLocalEcho("file.txt");
+    try testing.expect(active.fast.echo_received);
+    try testing.expect(active.fast.baseline != null);
+    try harness.acceptLocalEcho("other.txt");
+    try testing.expect(active.dirty);
+    try testing.expect(!active.fast.echo_received);
+    try testing.expect(active.fast.baseline == null);
+    try testing.expect(active.fast.previousName() == null);
+
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(4)));
+    try testing.expect(!active.dirty);
+    try testing.expect(active.fast.baseline != null);
+    try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+    try testing.expectEqual(@as(u64, 2), active.counts.received);
+    try testing.expectEqual(@as(u64, 0), active.counts.sent);
+    try testing.expectEqual(writer_before, harness.writer.written().len);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try expectBackingCurrent(active);
+}
+
+test "a failed fast announcement preserves the previous advertisement" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    var old_blocks: [64]bep.messages.BlockInfo = undefined;
+    const old = try findAdvertisedRow(&active.advertised, "file.txt", &old_blocks);
+    const old_hash: [32]u8 = old.blocks[0].hash[0..32].*;
+    const writer_before = harness.writer.written().len;
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var failed_writer: Io.Writer.Allocating = .init(failing.allocator());
+    defer failed_writer.deinit();
+    const saved_writer = active.channel.writer;
+    active.channel.writer = &failed_writer.writer;
+
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+    try testing.expectError(
+        error.WriteFailed,
+        active.tickAt(baseline_time.addDuration(.fromSeconds(2))),
+    );
+    try testing.expect(failing.has_induced_failure);
+    active.channel.writer = saved_writer;
+    try testing.expect(!active.locked);
+    try testing.expect(active.stamp == null);
+    try testing.expect(active.fast.baseline == null);
+    try testing.expect(active.fast.previousName() == null);
+    try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+    try testing.expectEqual(writer_before, harness.writer.written().len);
+    var current_blocks: [64]bep.messages.BlockInfo = undefined;
+    const current = try findAdvertisedRow(&active.advertised, "file.txt", &current_blocks);
+    try testing.expectEqual(old.sequence, current.sequence);
+    try testing.expectEqual(old.size, current.size);
+    try testing.expectEqualSlices(u8, &old_hash, current.blocks[0].hash);
+    const durable = (try active.currentHistory().lookup(0, "file.txt")).?;
+    try testing.expectEqual(old.sequence + 1, durable.sequence);
+    try testing.expectEqual(@as(i64, 9), durable.size);
+}
+
+test "thirty-second fast echo resumes ordinary reconciliation and sweep" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+
+    for (0..fast_overwrite_max) |index| {
+        const payload = if (index % 2 == 0) "a" else "b";
+        const seconds: i64 = @intCast(index * 2 + 2);
+        const edit_time = baseline_time.addDuration(.fromSeconds(seconds));
+        try writeTestFile(harness.share.dir, "file.txt", payload);
+        try active.tickAt(edit_time);
+        try testing.expectEqual(@as(u8, @intCast(index + 1)), active.fast.fast_count);
+        try harness.acceptLocalEcho("file.txt");
+        const before_sweep = active.currentHistory().pack.end;
+        try active.tickAt(edit_time.addDuration(.fromSeconds(1)));
+        if (index + 1 == fast_overwrite_max) {
+            try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+            try testing.expect(active.currentHistory().pack.end < before_sweep);
+            const view = active.currentHistory().store.view();
+            const local_digest = view.get("file.txt", 0).?.revision.block_hash;
+            const remote_digest = view.get("file.txt", 1).?.revision.block_hash;
+            try testing.expectEqual(local_digest, remote_digest);
+            try testing.expectEqual(@as(usize, 1), active.currentHistory().pack.count());
+        } else {
+            try testing.expectEqual(@as(u8, @intCast(index + 1)), active.fast.fast_count);
+        }
+    }
+    try testing.expect(active.fast.baseline != null);
+    try testing.expect(active.fast.previousName() == null);
+    try testing.expect(!active.dirty);
+    try harness.expectDurableReopen("file.txt", 1 + fast_overwrite_max, 1 + fast_overwrite_max);
+}
+
+test "one MiB pack growth forces reconciliation and reclaims the record" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    const payload_size: usize = @intCast(fast_pack_growth_bytes - pack_mod.header_size);
+    const payload = try testing.allocator.alloc(u8, payload_size);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0x5a);
+    const baseline_end = active.fast.pack_end;
+    const garbage = try active.currentHistory().pack.put(payload);
+    try active.currentHistory().pack.sync();
+    try testing.expectEqual(
+        fast_pack_growth_bytes,
+        active.currentHistory().pack.end - baseline_end,
+    );
+    active.stamp = try .capture(active.io, active.owner.state, active.currentHistory());
+    const before_sweep = active.currentHistory().pack.end;
+
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+    try active.tickAt(baseline_time.addDuration(.fromSeconds(2)));
+    try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+    try testing.expect(active.fast.baseline != null);
+    try testing.expect(active.currentHistory().pack.end < before_sweep);
+    try testing.expect(!active.currentHistory().pack.contains(garbage));
+    try testing.expectEqual(@as(usize, 2), active.currentHistory().pack.count());
+    try harness.expectDurableReopen("file.txt", 2, 1);
+}
+
+test "pack headroom boundary falls back before writing and then sweeps" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline_time: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline_time);
+    try harness.seedRemoteBaseline();
+    const garbage_payload: [4096]u8 = @splat(0x5a);
+    const garbage = try active.currentHistory().pack.put(&garbage_payload);
+    try active.currentHistory().pack.sync();
+    active.stamp = try .capture(active.io, active.owner.state, active.currentHistory());
+    try writeTestFile(harness.share.dir, "file.txt", "different");
+    try active.acquirePass();
+    errdefer active.releaseLock();
+    active.resetWork();
+
+    {
+        const history = active.currentHistory();
+        const actual_end = history.pack.end;
+        const actual_baseline_end = active.fast.pack_end;
+        defer {
+            history.pack.end = actual_end;
+            active.fast.pack_end = actual_baseline_end;
+        }
+        history.pack.end = pack_mod.max_bytes - fast_pack_headroom_bytes;
+        active.fast.pack_end = history.pack.end;
+        try testing.expect(active.fastEligible());
+        history.pack.end += 1;
+        active.fast.pack_end = history.pack.end;
+        try testing.expect(!active.fastEligible());
+        try testing.expect(!try active.fastOverwritePass(&.{"file.txt"}));
+    }
+
+    try active.reconcilePass(.{ .scoped = &.{"file.txt"} });
+    try testing.expectEqual(@as(u8, 0), active.fast.fast_count);
+    try testing.expect(active.fast.baseline != null);
+    try testing.expect(!active.currentHistory().pack.contains(garbage));
+    try testing.expectEqual(@as(usize, 2), active.currentHistory().pack.count());
+    try harness.expectDurableReopen("file.txt", 2, 1);
+}
 
 test "unchanged idle ticks keep persistent history without work growth" {
     var harness: TestWatch = undefined;

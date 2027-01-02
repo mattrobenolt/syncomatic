@@ -105,7 +105,7 @@ A `.full` plan runs a full scan, as do the first tick, every 300 s on the monoto
 
 Offline, initial and retry passes still scan. `Folder.generation` and `openHistory` fail `RootChanged` when the watched path or borrowed share no longer matches the pinned root.
 
-Per-hint refresh bounds only the filesystem walk and file hashes. The scoped pass still reads, verifies and compares all local and peer rows. Writes through `mmap` or outside hardlinks can escape watcher notice until the 300 s fallback.
+A single regular-file overwrite can use only the two verified records for that path. Other scoped passes still read, verify and compare all local and peer rows. Writes through `mmap` or outside hardlinks can escape watcher notice until the 300 s fallback.
 
 When a full clean scan in scratch matches the advertised snapshot, the tick skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
 
@@ -277,6 +277,22 @@ The local edit took 10.409 s before and 10.574 s after. CPU ticks fell from 250 
 
 Against `b32f84d`, peak RSS fell from 366,488 to 312,924 KiB on the same 100k test. The local edit and echo took 10.530 s, with 75,956,264 logical read bytes and 4,661 calls. The stock edit took 9.681 s, with 206,259,983 bytes and 108,424 calls. Restart transferred no rows or blocks. The test took 408.20 s. These single runs do not establish a latency improvement.
 
+#### Single-file overwrite and peer echo
+
+A complete pass can authorize a point update if all peer decisions are `keep` and no ignore rules or invalid local rows intervene. The session retains the highest local sequence and each side's live byte count. It discards these totals on errors, history renewal, ordinary reconciliation and unexpected peer batches. No certificate survives a restart.
+
+Under `edit.lock`, watch checks the generation, marker, private files and recovery evidence. One hint must resolve to a regular file that already exists in both indexes. The client verifies both packed rows and hashes the observed file without symlink traversal. Multiple links, missing components or type changes cannot take this path. Names and topology stay fixed. The ordinary vector decision must still select `keep` before and after the edit.
+
+The client checks the new byte total and snapshot capacity before it saves the row. It releases the lock before announcement. Only a successful announcement replaces the advertised row. The snapshot has 64 KiB of extra hash space for growth. A matching one-row `IndexUpdate` still commits the mirror and cursor before the client checks the echo. The mirror caches the row count with its cursor, before any invalid or unknown rows drop out of the active view.
+
+Only a quiet local scope and a verified equal version with equivalent content permit the echo shortcut. The next ordinary pass sweeps the pack. Watch stops the shortcut after 32 overwrites or 1 MiB of pack growth, or near either pack limit. These limits do not postpone the periodic scan. Remote publication always requires full preflight.
+
+For the repeated overwrite test, add `SYNCOMATIC_100K_REPEAT=1` to `TestWatchHundredK`. The harness checks the target on stock every 50 ms after the local write. It measures destination visibility separately from REST status, echo receipt, two quiet ticks and both exact tree checks. Each local stage must send and receive one row and read less than 1 MiB on the client.
+
+On Linux arm64 with stock v2.2.0, the fast `93e3708` binary read 76,026,055 logical bytes in 4,665 calls for the first 20-byte overwrite and echo. The point update read 9,817 bytes in 24 calls. The destination first matched after 3.150 s and 1.851 s respectively. The baseline ran under memory pressure. Do not infer a general speedup from this pair.
+
+The repeated run took 526.09 s. Payloads ranged from 20 to 143,360 bytes, with growth, a same-size replacement and a shrink. The seven changes read 3,444 to 296,641 bytes each. Median visibility was 1.900 s. The subsequent stock edit still read 206,752,631 bytes on the client. Restart transferred nothing. `src/pull/overwrite_test.zig` compares prepared rows and aggregate counts with ordinary scoped reconciliation.
+
 ### Writer contract
 
 External local edits are allowed between reconciliation passes only under `STATE_DIR/edit.lock`. The client creates this file after its first `History.open`. A writer opens the existing file and holds an exclusive advisory flock across local edits and forced stock scan. The client holds the same lock across generation check, offline scan, reconciliation and incoming transfers. Between passes it serves requests without the lock. It may also serve while waiting for `edit.lock` and interleaved during block transfer. Concurrent uncooperative writers are unsupported. The watch harness edits under the lock and forces stock scans through loopback REST. Watch shares the sandbox limits and assumptions below. macOS sandbox coverage is TODO.
@@ -335,7 +351,7 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 | --- | --- | --- |
 | `src/pull/history.zig` packs whole `FileInfo` protobuf records into one append-only file, and `open` verifies every record and payload digest ([storage decision](STORAGE.md)). | Packing is measured only at the 4096-path sandbox bound; version vectors and block lists are not interned, and reopen still reads every payload. | On the same 100k tree, compare inode count, peak RSS, cold start and warm restart against the `9d904ad` per-file baseline. |
 | `edit.lock` is cooperative and reconciliation still needs the watch session ([storage decision](STORAGE.md)). | Uncooperative writers are unsupported and full folder decoupling is unfinished. | Concurrent-writer tests pass without `edit.lock` and reconciliation runs without a watch session. |
-| A scoped pass reuses `History` but still verifies all live references and compares all rows. | A 100k local edit and echo read 76 MB. Metadata cost and `edit.lock` duration still depend on tree size. | Compare a change-only pass with the full oracle on the same 100k tree. Preserve the periodic full scan for missed events. |
+| One existing regular-file overwrite and its echo use verified point reads. Other changes still compare complete views. | Creates, deletes, simultaneous changes and remote publication still cost a tree pass. | Compare bounded batches with the complete oracle before any expansion. Preserve periodic scans for missed events. |
 | `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
 | History state is version 3 and disposable; it rejects v2 scratch state with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
 

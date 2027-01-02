@@ -205,6 +205,31 @@ pub fn observe(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileIn
     return observeEntry(arena, io, parent_handle.dir, parent_handle.leaf, name, false);
 }
 
+/// Observe one regular file for a scoped pass without following any symlink.
+/// Nonregular and absent leaves return null; ambiguous ancestors and hardlinks
+/// require a full scan so a hinted refresh cannot miss aliased changes.
+pub fn observeScopedFile(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?FileInfo {
+    try validateName(name);
+    try requireMarker(io, dir);
+    const parent = try prefixParent(io, dir, name);
+    defer parent.close(io);
+    const stat = parent.dir.statFile(io, parent.leaf, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return null;
+        return err;
+    };
+    if (stat.kind != .file) return null;
+    const observed = (try observeEntry(
+        arena,
+        io,
+        parent.dir,
+        parent.leaf,
+        name,
+        true,
+    )) orelse return null;
+    if (observed.type != .FILE_INFO_TYPE_FILE) return null;
+    return observed;
+}
+
 /// Compare type, content, and tracked permissions, ignoring times and versions.
 pub fn same(a: FileInfo, b: FileInfo) bool {
     if (a.type != b.type) return false;
@@ -1059,6 +1084,10 @@ fn expectMarkerRejected(case: MarkerCase) !void {
         error.InvalidFolderMarker;
     try testing.expectError(expected, snapshot(arena, testing.io, temporary.dir));
     try testing.expectError(expected, observe(arena, testing.io, temporary.dir, "file"));
+    try testing.expectError(
+        expected,
+        observeScopedFile(arena, testing.io, temporary.dir, "file"),
+    );
 }
 
 test "snapshot and observe distinguish a missing marker" {
@@ -1091,6 +1120,61 @@ test "observe distinguishes an absent leaf from a missing parent" {
     try testing.expectError(
         error.FileNotFound,
         observe(arena, testing.io, temporary.dir, "missing/absent"),
+    );
+}
+
+test "observeScopedFile handles regular, absent, nonregular, and hardlinked leaves" {
+    var temporary = testing.tmpDir(.{ .access_sub_paths = true });
+    defer temporary.cleanup();
+    try makeMarker(temporary.dir);
+    try temporary.dir.createDir(testing.io, "nested", .default_dir);
+    try writeTestFile(temporary.dir, "nested/file", "abc");
+    try temporary.dir.symLink(testing.io, "../outside", "nested/link", .{
+        .is_directory = false,
+    });
+    try temporary.dir.symLink(testing.io, "../outside", "escape", .{
+        .is_directory = true,
+    });
+
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = (try observeScopedFile(arena, testing.io, temporary.dir, "nested/file")).?;
+    try testing.expectEqual(FileInfoType.FILE_INFO_TYPE_FILE, file.type);
+    try testing.expectEqualStrings("nested/file", file.name);
+    try testing.expectEqualSlices(u8, abc_hash, file.blocks[0].hash);
+    try testing.expect((try observeScopedFile(
+        arena,
+        testing.io,
+        temporary.dir,
+        "nested/absent",
+    )) == null);
+    try testing.expect((try observeScopedFile(arena, testing.io, temporary.dir, "nested")) == null);
+    try testing.expect((try observeScopedFile(
+        arena,
+        testing.io,
+        temporary.dir,
+        "nested/link",
+    )) == null);
+    try testing.expectError(
+        error.FullScanRequired,
+        observeScopedFile(arena, testing.io, temporary.dir, "missing/file"),
+    );
+    try testing.expectError(
+        error.FullScanRequired,
+        observeScopedFile(arena, testing.io, temporary.dir, "escape/file"),
+    );
+
+    try temporary.dir.hardLink(
+        "nested/file",
+        temporary.dir,
+        "nested/hardlink",
+        testing.io,
+        .{ .follow_symlinks = false },
+    );
+    try testing.expectError(
+        error.FullScanRequired,
+        observeScopedFile(arena, testing.io, temporary.dir, "nested/hardlink"),
     );
 }
 

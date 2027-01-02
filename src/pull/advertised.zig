@@ -1,8 +1,9 @@
-//! Compact, immutable FileInfo projections for request serving and idle scans.
+//! Compact FileInfo projections for request serving and idle scans.
 //!
-//! Names, symlink targets, and block hashes occupy one exact-size pool. Each
-//! projection borrows its caller's block array, which must stay untouched until
-//! the projection is consumed. Versions and unrelated wire metadata are omitted.
+//! Names, symlink targets, and block hashes occupy one owned pool with bounded
+//! hash slack for single-file replacements. Each projection borrows its caller's
+//! block array, which must stay untouched until the projection is consumed.
+//! Versions and unrelated wire metadata are omitted.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,6 +22,7 @@ const FileInfo = @import("metadata.zig").FileInfo;
 const scan = @import("scan.zig");
 
 const hash_length: u32 = 32;
+const replacement_hash_bytes: u32 = 32 * 64 * hash_length;
 
 const Flags = packed struct(u8) { kind: u3, deleted: bool, no_permissions: bool, reserved: u3 };
 const Row = struct {
@@ -42,21 +44,25 @@ comptime {
 const Lookup = struct { pool: []const u8, name: []const u8 };
 
 pub const Snapshot = struct {
-    rows: []const Row,
-    pool: []const u8,
+    rows: []Row,
+    pool: []u8,
+    pool_used: u32,
 
-    pub const empty: Snapshot = .{ .rows = &.{}, .pool = &.{} };
+    pub const empty: Snapshot = .{ .rows = &.{}, .pool = &.{}, .pool_used = 0 };
 
     pub fn init(gpa: Allocator, files: []const FileInfo) !Snapshot {
         if (files.len > max_files) return error.TooManyFiles;
-        const pool_size = try measure(files);
+        const pool_used = try measure(files);
         if (files.len == 0) return .empty;
+        const pool_size = math.add(u32, pool_used, replacement_hash_bytes) catch {
+            return error.SnapshotTooLarge;
+        };
 
         const rows = try gpa.alloc(Row, files.len);
         errdefer gpa.free(rows);
         const pool = try gpa.alloc(u8, pool_size);
         errdefer gpa.free(pool);
-        pack(rows, pool, files);
+        pack(rows, pool[0..pool_used], files);
 
         mem.sortUnstable(Row, rows, @as([]const u8, pool), rowLessThan);
         for (rows[1..], 1..) |row, index| {
@@ -64,7 +70,7 @@ pub const Snapshot = struct {
             const right = readString(pool, row.name_offset);
             if (mem.eql(u8, left, right)) return error.DuplicateName;
         }
-        return .{ .rows = rows, .pool = pool };
+        return .{ .rows = rows, .pool = pool, .pool_used = pool_used };
     }
 
     pub fn deinit(self: *Snapshot, gpa: Allocator) void {
@@ -113,6 +119,75 @@ pub const Snapshot = struct {
 
     pub fn count(self: *const Snapshot) usize {
         return self.rows.len;
+    }
+
+    const Replacement = struct {
+        row_index: usize,
+        blocks_offset: u32,
+        pool_used: u32,
+    };
+
+    /// Check whether one announced regular file can replace an existing row.
+    pub fn canReplace(self: *const Snapshot, file: FileInfo) !bool {
+        return (try self.replacement(file)) != null;
+    }
+
+    /// Replace one row after its announcement succeeds, without allocating.
+    /// The caller must first establish `canReplace(file)`.
+    pub fn replace(self: *Snapshot, file: FileInfo) void {
+        const target = (self.replacement(file) catch unreachable) orelse unreachable;
+
+        // Stage the bounded hashes so even a projection of this snapshot can be
+        // replaced without later copies observing earlier writes.
+        var hashes: [64 * hash_length]u8 = undefined;
+        for (file.blocks, 0..) |block, index| {
+            const offset = index * hash_length;
+            @memcpy(hashes[offset..][0..hash_length], block.hash);
+        }
+        const hash_bytes = file.blocks.len * hash_length;
+        @memcpy(self.pool[target.blocks_offset..][0..hash_bytes], hashes[0..hash_bytes]);
+
+        const row = &self.rows[target.row_index];
+        row.sequence = file.sequence;
+        row.size = @intCast(file.size);
+        row.block_size = file.block_size;
+        row.blocks_offset = target.blocks_offset;
+        row.permissions = @intCast(file.permissions);
+        row.block_count = @intCast(file.blocks.len);
+        row.flags = .{
+            .kind = @intCast(@backingInt(file.type)),
+            .deleted = file.deleted,
+            .no_permissions = file.no_permissions,
+            .reserved = 0,
+        };
+        self.pool_used = target.pool_used;
+    }
+
+    fn replacement(self: *const Snapshot, file: FileInfo) !?Replacement {
+        try scan.validate(file);
+        if (file.deleted or file.type != .FILE_INFO_TYPE_FILE) return null;
+
+        const context: Lookup = .{ .pool = self.pool, .name = file.name };
+        const row_index = sort.binarySearch(
+            Row,
+            self.rows,
+            context,
+            lookupOrder,
+        ) orelse return null;
+        const row = self.rows[row_index];
+        const regular: u3 = @intCast(@backingInt(file.type));
+        if (row.flags.deleted or row.flags.kind != regular) return null;
+
+        var blocks_offset = row.blocks_offset;
+        var pool_used = self.pool_used;
+        if (file.blocks.len > row.block_count) {
+            assert(self.pool_used <= self.pool.len);
+            const hash_bytes: u32 = @intCast(file.blocks.len * hash_length);
+            if (hash_bytes > self.pool.len - self.pool_used) return null;
+            blocks_offset = self.pool_used;
+            pool_used += hash_bytes;
+        }
+        return .{ .row_index = row_index, .blocks_offset = blocks_offset, .pool_used = pool_used };
     }
 
     fn project(self: *const Snapshot, row: *const Row, blocks: *[64]BlockInfo) FileInfo {
@@ -321,6 +396,7 @@ test "empty snapshots validate before their no-allocation path" {
     try testing.expect(try snapshot.unchanged(&.{}));
     var blocks: [64]BlockInfo = undefined;
     try testing.expect(snapshot.find("missing", &blocks) == null);
+    try testing.expect(!try snapshot.canReplace(empty_file));
 
     const invalid: FileInfo = .{ .name = "bad", .size = -1, .block_size = block_size };
     try testing.expectError(error.InvalidBlockMap, Snapshot.init(testing.allocator, &.{invalid}));
@@ -375,6 +451,223 @@ test "snapshot owns nested names, targets, hashes, and block shapes" {
         return error.TestUnexpectedResult;
     };
     try testing.expectEqualStrings("odd", actual_link.symlink_target);
+}
+
+fn expectRawState(
+    snapshot: *const Snapshot,
+    rows: []const Row,
+    pool: []const u8,
+    pool_used: u32,
+) !void {
+    try testing.expectEqual(pool_used, snapshot.pool_used);
+    try testing.expectEqualSlices(u8, mem.sliceAsBytes(rows), mem.sliceAsBytes(snapshot.rows));
+    try testing.expectEqualSlices(u8, pool, snapshot.pool);
+}
+
+test "replace grows from empty, owns its input, and preserves other rows" {
+    const files = [_]FileInfo{ empty_file, directory, odd_file };
+    var snapshot: Snapshot = try .init(testing.allocator, &files);
+    defer snapshot.deinit(testing.allocator);
+    try testing.expectEqual(
+        @as(usize, replacement_hash_bytes),
+        snapshot.pool.len - snapshot.pool_used,
+    );
+
+    const rows_before = try testing.allocator.dupe(Row, snapshot.rows);
+    defer testing.allocator.free(rows_before);
+    const initial_used = snapshot.pool_used;
+    const initial_offset = snapshot.rows[snapshot.rows.len - 1].blocks_offset;
+
+    var name = "z-empty".*;
+    var first = first_hash[0..32].*;
+    var second = second_hash[0..32].*;
+    var input_blocks = [_]BlockInfo{
+        .{ .size = block_size, .hash = &first },
+        .{ .offset = block_size, .size = 3, .hash = &second },
+    };
+    const input: FileInfo = .{
+        .name = &name,
+        .size = block_size + 3,
+        .permissions = 0o600,
+        .sequence = 17,
+        .block_size = block_size,
+        .blocks = &input_blocks,
+    };
+    const grown: FileInfo = .{
+        .name = "z-empty",
+        .size = block_size + 3,
+        .permissions = 0o600,
+        .sequence = 17,
+        .block_size = block_size,
+        .blocks = &odd_blocks,
+    };
+    try testing.expect(try snapshot.canReplace(input));
+    snapshot.replace(input);
+
+    const grown_row = snapshot.rows[snapshot.rows.len - 1];
+    try testing.expect(grown_row.blocks_offset != initial_offset);
+    try testing.expectEqual(initial_used, grown_row.blocks_offset);
+    try testing.expectEqual(initial_used + 2 * hash_length, snapshot.pool_used);
+    try testing.expectEqualSlices(
+        u8,
+        mem.sliceAsBytes(rows_before[0 .. rows_before.len - 1]),
+        mem.sliceAsBytes(snapshot.rows[0 .. snapshot.rows.len - 1]),
+    );
+
+    @memset(&name, 'x');
+    @memset(&first, 0);
+    @memset(&second, 0);
+    @memset(&input_blocks, .{});
+    var blocks: [64]BlockInfo = undefined;
+    const actual = snapshot.find("z-empty", &blocks) orelse return error.TestUnexpectedResult;
+    try expectIdentity(grown, actual);
+    try expectIdentity(
+        odd_file,
+        snapshot.find("a-odd", &blocks) orelse return error.TestUnexpectedResult,
+    );
+    try expectIdentity(
+        directory,
+        snapshot.find("d-dir", &blocks) orelse return error.TestUnexpectedResult,
+    );
+
+    const grown_advertised = [_]FileInfo{ grown, directory, odd_file };
+    const grown_observed = [_]FileInfo{ odd_file, directory, grown };
+    try testing.expect(try idle.unchanged(testing.allocator, &grown_advertised, &grown_observed));
+    try testing.expect(try snapshot.unchanged(&grown_observed));
+    var changed_observed = grown_observed;
+    changed_observed[2].permissions = 0o640;
+    try testing.expect(!try idle.unchanged(
+        testing.allocator,
+        &grown_advertised,
+        &changed_observed,
+    ));
+    try testing.expect(!try snapshot.unchanged(&changed_observed));
+
+    var changed = grown;
+    changed.sequence = 18;
+    changed.no_permissions = true;
+    changed.blocks = &changed_blocks;
+    try testing.expect(try snapshot.canReplace(changed));
+    snapshot.replace(changed);
+    try testing.expectEqual(
+        grown_row.blocks_offset,
+        snapshot.rows[snapshot.rows.len - 1].blocks_offset,
+    );
+    try testing.expectEqual(initial_used + 2 * hash_length, snapshot.pool_used);
+    try expectIdentity(
+        changed,
+        snapshot.find("z-empty", &blocks) orelse return error.TestUnexpectedResult,
+    );
+
+    var shrunk = empty_file;
+    shrunk.permissions = 0o600;
+    shrunk.sequence = 19;
+    try testing.expect(try snapshot.canReplace(shrunk));
+    snapshot.replace(shrunk);
+    try testing.expectEqual(
+        grown_row.blocks_offset,
+        snapshot.rows[snapshot.rows.len - 1].blocks_offset,
+    );
+    try testing.expectEqual(initial_used + 2 * hash_length, snapshot.pool_used);
+    try expectIdentity(
+        shrunk,
+        snapshot.find("z-empty", &blocks) orelse return error.TestUnexpectedResult,
+    );
+
+    const final_advertised = [_]FileInfo{ shrunk, directory, odd_file };
+    const final_observed = [_]FileInfo{ odd_file, directory, shrunk };
+    try testing.expect(try idle.unchanged(testing.allocator, &final_advertised, &final_observed));
+    try testing.expect(try snapshot.unchanged(&final_observed));
+    try testing.expectEqualSlices(
+        u8,
+        mem.sliceAsBytes(rows_before[0 .. rows_before.len - 1]),
+        mem.sliceAsBytes(snapshot.rows[0 .. snapshot.rows.len - 1]),
+    );
+    try expectIdentity(
+        odd_file,
+        snapshot.find("a-odd", &blocks) orelse return error.TestUnexpectedResult,
+    );
+    try expectIdentity(
+        directory,
+        snapshot.find("d-dir", &blocks) orelse return error.TestUnexpectedResult,
+    );
+}
+
+test "replacement slack exhaustion rejects growth without mutation" {
+    var snapshot: Snapshot = try .init(testing.allocator, &.{empty_file});
+    defer snapshot.deinit(testing.allocator);
+    var grown = empty_file;
+    grown.size = block_size + 3;
+    grown.blocks = &odd_blocks;
+
+    const growths = replacement_hash_bytes / (2 * hash_length);
+    for (0..growths) |_| {
+        try testing.expect(try snapshot.canReplace(grown));
+        snapshot.replace(grown);
+        try testing.expect(try snapshot.canReplace(empty_file));
+        snapshot.replace(empty_file);
+    }
+    try testing.expectEqual(snapshot.pool.len, @as(usize, snapshot.pool_used));
+
+    const rows_before = try testing.allocator.dupe(Row, snapshot.rows);
+    defer testing.allocator.free(rows_before);
+    const pool_before = try testing.allocator.dupe(u8, snapshot.pool);
+    defer testing.allocator.free(pool_before);
+    const used_before = snapshot.pool_used;
+    try testing.expect(!try snapshot.canReplace(grown));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+
+    // A map that fits its current allocation needs no slack.
+    try testing.expect(try snapshot.canReplace(empty_file));
+    snapshot.replace(empty_file);
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+}
+
+test "canReplace rejects poison and invalid targets without mutation" {
+    var snapshot: Snapshot = try .init(testing.allocator, &advertised);
+    defer snapshot.deinit(testing.allocator);
+    @memset(snapshot.pool[snapshot.pool_used..], 0xa5);
+    const rows_before = try testing.allocator.dupe(Row, snapshot.rows);
+    defer testing.allocator.free(rows_before);
+    const pool_before = try testing.allocator.dupe(u8, snapshot.pool);
+    defer testing.allocator.free(pool_before);
+    const used_before = snapshot.pool_used;
+
+    const invalid: FileInfo = .{ .name = "a-odd", .size = -1, .block_size = block_size };
+    try testing.expectError(error.InvalidBlockMap, snapshot.canReplace(invalid));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+
+    const short_hash_blocks = [_]BlockInfo{.{ .size = 3, .hash = first_hash[0..31] }};
+    var bad_hash = empty_file;
+    bad_hash.name = "a-odd";
+    bad_hash.size = 3;
+    bad_hash.blocks = &short_hash_blocks;
+    try testing.expectError(error.InvalidBlockMap, snapshot.canReplace(bad_hash));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+
+    var deleted = odd_file;
+    deleted.deleted = true;
+    deleted.size = 0;
+    deleted.block_size = 0;
+    deleted.blocks = &.{};
+    try testing.expect(!try snapshot.canReplace(deleted));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+
+    var new_directory = directory;
+    new_directory.name = "a-odd";
+    try testing.expect(!try snapshot.canReplace(new_directory));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
+
+    var target = empty_file;
+    target.name = "d-dir";
+    try testing.expect(!try snapshot.canReplace(target));
+    target.name = "l-link";
+    try testing.expect(!try snapshot.canReplace(target));
+    target.name = "t-gone";
+    try testing.expect(!try snapshot.canReplace(target));
+    target.name = "missing";
+    try testing.expect(!try snapshot.canReplace(target));
+    try expectRawState(&snapshot, rows_before, pool_before, used_before);
 }
 
 fn expectIdleDifferential(snapshot: *const Snapshot, rows: []const FileInfo) !void {

@@ -51,6 +51,11 @@ const identity_magic = "syncomatic-pull-history\x00\x03";
 const identity_version: u8 = identity_magic[identity_magic.len - 1];
 const identity_prefix_len: usize = identity_magic.len - 1;
 
+const RemoteCardinality = struct {
+    cursor: index.Cursor,
+    count: u32,
+};
+
 pub const History = struct {
     arena: Allocator,
     io: Io,
@@ -59,6 +64,8 @@ pub const History = struct {
     pack: pack_mod.Pack,
     store: index.Store,
     object_scratch: ?[]u8 = null,
+    // In-memory only; a complete remote load or committed mirror batch certifies this.
+    remote_cardinality: ?RemoteCardinality = null,
 
     const ScanContext = struct {
         history: *History,
@@ -287,6 +294,14 @@ pub const History = struct {
     /// Return all current local rows, including BEP deletion tombstones.
     pub fn load(self: *History) ![]FileInfo {
         return self.scanSlot(local_slot, max_files, error.TooManyFiles);
+    }
+
+    /// Return one verified row without scanning unrelated index entries.
+    pub fn lookup(self: *History, device: u8, name: []const u8) !?FileInfo {
+        if (self.store.phase == .poisoned or self.pack.poisoned) return error.Poisoned;
+        const entry = self.store.view().get(name, device) orelse return null;
+        const file = try self.readObject(name, &entry);
+        return file;
     }
 
     /// Return the sole pending intent, or null when no mutation is in progress.
@@ -2292,6 +2307,92 @@ test "open rejects a same-path share directory replacement" {
         "interop",
         replacement,
     );
+}
+
+test "lookup verifies only the selected object and rejects poisoned handles" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var history: History = try .open(
+        gpa,
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+    const first = testFile("alpha.txt", 1);
+    const second = testFile("bravo.txt", 2);
+    try history.save(first);
+    try history.save(second);
+
+    try testing.expect((try history.lookup(local_slot, "missing.txt")) == null);
+    const alpha = (try history.lookup(local_slot, "alpha.txt")).?;
+    try testing.expectEqualStrings("alpha.txt", alpha.name);
+    try testing.expectEqual(@as(i64, 1), alpha.sequence);
+
+    const original = history.store.view().get("alpha.txt", local_slot).?;
+    var changes = [_]index.Change{.{
+        .path = "alpha.txt",
+        .device = local_slot,
+        .value = original,
+    }};
+    var wrong_sequence = original;
+    wrong_sequence.sequence += 1;
+    changes[0].value = wrong_sequence;
+    try history.store.apply(&changes);
+    try testing.expectError(
+        error.SequenceMismatch,
+        history.lookup(local_slot, "alpha.txt"),
+    );
+    changes[0].value = history.store.view().get("bravo.txt", local_slot).?;
+    try history.store.apply(&changes);
+    try testing.expectError(
+        error.ObjectNameMismatch,
+        history.lookup(local_slot, "alpha.txt"),
+    );
+    var missing = original;
+    missing.revision.block_hash = @splat(0xff);
+    changes[0].value = missing;
+    try history.store.apply(&changes);
+    try testing.expectError(error.MissingObject, history.lookup(local_slot, "alpha.txt"));
+    changes[0].value = original;
+    try history.store.apply(&changes);
+
+    const first_size: u64 = @intCast(pb.encodedSize(
+        bep.messages.FileInfo,
+        first.toWire(),
+        .{ .write_defaults = false },
+    ));
+    const second_payload = pack_test_header_size + first_size + pack_test_header_size;
+    const original_byte = try readPackByte(state.dir, second_payload);
+    var flipped = original_byte;
+    flipped[0] ^= 1;
+    try writePackByte(state.dir, second_payload, flipped);
+    try testing.expectError(
+        error.ObjectHashMismatch,
+        history.lookup(local_slot, "bravo.txt"),
+    );
+    // Damage to an unselected row must not turn this point lookup into a scan.
+    try testing.expectEqualStrings(
+        "alpha.txt",
+        (try history.lookup(local_slot, "alpha.txt")).?.name,
+    );
+    try writePackByte(state.dir, second_payload, original_byte);
+
+    history.store.phase = .poisoned;
+    try testing.expectError(error.Poisoned, history.lookup(local_slot, "missing.txt"));
+    history.store.phase = .ready;
+    history.pack.poisoned = true;
+    try testing.expectError(error.Poisoned, history.lookup(local_slot, "alpha.txt"));
+    history.pack.poisoned = false;
 }
 
 test "readObject rejects malformed, oversized, and inconsistent input" {

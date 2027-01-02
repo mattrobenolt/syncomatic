@@ -1133,6 +1133,7 @@ test "peer authorization checks the pin before requiring exact ALPN" {
 
 test {
     _ = blocks;
+    _ = @import("overwrite_test.zig");
     _ = @import("refresh_test.zig");
     _ = device_id;
     _ = folder_mod;

@@ -56,7 +56,20 @@ pub fn update(
 
 /// Load every remote row; the caller decides which invalid or unknown rows to use.
 pub fn load(h: *History) ![]FileInfo {
-    return h.scanSlot(remote_slot, max_files, error.TooManyFiles);
+    const files = h.scanSlot(remote_slot, max_files, error.TooManyFiles) catch |err| {
+        h.remote_cardinality = null;
+        return err;
+    };
+    // Invalid and unknown rows occupy paths too, so count before any filtering.
+    if (cursor(h)) |current| {
+        h.remote_cardinality = .{
+            .cursor = current,
+            .count = @intCast(files.len),
+        };
+    } else {
+        h.remote_cardinality = null;
+    }
+    return files;
 }
 
 /// Return the largest local sequence without decoding ignored rows' objects.
@@ -99,7 +112,7 @@ fn writeBatch(
     defer names.deinit();
     try validateBatch(&names, kind, previous, last, files);
     if (kind == .increment) try validateCursor(h, id, previous);
-    try validatePathCount(h, kind, &names);
+    const path_count = try validatePathCount(h, kind, &names);
 
     const changes = try h.arena.alloc(index.Change, files.len);
     for (files, changes) |file, *change| {
@@ -112,6 +125,8 @@ fn writeBatch(
     try h.pack.sync();
 
     const next: Cursor = .{ .index_id = id, .sequence = @intCast(last) };
+    // A failed store mutation has an unacknowledged outcome; never reuse the old memo.
+    h.remote_cardinality = null;
     switch (kind) {
         .replacement => try h.store.replace(remote_slot, next, changes),
         .increment => try h.store.update(.{
@@ -121,6 +136,7 @@ fn writeBatch(
             .sequence = next.sequence,
         }, changes),
     }
+    h.remote_cardinality = .{ .cursor = next, .count = path_count };
 }
 
 fn validateCursor(h: *History, id: u64, previous: i64) !void {
@@ -163,24 +179,43 @@ fn validatePathCount(
     h: *History,
     kind: BatchKind,
     names: *const StringHashMap(void),
-) !void {
+) !u32 {
     if (names.count() > max_files) return error.TooManyFiles;
-    if (kind == .replacement) return;
+    if (kind == .replacement) return @intCast(names.count());
+
+    if (h.remote_cardinality) |cached| {
+        if (cursor(h)) |current| {
+            if (cached.cursor.index_id == current.index_id and
+                cached.cursor.sequence == current.sequence)
+            {
+                if (cached.count > max_files) return error.TooManyFiles;
+                var count = cached.count;
+                var iterator = names.keyIterator();
+                while (iterator.next()) |name| {
+                    if (h.store.view().get(name.*, remote_slot) != null) continue;
+                    if (count == max_files) return error.TooManyFiles;
+                    count += 1;
+                }
+                return count;
+            }
+        }
+    }
 
     var context: RemotePathScan = .{
         .names = names,
-        .remaining = max_files - @as(u32, @intCast(names.count())),
+        .count = @intCast(names.count()),
     };
     h.store.view().scan("", .{
         .context = &context,
         .callback = RemotePathScan.callback,
     });
     if (context.overflow) return error.TooManyFiles;
+    return context.count;
 }
 
 const RemotePathScan = struct {
     names: *const StringHashMap(void),
-    remaining: u32,
+    count: u32,
     overflow: bool = false,
 
     fn callback(
@@ -193,11 +228,11 @@ const RemotePathScan = struct {
         if (device != remote_slot) return;
         const self: *RemotePathScan = @ptrCast(@alignCast(opaque_context));
         if (self.overflow or self.names.contains(path)) return;
-        if (self.remaining == 0) {
+        if (self.count == max_files) {
             self.overflow = true;
             return;
         }
-        self.remaining -= 1;
+        self.count += 1;
     }
 };
 
@@ -264,6 +299,13 @@ fn expectCursor(h: *History, id: u64, sequence: u64) !void {
     const actual = cursor(h) orelse return error.MissingCursor;
     try testing.expectEqual(id, actual.index_id);
     try testing.expectEqual(sequence, actual.sequence);
+}
+
+fn expectCardinality(h: *History, id: u64, sequence: u64, count: u32) !void {
+    const memo = h.remote_cardinality orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(id, memo.cursor.index_id);
+    try testing.expectEqual(sequence, memo.cursor.sequence);
+    try testing.expectEqual(count, memo.count);
 }
 
 fn expectRemoteNames(h: *History, expected: []const []const u8) !void {
@@ -364,6 +406,7 @@ test "mirror persists invalid and unknown rows while isolating local slots" {
     try replace(&history, 11, 11, &remote);
 
     try expectCursor(&history, 11, 11);
+    try expectCardinality(&history, 11, 11, 2);
     try testing.expectEqual(@as(i64, 9), try localSequence(&history));
     try testing.expectEqual(@as(usize, 2), (try history.load()).len);
     try testing.expectEqualStrings("pending", (try history.pending()).?.name);
@@ -373,6 +416,7 @@ test "mirror persists invalid and unknown rows while isolating local slots" {
     try testing.expectEqual(.FILE_INFO_TYPE_SYMLINK_FILE, files[0].type);
     try testing.expect(files[1].deleted);
     try testing.expectEqual(@as(usize, 0), files[1].version.?.counters.len);
+    try expectCardinality(&history, 11, 11, 2);
 }
 
 test "mirror rejects duplicate stale and malformed batches before object writes" {
@@ -473,6 +517,29 @@ test "mirror empty replacement and generation reset retain local rows" {
     try testing.expectEqual(@as(i64, 8), try localSequence(&history));
 }
 
+test "mirror store mutation failure invalidates the cardinality memo" {
+    var tree: TestTree = try .init();
+    defer tree.deinit();
+    var history: History = try tree.open();
+    defer history.deinit();
+    try replace(&history, 37, 1, &.{testFile("base", 1)});
+    try expectCardinality(&history, 37, 1, 1);
+
+    const saved_journal_size = history.store.journal_size;
+    history.store.journal_size = maxInt(u64);
+    try testing.expectError(
+        error.CheckpointRequired,
+        update(&history, 37, 1, 2, &.{testFile("base", 2)}),
+    );
+    history.store.journal_size = saved_journal_size;
+    try testing.expect(history.remote_cardinality == null);
+    try expectCursor(&history, 37, 1);
+
+    // The retry has no memo and must rebuild cardinality before publishing.
+    try update(&history, 37, 1, 2, &.{testFile("base", 2)});
+    try expectCardinality(&history, 37, 2, 1);
+}
+
 test "mirror cumulative path overflow leaves prior state resumable" {
     var tree: TestTree = try .init();
     defer tree.deinit();
@@ -482,8 +549,10 @@ test "mirror cumulative path overflow leaves prior state resumable" {
     const changes = try testing.allocator.alloc(index.Change, test_store_batch_files);
     defer testing.allocator.free(changes);
     try populateRemote(&history, 41, names, changes);
+    try testing.expect(history.remote_cardinality == null);
     const objects_before = history.pack.count();
 
+    // An unseeded memo retains the full-scan insertion check at the limit.
     try testing.expectError(
         error.TooManyFiles,
         update(&history, 41, max_files, max_files + 1, &.{testFile("overflow", max_files + 1)}),
@@ -494,18 +563,75 @@ test "mirror cumulative path overflow leaves prior state resumable" {
 
     history = try tree.open();
     defer history.deinit();
+    try testing.expect(history.remote_cardinality == null);
     try expectCursor(&history, 41, max_files);
     const files = try load(&history);
     try testing.expectEqual(@as(usize, max_files), files.len);
     try testing.expectEqualStrings("file-0000", files[0].name);
     try testing.expectEqualStrings("file-4095", files[files.len - 1].name);
+    try expectCardinality(&history, 41, max_files, max_files);
 
-    // Replacing an existing row remains legal when the remote view is full.
-    try update(&history, 41, max_files, max_files + 1, &.{
-        testFile("file-0000", max_files + 1),
+    // A cached full view permits replacement, including an invalid row, but no insert.
+    var invalid = testFile("file-0000", max_files + 1);
+    invalid.invalid = true;
+    try update(&history, 41, max_files, max_files + 1, &.{invalid});
+    try expectCardinality(&history, 41, max_files + 1, max_files);
+    try testing.expect((try history.lookup(remote_slot, "file-0000")).?.invalid);
+    try testing.expectError(
+        error.TooManyFiles,
+        update(&history, 41, max_files + 1, max_files + 2, &.{
+            testFile("cached-overflow", max_files + 2),
+        }),
+    );
+
+    // A stale memo falls back to the full counter and is refreshed by a commit.
+    var stale = history.remote_cardinality.?;
+    stale.cursor.sequence -= 1;
+    stale.count = 0;
+    history.remote_cardinality = stale;
+    try update(&history, 41, max_files + 1, max_files + 2, &.{
+        testFile("file-0001", max_files + 2),
     });
-    try expectCursor(&history, 41, max_files + 1);
-    const updated = try load(&history);
-    try testing.expectEqual(@as(usize, max_files), updated.len);
-    try testing.expectEqual(@as(i64, max_files + 1), updated[0].sequence);
+    try expectCardinality(&history, 41, max_files + 2, max_files);
+    stale = history.remote_cardinality.?;
+    stale.cursor.sequence -= 1;
+    stale.count = 0;
+    history.remote_cardinality = stale;
+    try testing.expectError(
+        error.TooManyFiles,
+        update(&history, 41, max_files + 2, max_files + 3, &.{
+            testFile("stale-overflow", max_files + 3),
+        }),
+    );
+
+    // Direct storage fixtures can create an over-limit view. Neither a stale
+    // memo nor a reopen may hide it when replacing an existing row.
+    changes[0] = .{
+        .path = "overflow",
+        .device = remote_slot,
+        .value = try history.stageObject(testFile("overflow", max_files + 3)),
+    };
+    try history.pack.sync();
+    try history.store.update(.{
+        .device = remote_slot,
+        .index_id = 41,
+        .previous = max_files + 2,
+        .sequence = max_files + 3,
+    }, changes[0..1]);
+    try testing.expectError(
+        error.TooManyFiles,
+        update(&history, 41, max_files + 3, max_files + 4, &.{
+            testFile("file-0000", max_files + 4),
+        }),
+    );
+    history.deinit();
+    history = try tree.open();
+    try testing.expect(history.remote_cardinality == null);
+    try testing.expectError(error.TooManyFiles, load(&history));
+    try testing.expectError(
+        error.TooManyFiles,
+        update(&history, 41, max_files + 3, max_files + 4, &.{
+            testFile("file-0000", max_files + 4),
+        }),
+    );
 }

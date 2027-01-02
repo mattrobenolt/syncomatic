@@ -53,7 +53,7 @@ pub const max_records: usize = limits.max_pack_records;
 pub const max_bytes: u64 = 256 * 1024 * 1024;
 
 const record_magic = "SMO1";
-const header_size: u32 = 44;
+pub const header_size: u32 = 44;
 const header_checksum_offset: u32 = 40;
 const stale_bytes_divisor = 4;
 const stale_record_threshold: usize = 4096;
