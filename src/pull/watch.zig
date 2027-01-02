@@ -35,6 +35,7 @@ const Timestamp = Io.Timestamp;
 const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const posix = std.posix;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -51,6 +52,7 @@ const history_mod = @import("history.zig");
 const History = history_mod.History;
 const inbox = @import("inbox.zig");
 const Inbox = inbox.Inbox;
+const Wake = inbox.Wake;
 const metadata = @import("metadata.zig");
 const FileInfo = metadata.FileInfo;
 const mirror = @import("mirror.zig");
@@ -67,6 +69,8 @@ const wire = @import("wire.zig");
 
 const message_memory_size: u32 = 48 * 1024 * 1024;
 const receive_poll_ms: u32 = 1000;
+const wake_receive_min_ms: u32 = 2;
+const lock_receive_poll_ms: u32 = 50;
 const dirty_pass_delay_ms: u32 = 1000;
 const idle_pass_delay_ms: u32 = 2000;
 const ping_interval_seconds: i64 = 30;
@@ -122,6 +126,7 @@ const Session = struct {
     full_batch_pending: bool,
     counts: Counts,
     dirty: bool,
+    wake_armed: bool,
     last_message: Timestamp,
     last_ping: Timestamp,
     fast: FastState,
@@ -194,6 +199,7 @@ const Session = struct {
             .full_batch_pending = false,
             .counts = .{},
             .dirty = false,
+            .wake_armed = false,
             .last_message = .zero,
             .last_ping = .zero,
             .fast = .{},
@@ -251,6 +257,7 @@ const Session = struct {
     }
 
     fn reconcilePass(self: *Session, input: ReconcileInput) !void {
+        self.wake_armed = false;
         // Interleaved incoming rows must never be compared with a pre-pass stamp.
         self.fast.clear();
         self.stamp = null;
@@ -372,6 +379,7 @@ const Session = struct {
         errdefer {
             self.stamp = null;
             self.fast.clear();
+            self.wake_armed = false;
         }
         try self.acquirePass();
         errdefer self.releaseLock();
@@ -396,6 +404,7 @@ const Session = struct {
                     self.releaseLock();
                     self.resetWork();
                     self.owner.work.trim();
+                    self.wake_armed = true;
                     return;
                 }
                 try self.scopedPass(&.{}, now);
@@ -421,6 +430,7 @@ const Session = struct {
     }
 
     fn fullPass(self: *Session, now: Timestamp) !void {
+        self.wake_armed = false;
         const observed = try scan.snapshot(self.owner.work.allocator(), self.io, self.owner.share);
         if (self.owner.monitor) |*monitor| monitor.scanned(now);
         if (try self.advertised.unchanged(observed)) {
@@ -443,6 +453,7 @@ const Session = struct {
         errdefer {
             self.stamp = null;
             self.fast.clear();
+            self.wake_armed = false;
         }
         if (self.stamp) |*stamp| {
             stamp.check(self.io, self.owner.state, self.currentHistory()) catch |err| {
@@ -565,7 +576,7 @@ const Session = struct {
             const now: Timestamp = .now(self.io, .awake);
             if (now.compare(.gte, retry_deadline)) return;
             if (!self.full_batch_pending and now.compare(.gte, wait_deadline)) return;
-            const received = try self.serviceOne();
+            const received = try self.serviceOne(receive_poll_ms);
             if (!received and self.full_batch_pending) {
                 self.full_batch_pending = false;
                 return;
@@ -573,7 +584,22 @@ const Session = struct {
         }
     }
 
+    /// Borrow the descriptor only for the next wait. The following tick remains
+    /// the sole watcher consumer and can rebuild it after the wait has ended.
+    fn monitorReadinessFd(self: *Session) ?posix.fd_t {
+        if (!self.wake_armed) return null;
+        if (self.dirty) return null;
+        if (self.full_batch_pending) return null;
+        if (self.fast.baseline == null) return null;
+        if (self.fast.previousName() != null) return null;
+        if (!self.fastLinkReady()) return null;
+        const monitor = if (self.owner.monitor) |*value| value else return null;
+        const watcher = if (monitor.watcher) |*value| value else return null;
+        return watcher.readinessFd();
+    }
+
     fn drainBetweenPasses(self: *Session) !void {
+        errdefer self.wake_armed = false;
         const delay_ms = if (self.dirty) dirty_pass_delay_ms else idle_pass_delay_ms;
         const started: Timestamp = .now(self.io, .awake);
         const deadline = started.addDuration(.fromMilliseconds(delay_ms));
@@ -582,7 +608,18 @@ const Session = struct {
                 const now: Timestamp = .now(self.io, .awake);
                 if (now.compare(.gte, deadline)) return;
             }
-            const received = try self.serviceOne();
+            const received = if (self.monitorReadinessFd()) |fd| received: {
+                const now: Timestamp = .now(self.io, .awake);
+                const wake = try self.nextWake(fd, wakeReceiveTimeout(now, deadline));
+                switch (wake) {
+                    .readable => return,
+                    .tick => break :received false,
+                    .message => |message| {
+                        _ = try self.handleMessage(message, .reject);
+                        break :received true;
+                    },
+                }
+            } else try self.serviceOne(receive_poll_ms);
             if (!received and self.full_batch_pending) {
                 self.full_batch_pending = false;
                 return;
@@ -603,25 +640,41 @@ const Session = struct {
     }
 
     fn receiveOne(self: *Session, mode: ResponseMode) !?wire.Message {
-        const message = try self.nextMessage() orelse return null;
+        const message = try self.nextMessage(receive_poll_ms) orelse return null;
         return self.handleMessage(message, mode);
     }
 
-    fn serviceOne(self: *Session) !bool {
-        const message = try self.nextMessage() orelse return false;
+    fn serviceOne(self: *Session, timeout_ms: u32) !bool {
+        const message = try self.nextMessage(timeout_ms) orelse return false;
         _ = try self.handleMessage(message, .reject);
         return true;
     }
 
-    fn nextMessage(self: *Session) !?wire.Message {
-        const result = self.inbox.next(receive_poll_ms) catch |err| switch (err) {
+    fn nextMessage(self: *Session, timeout_ms: u32) !?wire.Message {
+        const result = self.inbox.next(timeout_ms) catch |err| switch (err) {
             error.EndOfStream => return error.RemoteClosed,
             else => |other| return other,
         };
-        const now: Timestamp = .now(self.io, .awake);
-        if (result != null) self.last_message = now;
-        try self.maintain(now);
+        try self.maintainReceive(result != null);
         return result;
+    }
+
+    fn nextWake(self: *Session, readiness_fd: posix.fd_t, timeout_ms: u32) !Wake {
+        const result = self.inbox.nextOrReadable(
+            timeout_ms,
+            readiness_fd,
+        ) catch |err| switch (err) {
+            error.EndOfStream => return error.RemoteClosed,
+            else => |other| return other,
+        };
+        try self.maintainReceive(result == .message);
+        return result;
+    }
+
+    fn maintainReceive(self: *Session, received: bool) !void {
+        const now: Timestamp = .now(self.io, .awake);
+        if (received) self.last_message = now;
+        try self.maintain(now);
     }
 
     fn maintain(self: *Session, now: Timestamp) !void {
@@ -653,6 +706,7 @@ const Session = struct {
         errdefer {
             self.stamp = null;
             self.fast.clear();
+            self.wake_armed = false;
         }
         var fixed: FixedBufferAllocator = .init(self.decode_storage);
         const decode = fixed.allocator();
@@ -750,7 +804,7 @@ const Session = struct {
     fn acquireLockWhileServing(self: *Session) !void {
         assert(!self.locked);
         while (!try self.owner.lock_file.tryLock(self.io, .exclusive)) {
-            _ = try self.serviceOne();
+            _ = try self.serviceOne(lock_receive_poll_ms);
         }
         self.locked = true;
     }
@@ -769,6 +823,7 @@ const Session = struct {
     }
 
     fn closeHistory(self: *Session) void {
+        self.wake_armed = false;
         self.fast.clear();
         self.stamp = null;
         if (self.history) |*history| {
@@ -830,7 +885,7 @@ pub fn run(
 
     try watch.openInitial();
     while (watch.link.received_through < watch.link.peer_max) {
-        _ = try watch.serviceOne();
+        _ = try watch.serviceOne(receive_poll_ms);
     }
     try watch.acquirePass();
     watch.resetWork();
@@ -863,6 +918,13 @@ fn fetchReceive(context: *anyopaque, gpa: Allocator) anyerror!wire.Message {
 fn checkResponseDeadline(started: Timestamp, now: Timestamp) !void {
     if (started.durationTo(now).toSeconds() < peer_stall_seconds) return;
     return error.PeerStalled;
+}
+
+fn wakeReceiveTimeout(now: Timestamp, deadline: Timestamp) u32 {
+    const remaining_ns = now.durationTo(deadline).toNanoseconds();
+    if (remaining_ns <= wake_receive_min_ms * std.time.ns_per_ms) return wake_receive_min_ms;
+    const rounded_ms = @divCeil(remaining_ns, std.time.ns_per_ms);
+    return @intCast(@min(@as(i64, receive_poll_ms), rounded_ms));
 }
 
 test "only stale responses and incomplete remote views retry" {
@@ -1029,6 +1091,7 @@ const TestWatch = struct {
             .full_batch_pending = false,
             .counts = .{},
             .dirty = false,
+            .wake_armed = false,
             .last_message = .zero,
             .last_ping = .zero,
             .fast = .{},
@@ -1180,6 +1243,8 @@ test "fast overwrite and matching echo skip scoped reconciliation" {
     const baseline_time: Timestamp = .now(testing.io, .awake);
     try harness.startBaseline(baseline_time);
     try harness.seedRemoteBaseline();
+    try harness.expectQuietTick(baseline_time);
+    try testing.expect(active.monitorReadinessFd() != null);
     var old_blocks: [64]bep.messages.BlockInfo = undefined;
     const old = try findAdvertisedRow(&active.advertised, "file.txt", &old_blocks);
     const old_hash: [32]u8 = old.blocks[0].hash[0..32].*;
@@ -1191,6 +1256,8 @@ test "fast overwrite and matching echo skip scoped reconciliation" {
     try testing.expectEqual(old.sequence + 1, active.fast.baseline.?.sequence);
     try testing.expectEqualStrings("file.txt", active.fast.previousName().?);
     try testing.expect(!active.fast.echo_received);
+    try testing.expect(active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() == null);
     try testing.expect(!active.dirty);
     try testing.expect(!active.locked);
     try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
@@ -1219,6 +1286,7 @@ test "fast overwrite and matching echo skip scoped reconciliation" {
     try harness.acceptLocalEcho("file.txt");
     try testing.expect(active.dirty);
     try testing.expect(active.fast.echo_received);
+    try testing.expect(active.monitorReadinessFd() == null);
     const pack_end = active.currentHistory().pack.end;
     const writer_echo = harness.writer.written().len;
 
@@ -1238,6 +1306,51 @@ test "fast overwrite and matching echo skip scoped reconciliation" {
     try testing.expectEqual(@as(u64, 0), active.counts.sent);
     try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try expectBackingCurrent(active);
+    try testing.expect(active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() != null);
+}
+
+test "wake readiness waits for quiet after ordinary and full work" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline);
+    try harness.seedRemoteBaseline();
+    try testing.expect(active.monitorReadinessFd() == null);
+
+    try harness.expectQuietTick(baseline.addDuration(.fromSeconds(2)));
+    try testing.expect(active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() != null);
+    active.dirty = true;
+    try testing.expect(active.monitorReadinessFd() == null);
+    active.dirty = false;
+    active.full_batch_pending = true;
+    try testing.expect(active.monitorReadinessFd() == null);
+    active.full_batch_pending = false;
+    try testing.expect(active.monitorReadinessFd() != null);
+
+    try writeTestFile(harness.share.dir, "first.txt", "first");
+    try active.tickAt(baseline.addDuration(.fromSeconds(4)));
+    try testing.expect(!active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() == null);
+    try writeTestFile(harness.share.dir, "second.txt", "second");
+    try active.tickAt(baseline.addDuration(.fromSeconds(6)));
+    try testing.expect(!active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() == null);
+
+    try harness.expectQuietTick(baseline.addDuration(.fromSeconds(8)));
+    try testing.expect(active.monitorReadinessFd() != null);
+    try active.tickAt(baseline.addDuration(.fromSeconds(301)));
+    try testing.expect(!active.wake_armed);
+    try testing.expect(active.monitorReadinessFd() == null);
+    try harness.expectQuietTick(baseline.addDuration(.fromSeconds(302)));
+    try testing.expect(active.monitorReadinessFd() != null);
+    active.closeHistory();
+    try testing.expect(!active.wake_armed);
 }
 
 test "one hinted create rejects the overwrite shortcut and uses scoped reconcile" {
@@ -1996,6 +2109,17 @@ test "unsolicited responses are rejected outside fetchReceive" {
     try testing.expectEqual(.MESSAGE_TYPE_RESPONSE, delivered.kind);
     try testing.expectEqualStrings("abc", delivered.body);
     try testing.expectError(error.ResponseIdMismatch, ResponseMode.reject.dispatch(message));
+}
+
+test "wake receive timeout rounds up and avoids zero-duration polls" {
+    const deadline: Timestamp = .fromNanoseconds(2_000_000_000);
+    try testing.expectEqual(1000, wakeReceiveTimeout(.zero, deadline));
+    try testing.expectEqual(1000, wakeReceiveTimeout(.fromNanoseconds(1_000_999_999), deadline));
+    try testing.expectEqual(999, wakeReceiveTimeout(.fromNanoseconds(1_001_000_000), deadline));
+    try testing.expectEqual(3, wakeReceiveTimeout(.fromNanoseconds(1_997_000_001), deadline));
+    try testing.expectEqual(2, wakeReceiveTimeout(.fromNanoseconds(1_998_000_000), deadline));
+    try testing.expectEqual(2, wakeReceiveTimeout(.fromNanoseconds(1_999_000_001), deadline));
+    try testing.expectEqual(2, wakeReceiveTimeout(deadline, deadline));
 }
 
 test "response wait deadline expires at peer_stall_seconds despite traffic" {

@@ -95,7 +95,7 @@ These are observations from one stock deployment and a target for a disposable w
 
 On Linux, `syncomatic-pull --sync CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` dials a fixed loopback port. `--listen ...` accepts one connection there instead. These one-shot modes keep one bounded nested two-way round with stock Syncthing over `127.0.0.1` TLS using a pinned leaf and `bep/1.0` ALPN. Each session uses a fresh local index ID and no peer cursor. It receives the peer's full index and announces its complete local index.
 
-The Linux-only `--watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` mode dials stock Syncthing v2.2.0 on loopback `127.0.0.1`. It uses TLS with a pinned leaf and `bep/1.0` ALPN. It keeps one PID and one TLS connection across local changes and remote updates. A pass waits 1 s when dirty or 2 s otherwise, unless full stock batches continue arriving. Between passes, 1 s receive polls and 30 s pings watch for messages. A silent peer fails after 180 s, and each block response wait has its own 180 s deadline even while other traffic arrives.
+The Linux-only `--watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR STATE_DIR` mode dials stock Syncthing v2.2.0 on loopback `127.0.0.1`. It uses TLS with a pinned leaf and `bep/1.0` ALPN. It keeps one PID and one TLS connection across local changes and remote updates. The normal delay is 1 s for a dirty session and 2 s otherwise. Full stock batches extend the wait. After a quiet tick, filesystem activity can wake a clean session early. Between passes, 1 s receive polls and 30 s pings watch for messages. A silent peer fails after 180 s, and each block response wait has its own 180 s deadline even while other traffic arrives.
 
 Before the first offline pass the CLI enables `Folder.monitor`, a `Monitor` over the git-pinned `stdx.fswatch` that fails on startup rather than degrading. Every connected tick runs `Monitor.plan` under `edit.lock` after generation and binding-marker checks, draining bounded watcher batches. A `.quiet` plan on a clean session releases `edit.lock` and prints the usual tick line with zero counters. A `.quiet` plan on a dirty session reconciles saved rows with an empty scope and no filesystem scan, falling back to full only when a remote action needs one.
 
@@ -292,6 +292,22 @@ For the repeated overwrite test, add `SYNCOMATIC_100K_REPEAT=1` to `TestWatchHun
 On Linux arm64 with stock v2.2.0, the fast `93e3708` binary read 76,026,055 logical bytes in 4,665 calls for the first 20-byte overwrite and echo. The point update read 9,817 bytes in 24 calls. The destination first matched after 3.150 s and 1.851 s respectively. The baseline ran under memory pressure. Do not infer a general speedup from this pair.
 
 The repeated run took 526.09 s. Payloads ranged from 20 to 143,360 bytes, with growth, a same-size replacement and a shrink. The seven changes read 3,444 to 296,641 bytes each. Median visibility was 1.900 s. The subsequent stock edit still read 206,752,631 bytes on the client. Restart transferred nothing. `src/pull/overwrite_test.zig` compares prepared rows and aggregate counts with ordinary scoped reconciliation.
+
+### Watch latency on Linux
+
+Only a clean session with a valid overwrite baseline and no outstanding echo can use an early wake. An ordinary reconciliation or full scan disables it until the next clean, quiet tick. This limits repeated full scans during temporary file churn. A point update retains eligibility after its echo.
+
+`Inbox` waits for the peer frame or a readable watcher descriptor. It allows 20 ms for adjacent hints and preserves a partial peer frame. Only the monitor consumes events under `edit.lock`. Lock retries service peer traffic at 50 ms intervals.
+
+The readiness probe depends on Zig 0.17.1 `Io.Threaded`. A finite `operateTimeout` polls the descriptor before an empty read returns zero without a syscall to read data. On a runtime upgrade, run the quiet descriptor and unread data tests in `src/pull/inbox.zig`.
+
+For the small control, run `zig build pull -Doptimize=fast` from the repository root. From `tools/bepref`, run `SYNCOMATIC_WAKE=1 SYNCOMATIC_PULL="$PWD/../../zig-out/bin/syncomatic-pull" go test -v -count=1 -run '^TestWatchWake$' ./interop`. The test polls at 50 ms intervals. It measures the first client report with one sent row separately from exact bytes at the destination.
+
+Against `4bf19d1`, the first five 1 KiB overwrites on the 100-file fixture showed a median client report time of 50 ms versus 2,050 ms. Exact stock bytes appeared after 1,050 ms versus 3,050 ms. These are poll observations, not transport timings. Both versions processed 100 temporary writes in five seconds without a row transfer. The wake version ran three ticks instead of two and read 23,238 logical bytes instead of 19,108. Both recorded zero CPU ticks in that window. A subsequent tracked edit reached stock in 2.100 s on the wake version.
+
+The same seven overwrites on the 100k fixture above reached the destination in 1.050 to 1.051 s each. The median was 1.051 s versus 1.900 s. The first edit and echo read 9,804 logical bytes in 24 calls. The longest read total was 296,628 bytes. The first stage took 7.344 s with the quiet ticks and tree checks. Restart transferred nothing. A stock edit still cost the client 204,741,185 logical bytes.
+
+A poll can return just before its timeout. A third one-second wait extended five idle ticks to 13.998 s in the first test. The final wait now uses the time left before the deadline, with a 2 ms minimum. Five idle ticks took 10.005 s versus 10.001 s, with 20 read calls and zero CPU ticks in both runs.
 
 ### Writer contract
 
