@@ -9,13 +9,16 @@
 //!
 //! A native monitor gates idle passes. Quiet ticks skip the scan; path hints
 //! refresh their prefixes, while ticks with full demand run a complete exact
-//! scan in the Folder's Workspace. A scoped pass opens a fresh History
-//! under the same held lock and falls back to a full reconcile when its scope
-//! or remote actions are ambiguous. Unchanged scans keep the open History and
-//! advertised snapshot; only changed observations reopen it. History's Store
-//! and Pack use persistent reclaiming storage, while transient rows share its
-//! Workspace. The independent advertised snapshot survives work resets
-//! and failed passes. Receive and decode scratch remain separate during
+//! scan in the Folder's Workspace. A scoped pass reuses its History while a
+//! stamp confirms that the private backing files have not changed, or opens a
+//! fresh History under the same held lock when no stamp is available. Ambiguous
+//! scope or remote actions still fall back to a full reconcile. Unchanged scans
+//! keep the open History and advertised snapshot; only changed observations
+//! reopen it. Incoming index batches check and refresh the stamp between
+//! passes; reconciliation invalidates it until the post-sweep recapture.
+//! History's Store and Pack use persistent reclaiming storage, while transient
+//! rows share its Workspace. The independent advertised snapshot survives work
+//! resets and failed passes. Receive and decode scratch remain separate during
 //! interleaved block-fetch traffic.
 
 const std = @import("std");
@@ -34,6 +37,7 @@ const stdio = @import("stdx").stdio;
 const testingx = @import("testingx");
 
 const advertised_mod = @import("advertised.zig");
+const Backing = @import("backing.zig").Backing;
 const blocks = @import("blocks.zig");
 const collect = @import("collect.zig");
 const Folder = @import("folder.zig").Folder;
@@ -99,6 +103,7 @@ const Session = struct {
     inbox: Inbox,
     channel: blocks.Channel,
     history: ?History,
+    stamp: ?Backing,
     locked: bool,
     link: watch_protocol.Link,
     local_generation: u64,
@@ -129,6 +134,7 @@ const Session = struct {
             .inbox = undefined,
             .channel = .init(reader, writer, owner.folder),
             .history = null,
+            .stamp = null,
             .locked = false,
             .link = undefined,
             .local_generation = 0,
@@ -192,6 +198,9 @@ const Session = struct {
     }
 
     fn reconcilePass(self: *Session, input: ReconcileInput) !void {
+        // Interleaved incoming rows must never be compared with a pre-pass stamp.
+        self.stamp = null;
+        errdefer self.stamp = null;
         defer self.releaseLock();
         self.dirty = false;
         const remote = try watch_protocol.effective(self.currentHistory());
@@ -203,6 +212,7 @@ const Session = struct {
         }
         const files = try self.reconcileInput(input, remote);
         _ = try collect.sweep(self.owner.work.allocator(), self.io, self.currentHistory());
+        self.stamp = try .capture(self.io, self.owner.state, self.currentHistory());
         // A blocked peer must not exclude cooperative local writers.
         self.releaseLock();
         var candidate: advertised_mod.Snapshot = try .init(self.gpa, files);
@@ -287,6 +297,7 @@ const Session = struct {
 
     fn tickAt(self: *Session, now: Timestamp) !void {
         assert(self.history != null);
+        errdefer self.stamp = null;
         try self.acquirePass();
         errdefer self.releaseLock();
         self.resetWork();
@@ -354,8 +365,16 @@ const Session = struct {
         now: Timestamp,
     ) !void {
         // Prefixes stay in work until the scoped reconcile has consumed them.
-        self.closeHistory();
-        self.history = try self.owner.openHistory(self.owner.work.allocator());
+        errdefer self.stamp = null;
+        if (self.stamp) |*stamp| {
+            stamp.check(self.io, self.owner.state, self.currentHistory()) catch |err| {
+                self.closeHistory();
+                return err;
+            };
+        } else {
+            self.closeHistory();
+            self.history = try self.owner.openHistory(self.owner.work.allocator());
+        }
         self.reconcilePass(.{ .scoped = prefixes }) catch |err| switch (err) {
             error.FullScanRequired => {
                 try self.renewHistory();
@@ -442,10 +461,14 @@ const Session = struct {
     }
 
     fn handleMessage(self: *Session, message: wire.Message, mode: ResponseMode) !?wire.Message {
+        errdefer self.stamp = null;
         var fixed: FixedBufferAllocator = .init(self.decode_storage);
         const decode = fixed.allocator();
         switch (message.kind) {
             .MESSAGE_TYPE_INDEX, .MESSAGE_TYPE_INDEX_UPDATE => {
+                if (self.stamp) |*stamp| {
+                    try stamp.check(self.io, self.owner.state, self.currentHistory());
+                }
                 const view = try sync_session.decodeIndex(message, decode);
                 self.full_batch_pending = batchMayContinue(view.files);
                 fixed.reset();
@@ -462,6 +485,15 @@ const Session = struct {
                     message,
                     fixed.allocator(),
                 );
+                // A null stamp marks an interleaved reconcile, whose post-sweep
+                // capture will include both local and incoming mutations.
+                if (self.stamp != null) {
+                    self.stamp = try .capture(
+                        self.io,
+                        self.owner.state,
+                        self.currentHistory(),
+                    );
+                }
                 self.counts.received = math.add(
                     u64,
                     self.counts.received,
@@ -539,6 +571,7 @@ const Session = struct {
     }
 
     fn closeHistory(self: *Session) void {
+        self.stamp = null;
         if (self.history) |*history| {
             history.dropScratch();
             history.deinit();
@@ -716,6 +749,13 @@ fn findAdvertisedRow(
     return snapshot.find(name, block_storage) orelse error.TestUnexpectedResult;
 }
 
+fn expectBackingCurrent(active: *Session) !void {
+    if (active.stamp) |*stamp| {
+        return stamp.check(active.io, active.owner.state, active.currentHistory());
+    }
+    return error.TestUnexpectedResult;
+}
+
 fn encodeWatchUpdate(
     arena: Allocator,
     previous: i64,
@@ -774,6 +814,7 @@ const TestWatch = struct {
             .inbox = undefined,
             .channel = .init(&self.reader, &self.writer.writer, self.owner.folder),
             .history = null,
+            .stamp = null,
             .locked = false,
             .link = .{
                 .peer_index_id = 1,
@@ -882,6 +923,38 @@ test "unchanged idle ticks keep persistent history without work growth" {
         try testing.expectEqual(advertised_count, active.advertised.count());
         try testing.expectEqual(Counts{}, active.counts);
     }
+}
+
+test "scoped pass retains History journal stats across successful passes" {
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    try harness.prepareFirstPass();
+    const active = &harness.session;
+    const journal_bytes = active.currentHistory().store.stats.journal_bytes;
+    try testing.expect(journal_bytes > 0);
+    try expectBackingCurrent(active);
+
+    // A no-change scoped pass writes no journal records. Retaining the
+    // logical write total proves that it did not reopen and reset Store.stats.
+    try active.acquirePass();
+    errdefer active.releaseLock();
+    active.resetWork();
+    try active.scopedPass(&.{}, .now(testing.io, .awake));
+
+    try testing.expect(!active.locked);
+    try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
+    try testing.expectEqual(journal_bytes, active.currentHistory().store.stats.journal_bytes);
+    try expectBackingCurrent(active);
+
+    // Without a stamp the same no-change pass conservatively reopens History.
+    active.stamp = null;
+    try active.acquirePass();
+    active.resetWork();
+    try active.scopedPass(&.{}, .now(testing.io, .awake));
+    try testing.expectEqual(@as(u64, 0), active.currentHistory().store.stats.journal_bytes);
+    try expectBackingCurrent(active);
 }
 
 test "changed local tick reuses work observation and replaces the snapshot" {
@@ -1036,6 +1109,38 @@ test "changed tick propagates History reopen errors after releasing the lock" {
     try testing.expectEqual(@as(i64, 4), previous.size);
 }
 
+test "scoped backing failure closes History without announcement" {
+    try requireLinux();
+    var harness: TestWatch = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try writeTestFile(harness.share.dir, "file.txt", "same");
+    const active = &harness.session;
+    const baseline: Timestamp = .now(testing.io, .awake);
+    try harness.startBaseline(baseline);
+    const writer_length = harness.writer.written().len;
+    // A fresh reopen accepts this metadata, but the retained-handle stamp must not.
+    const pack_file = active.currentHistory().pack.file;
+    const mode = (try pack_file.stat(testing.io)).permissions.toMode();
+    try pack_file.setPermissions(testing.io, .fromMode(mode ^ 0o100));
+    try writeTestFile(harness.share.dir, "file.txt", "diff");
+
+    try testing.expectError(
+        error.HistoryBackingChanged,
+        active.tickAt(baseline.addDuration(.fromSeconds(2))),
+    );
+
+    try testing.expect(!active.locked);
+    try testing.expect(active.history == null);
+    try testing.expect(active.stamp == null);
+    try testing.expectEqual(@as(usize, 0), active.owner.storage.live);
+    try testing.expectEqual(writer_length, harness.writer.written().len);
+    var blocks_storage: [64]bep.messages.BlockInfo = undefined;
+    const previous = try findAdvertisedRow(&active.advertised, "file.txt", &blocks_storage);
+    try testing.expectEqual(@as(i64, 1), previous.sequence);
+    try testing.expectEqual(@as(i64, 4), previous.size);
+}
+
 test "snapshot and persistent history survive work overwrite and failed announce" {
     var harness: TestWatch = undefined;
     try harness.init();
@@ -1077,6 +1182,7 @@ test "snapshot and persistent history survive work overwrite and failed announce
     const writer_length = harness.writer.written().len;
     try testing.expectError(error.InvalidSequence, active.reconcilePass(.{ .full = null }));
     active.link = saved_link;
+    try testing.expect(active.stamp == null);
     try testing.expect(!active.locked);
     try testing.expectEqual(writer_length, harness.writer.written().len);
     var failed_blocks: [64]bep.messages.BlockInfo = undefined;
@@ -1087,6 +1193,7 @@ test "snapshot and persistent history survive work overwrite and failed announce
 
     try active.renewHistory();
     try active.reconcileWithRetry(null);
+    try expectBackingCurrent(active);
     try testing.expect(!active.locked);
     try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(active.owner.storage.live > 0);
@@ -1222,6 +1329,7 @@ test "hinted hardlink edit falls back to full and replaces the snapshot" {
     try testing.expectEqual(@as(usize, 0), active.owner.work.fixed.end_index);
     try testing.expect(harness.writer.written().len > writer_length);
     try testing.expectEqual(@as(u64, 2), active.counts.sent);
+    try expectBackingCurrent(active);
 
     var new_first_blocks: [64]bep.messages.BlockInfo = undefined;
     const new_first = try findAdvertisedRow(
@@ -1251,8 +1359,14 @@ test "interleaved index accepts preserve caller rows and existing history scratc
     defer harness.deinit();
     try harness.prepareFirstPass();
     const active = &harness.session;
+    active.stamp = null;
     try mirror.replace(active.currentHistory(), 1, 0, &.{});
     active.resetWork();
+    active.stamp = try .capture(
+        active.io,
+        active.owner.state,
+        active.currentHistory(),
+    );
 
     const work = active.owner.work.allocator();
     const expected: [64]u8 = @splat(0x5a);
@@ -1270,6 +1384,8 @@ test "interleaved index accepts preserve caller rows and existing history scratc
     defer messages.deinit();
 
     for (1..3) |sequence| {
+        // reconcilePass clears the stamp before any incoming row can interleave.
+        if (sequence == 2) active.stamp = null;
         row.sequence = @intCast(sequence);
         const message = try encodeWatchUpdate(
             messages.allocator(),
@@ -1284,6 +1400,13 @@ test "interleaved index accepts preserve caller rows and existing history scratc
         try testing.expectEqual(scratch.len, active.currentHistory().object_scratch.?.len);
         try testing.expectEqual(@as(i64, @intCast(sequence)), active.link.received_through);
         try testing.expectEqual(@as(u64, @intCast(sequence)), active.counts.received);
+        if (sequence == 1) {
+            // An accept between passes refreshes the stamp it just validated.
+            try expectBackingCurrent(active);
+        } else {
+            // An interleaved accept leaves capture to the post-sweep pass end.
+            try testing.expect(active.stamp == null);
+        }
     }
     try testing.expect(active.dirty);
 }

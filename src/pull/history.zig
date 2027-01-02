@@ -40,6 +40,7 @@ const auto_sweep_bytes_threshold: u64 = 128 * 1024 * 1024;
 // Smaller than the 1024-change journal limit so a failed later chunk leaves a
 // bounded prefix.
 const local_batch_rows: usize = 512;
+const ordered_scan_threshold: u32 = 1024;
 const folder_size_max: u32 = 4096;
 const identity_size_max: u32 = 16 * 1024;
 const identity_filename = "history.identity";
@@ -94,6 +95,88 @@ pub const History = struct {
             const index_value: usize = @intCast(self.filled);
             assert(index_value < self.files.len);
             self.files[index_value] = file;
+            self.filled += 1;
+        }
+    };
+
+    const ScanDescriptor = struct {
+        offset: u32,
+        ordinal: u32,
+        digest: pack_mod.Digest,
+
+        fn lessThan(_: void, left: ScanDescriptor, right: ScanDescriptor) bool {
+            if (left.offset == right.offset) return left.ordinal < right.ordinal;
+            return left.offset < right.offset;
+        }
+    };
+
+    const ScanGatherContext = struct {
+        pack: *const pack_mod.Pack,
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+        descriptors: []ScanDescriptor,
+        filled: u32 = 0,
+        failure: ?anyerror = null,
+
+        fn callback(
+            opaque_context: *anyopaque,
+            path: []const u8,
+            device: u8,
+            entry: *const index.Entry,
+        ) void {
+            _ = path;
+            const self: *ScanGatherContext = @ptrCast(@alignCast(opaque_context));
+            if (device != self.device) return;
+            if (self.failure != null) return;
+            if (self.filled >= self.limit) {
+                self.failure = self.limit_error;
+                return;
+            }
+
+            const descriptor_index: usize = @intCast(self.filled);
+            assert(descriptor_index < self.descriptors.len);
+            const offset = self.pack.offsetForOrdering(entry.revision.block_hash) catch |err| {
+                self.failure = err;
+                return;
+            };
+            self.descriptors[descriptor_index] = .{
+                .offset = offset,
+                .ordinal = self.filled,
+                .digest = entry.revision.block_hash,
+            };
+            self.filled += 1;
+        }
+    };
+
+    const ScanCheckContext = struct {
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+        files: []const FileInfo,
+        filled: u32 = 0,
+        failure: ?anyerror = null,
+
+        fn callback(
+            opaque_context: *anyopaque,
+            path: []const u8,
+            device: u8,
+            entry: *const index.Entry,
+        ) void {
+            const self: *ScanCheckContext = @ptrCast(@alignCast(opaque_context));
+            if (device != self.device) return;
+            if (self.failure != null) return;
+            if (self.filled >= self.limit) {
+                self.failure = self.limit_error;
+                return;
+            }
+
+            const file_index: usize = @intCast(self.filled);
+            assert(file_index < self.files.len);
+            validateObject(&self.files[file_index], path, entry) catch |err| {
+                self.failure = err;
+                return;
+            };
             self.filled += 1;
         }
     };
@@ -285,6 +368,28 @@ pub const History = struct {
             &.{}
         else
             try self.arena.alloc(FileInfo, capacity_size);
+        if (capacity < ordered_scan_threshold) {
+            return self.scanSlotDirect(files, device, limit, limit_error);
+        }
+
+        // This optional storage allocation must not consume the transient result arena.
+        const descriptors = self.pack.entries.allocator.alloc(
+            ScanDescriptor,
+            capacity_size,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return self.scanSlotDirect(files, device, limit, limit_error),
+        };
+        defer self.pack.entries.allocator.free(descriptors);
+        return self.scanSlotOrdered(files, descriptors, device, limit, limit_error);
+    }
+
+    fn scanSlotDirect(
+        self: *History,
+        files: []FileInfo,
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+    ) ![]FileInfo {
         var context: ScanContext = .{
             .history = self,
             .device = device,
@@ -298,6 +403,54 @@ pub const History = struct {
         });
         if (context.failure) |err| return err;
         const length: usize = @intCast(context.filled);
+        return files[0..length];
+    }
+
+    fn scanSlotOrdered(
+        self: *History,
+        files: []FileInfo,
+        descriptors: []ScanDescriptor,
+        device: u8,
+        limit: u32,
+        limit_error: anyerror,
+    ) ![]FileInfo {
+        var gather: ScanGatherContext = .{
+            .pack = &self.pack,
+            .device = device,
+            .limit = limit,
+            .limit_error = limit_error,
+            .descriptors = descriptors,
+        };
+        self.store.view().scan("", .{
+            .context = &gather,
+            .callback = ScanGatherContext.callback,
+        });
+        if (gather.failure) |err| return err;
+
+        const gathered = descriptors[0..@intCast(gather.filled)];
+        mem.sort(ScanDescriptor, gathered, {}, ScanDescriptor.lessThan);
+        var window: pack_mod.Window = .empty;
+        for (gathered) |descriptor| {
+            const ordinal: usize = @intCast(descriptor.ordinal);
+            assert(ordinal < files.len);
+            files[ordinal] = try self.decodeObjectWindowed(descriptor.digest, &window);
+        }
+
+        // Borrowed callback values cannot survive the sort, so bind every decoded
+        // row to its path and sequence in an independent path-order scan.
+        var check: ScanCheckContext = .{
+            .device = device,
+            .limit = limit,
+            .limit_error = limit_error,
+            .files = files,
+        };
+        self.store.view().scan("", .{
+            .context = &check,
+            .callback = ScanCheckContext.callback,
+        });
+        if (check.failure) |err| return err;
+        assert(check.filled == gather.filled);
+        const length: usize = @intCast(check.filled);
         return files[0..length];
     }
 
@@ -372,22 +525,25 @@ pub const History = struct {
         entry: *const index.Entry,
         window: *pack_mod.Window,
     ) !FileInfo {
+        const file = try self.decodeObjectWindowed(entry.revision.block_hash, window);
+        try validateObject(&file, path, entry);
+        return file;
+    }
+
+    fn decodeObjectWindowed(
+        self: *History,
+        digest: pack_mod.Digest,
+        window: *pack_mod.Window,
+    ) !FileInfo {
         const scratch = try self.objectScratch();
         // The pack verifies the payload SHA-256 against the index digest every time.
-        const bytes = try self.pack.readWindow(
-            entry.revision.block_hash,
-            scratch,
-            window,
-        );
+        const bytes = try self.pack.readWindow(digest, scratch, window);
 
         // Reuse the encoded-object buffer across rows, so decoded strings and bytes must be copied.
         var reader: Io.Reader = .fixed(bytes);
         const options: pb.DecodeOptions = .{ .validate_utf8 = true };
         const decoded = try pb.decodeLeaky(bep.messages.FileInfo, self.arena, &reader, options);
         const file: FileInfo = try .fromWire(self.arena, decoded);
-        if (!mem.eql(u8, file.name, path)) return error.ObjectNameMismatch;
-        const sequence = try validateFile(file);
-        if (sequence != entry.sequence) return error.SequenceMismatch;
         return file;
     }
 
@@ -692,6 +848,12 @@ fn validateFile(file: FileInfo) !u64 {
     if (file.size < 0) return error.InvalidFile;
     if (file.sequence <= 0) return error.InvalidSequence;
     return @intCast(file.sequence);
+}
+
+fn validateObject(file: *const FileInfo, path: []const u8, entry: *const index.Entry) !void {
+    if (!mem.eql(u8, file.name, path)) return error.ObjectNameMismatch;
+    const sequence = try validateFile(file.*);
+    if (sequence != entry.sequence) return error.SequenceMismatch;
 }
 
 fn validateLocalScan(arena: Allocator, files: []const FileInfo) !void {
@@ -1097,12 +1259,20 @@ fn oldIdentityBytes(arena: Allocator, share: Io.Dir) ![]u8 {
     return identity;
 }
 
-// Batch synthetic objects so scale coverage does not sync every append.
-fn populateSynthetic(history: *History, names: [][32]u8, changes: []index.Change) !void {
-    assert(names.len >= max_files);
+// Batch in reverse path order so scale coverage exercises ordered payload reads.
+fn populateSynthetic(
+    history: *History,
+    names: [][32]u8,
+    changes: []index.Change,
+    count: usize,
+) !void {
+    assert(names.len >= count);
+    assert(count > 0);
+    assert(count <= max_files);
     assert(changes.len > 0);
     var change_count: usize = 0;
-    for (0..max_files) |file_index| {
+    for (0..count) |pack_index| {
+        const file_index = count - 1 - pack_index;
         const name = try mem.print(&names[file_index], "file-{d:0>4}", .{file_index});
         var file = testFile(name, @intCast(file_index + 1));
         if (file_index % 4 == 3) {
@@ -1126,6 +1296,25 @@ fn populateSynthetic(history: *History, names: [][32]u8, changes: []index.Change
         try history.pack.sync();
         try history.store.apply(changes[0..change_count]);
     }
+}
+
+fn expectLocalEntryError(
+    history: *History,
+    path: []const u8,
+    replacement: index.Entry,
+    expected: anyerror,
+) !void {
+    const original = history.store.view().get(path, local_slot) orelse
+        return error.TestUnexpectedResult;
+    var changes = [_]index.Change{.{
+        .path = path,
+        .device = local_slot,
+        .value = replacement,
+    }};
+    try history.store.apply(&changes);
+    try testing.expectError(expected, history.load());
+    changes[0].value = original;
+    try history.store.apply(&changes);
 }
 
 test "Store and Pack storage survives overwriting the transient workspace" {
@@ -1287,7 +1476,7 @@ test "reopen preserves full objects, tombstones, and pending transitions" {
     try testing.expect((try history.pending()) == null);
 }
 
-test "4096 tracked paths including tombstones fit repeated loads in 128 MiB" {
+test "4096 anti-correlated paths including tombstones fit repeated loads in 128 MiB" {
     var state = testing.tmpDir(.{ .access_sub_paths = true });
     defer state.cleanup();
     var share = testing.tmpDir(.{ .access_sub_paths = true });
@@ -1315,7 +1504,7 @@ test "4096 tracked paths including tombstones fit repeated loads in 128 MiB" {
             share.dir,
         );
         defer history.deinit();
-        try populateSynthetic(&history, names, changes);
+        try populateSynthetic(&history, names, changes, file_count);
     }
 
     var history: History = try .open(
@@ -1353,6 +1542,65 @@ test "4096 tracked paths including tombstones fit repeated loads in 128 MiB" {
     }};
     try history.store.apply(&extra_change);
     try testing.expectError(error.TooManyFiles, history.load());
+}
+
+test "large ordered scans preserve validation and allocation fallback" {
+    var state = testing.tmpDir(.{ .access_sub_paths = true });
+    defer state.cleanup();
+    var share = testing.tmpDir(.{ .access_sub_paths = true });
+    defer share.cleanup();
+    try makeShareMarker(share.dir);
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var storage: watch_memory.Storage = .init(testing.allocator, 16 * 1024 * 1024);
+    defer storage.deinit();
+    var history: History = try .openWithStorage(
+        storage.allocator(),
+        arena.allocator(),
+        testing.io,
+        state.dir,
+        test_local_id,
+        test_peer_id,
+        "interop",
+        share.dir,
+    );
+    defer history.deinit();
+
+    const count: usize = @intCast(ordered_scan_threshold);
+    const names = try testing.allocator.alloc([32]u8, count);
+    defer testing.allocator.free(names);
+    const changes = try testing.allocator.alloc(index.Change, 1024);
+    defer testing.allocator.free(changes);
+    try populateSynthetic(&history, names, changes, count);
+
+    const storage_live = storage.live;
+    const files = try history.load();
+    try testing.expectEqual(count, files.len);
+    try testing.expectEqualStrings("file-0000", files[0].name);
+    try testing.expectEqualStrings("file-1023", files[count - 1].name);
+    try testing.expectEqual(@as(i64, 1), files[0].sequence);
+    try testing.expectEqual(@as(i64, 1024), files[count - 1].sequence);
+    try testing.expectEqual(storage_live, storage.live);
+
+    const original = history.store.view().get("file-0512", local_slot).?;
+    var wrong_sequence = original;
+    wrong_sequence.sequence += 1;
+    try expectLocalEntryError(&history, "file-0512", wrong_sequence, error.SequenceMismatch);
+    var missing = original;
+    missing.revision.block_hash = @splat(0xff);
+    try expectLocalEntryError(&history, "file-0512", missing, error.MissingObject);
+
+    // A second reference must still be read before the independent name check.
+    const duplicate = history.store.view().get("file-0513", local_slot).?;
+    try expectLocalEntryError(&history, "file-0512", duplicate, error.ObjectNameMismatch);
+
+    const storage_limit = storage.limit;
+    storage.limit = storage.live;
+    const fallback = try history.load();
+    storage.limit = storage_limit;
+    try testing.expectEqual(count, fallback.len);
+    try testing.expectEqualStrings("file-0000", fallback[0].name);
+    try testing.expectEqualStrings("file-1023", fallback[count - 1].name);
 }
 
 test "open rejects device, folder, and share identity mismatches without resetting" {

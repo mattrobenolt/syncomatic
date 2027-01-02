@@ -139,6 +139,19 @@ pub const Pack = struct {
         return self.entries.contains(digest);
     }
 
+    /// Return a checked payload offset for scan ordering without reading bytes.
+    /// Callers must still use `readWindow` to verify every payload.
+    pub fn offsetForOrdering(self: *const Pack, digest: Digest) !u32 {
+        try self.ensureReady();
+        const location = self.entries.get(digest) orelse return error.MissingObject;
+        if (self.end > max_bytes) return error.CorruptPack;
+        if (location.offset > self.end) return error.CorruptPack;
+        const payload_offset = location.offset + @as(u64, header_size);
+        if (payload_offset > self.end) return error.CorruptPack;
+        if (location.size > self.end - payload_offset) return error.CorruptPack;
+        return @intCast(payload_offset);
+    }
+
     /// Append one payload, or return the existing digest when already present.
     /// This does not sync; call `sync` before publishing a Store reference.
     pub fn put(self: *Pack, bytes: []const u8) !Digest {

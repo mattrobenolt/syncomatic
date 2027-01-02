@@ -882,7 +882,7 @@ pub fn reconcileObserved(
 
 /// Persist one scoped local observation when every remote action stays `keep`.
 ///
-/// The caller holds edit.lock and a fresh History after a successful pass.
+/// The caller holds edit.lock and a retained, backing-checked History after a successful pass.
 /// Pending recovery, ignored transitions, remote applies, and share mutations
 /// require the full path, so encountering one returns `error.FullScanRequired`
 /// before any durable change. The exclusively owned `remote` slice is

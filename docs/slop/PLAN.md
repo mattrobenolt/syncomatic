@@ -99,13 +99,13 @@ The Linux-only `--watch CERT_PEM KEY_PEM PEER_DEVICE_ID PORT FOLDER SHARE_DIR ST
 
 Before the first offline pass the CLI enables `Folder.monitor`, a `Monitor` over the git-pinned `stdx.fswatch` that fails on startup rather than degrading. Every connected tick runs `Monitor.plan` under `edit.lock` after generation and binding-marker checks, draining bounded watcher batches. A `.quiet` plan on a clean session releases `edit.lock` and prints the usual tick line with zero counters. A `.quiet` plan on a dirty session reconciles saved rows with an empty scope and no filesystem scan, falling back to full only when a remote action needs one.
 
-Path and subtree hints become a `.paths` plan of bounded, validated, deduplicated prefixes in the work arena, retaining unchanged rows outside them. A scoped pass opens a fresh `History` under the held lock and persists local changes only while every remote action stays `keep` and no pending recovery, ignored transition, apply or other ambiguity exists. Otherwise it returns `FullScanRequired` and the caller runs a full scan. Hint overflow or invalid hints, `.rescan`, missing or non-directory ancestors, invalid baseline rows or ignored live rows, overlapping prefixes, missing live parents and any regular file with `nlink > 1` seen during scoped inspection also force a full scan.
+Path and subtree hints become a `.paths` plan of bounded, validated, deduplicated prefixes in the work arena, retaining unchanged rows outside them. Under the lock, a scoped pass checks the open `History` against the private files. It persists local changes only if all remote actions stay `keep` and no recovery, ignore transition or ambiguity requires a full scan. Otherwise it returns `FullScanRequired` and the caller runs a full scan. Hint overflow or invalid hints, `.rescan`, missing or non-directory ancestors, invalid baseline rows or ignored live rows, overlapping prefixes, missing live parents and any regular file with `nlink > 1` seen during scoped inspection also force a full scan.
 
 A `.full` plan runs a full scan, as do the first tick, every 300 s on the monotonic `.awake` clock and `.rebuild` or `ReadFailed` loss, which recreates the watcher before scanning. `.root_changed` is terminal and `Canceled` propagates. Demand stays latched so `scanned` clears a full demand, `refreshed` clears paths only, and an unacknowledged path plan escalates to full.
 
 Offline, initial and retry passes still scan. `Folder.generation` and `openHistory` fail `RootChanged` when the watched path or borrowed share no longer matches the pinned root.
 
-Per-hint refresh bounds only the filesystem walk and file hashing. It does not avoid O(N) metadata work: the scoped pass reopens `History`, revalidates the packed records and compares full local and remote rows and versions. `mmap` writes or outside-hardlink writes with no watcher event may still wait for the 300 s fallback.
+Per-hint refresh bounds only the filesystem walk and file hashes. The scoped pass still reads, verifies and compares all local and peer rows. Writes through `mmap` or outside hardlinks can escape watcher notice until the 300 s fallback.
 
 When a full clean scan in scratch matches the advertised snapshot, the tick skips `History` reopen, sweep, reconciliation and announce. A changed local scan reuses the observed view on its first reconciliation attempt.
 
@@ -144,7 +144,7 @@ The harness checks sent row counts, zero client payload bytes and under 8 MiB `r
 
 Worktree delete plus edit: `rchar` 35,740,104 to 2,190,576, `syscr` 24,215 to 23,895, elapsed 8570 to 8578 ms, 608 rows sent and 608 received, with no requested or reused bytes. Next single edit: `rchar` 34,945,181 to 1,399,473, `syscr` 15,332 to 15,042, elapsed 8313 to 8298 ms.
 
-`rchar` and `syscr` are process I/O counters, not physical disk reads. These are one run each, not a distribution, and elapsed time did not improve while `syscr` fell only slightly, so this makes no latency or physical disk claim. The `rchar` drop reflects skipped full-tree walks and file hashing. Per-hint metadata work remains O(N): the scoped pass reopens `History`, revalidates the pack and compares full rows.
+`rchar` and `syscr` are process I/O counters, not physical disk reads. These are one run each, not a distribution, and elapsed time did not improve while `syscr` fell only slightly, so this makes no latency or physical disk claim. The `rchar` drop reflects skipped full-tree walks and file hashing. At that revision, each scoped pass reopened `History`, verified the whole pack and compared full rows.
 
 Reproduce by building each checkout with `-Doptimize=fast` and running the same harness from this change against each binary:
 
@@ -252,6 +252,25 @@ The 10k to 100k slope is 870 bytes per path at rest and 3,323 at peak. The impli
 
 The local edit and echo cost 252,071,255 logical read bytes. The stock edit cost 378,143,968 for 19 payload bytes. Before any limit increase, measure a bounded merge over verified index rows instead of full local and peer arrays. Preserve alias checks, pending intents and complete preflight before publication.
 
+#### Retain verified index state across scoped passes
+
+After a successful sweep, watch records file metadata before it releases `edit.lock`. `backing.zig` checks the active base, head, pack, Store lock and private directories against this record. A mismatch stops the session. These checks detect unexpected changes under the private single-writer contract. They do not prove file integrity.
+
+Between passes, each peer batch checks the record before acceptance and refreshes it after persistence. During reconciliation the record is absent until the next successful sweep. Scoped passes without a record reopen `History`. Retries and fallback to a full pass still reopen it before any remote publication.
+
+For slots with at least 1,024 rows, `History.scanSlot` sorts 40-byte descriptors by pack offset. It verifies each payload digest and places the decoded row at its original ordinal. A separate index scan checks each name and sequence. If descriptor allocation fails, the direct path reads in name order.
+
+The same Linux arm64 fast 100k fixture compared `3b634e9` with both changes against stock v2.2.0. Each stage includes two quiet ticks and exact tree checks. Values are client logical read bytes and calls from `/proc`, not physical I/O.
+
+| Stage | Bytes before | Bytes after | Calls before | Calls after |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 11,258,665,856 | 3,362,412,142 | 6,362,595 | 600,194 |
+| Local edit and echo | 252,071,255 | 76,021,804 | 205,227 | 4,665 |
+| Stock edit | 378,143,968 | 206,347,976 | 407,848 | 108,428 |
+| Restart | 329,963,598 | 334,000,048 | 406,692 | 307,843 |
+
+The local edit took 10.409 s before and 10.574 s after. CPU ticks fell from 250 to 229. Restart read 1.2% more bytes with read-ahead. Peak RSS rose from 364,636 to 366,488 KiB. Neither elapsed time nor peak memory improved in this run.
+
 ### Writer contract
 
 External local edits are allowed between reconciliation passes only under `STATE_DIR/edit.lock`. The client creates this file after its first `History.open`. A writer opens the existing file and holds an exclusive advisory flock across local edits and forced stock scan. The client holds the same lock across generation check, offline scan, reconciliation and incoming transfers. Between passes it serves requests without the lock. It may also serve while waiting for `edit.lock` and interleaved during block transfer. Concurrent uncooperative writers are unsupported. The watch harness edits under the lock and forces stock scans through loopback REST. Watch shares the sandbox limits and assumptions below. macOS sandbox coverage is TODO.
@@ -310,7 +329,7 @@ SYNCOMATIC_SOAK_ROUNDS=8 go test -v -count=1 -timeout 20m -run TestWatchSoak ./i
 | --- | --- | --- |
 | `src/pull/history.zig` packs whole `FileInfo` protobuf records into one append-only file, and `open` verifies every record and payload digest ([storage decision](STORAGE.md)). | Packing is measured only at the 4096-path sandbox bound; version vectors and block lists are not interned, and reopen still reads every payload. | On the same 100k tree, compare inode count, peak RSS, cold start and warm restart against the `9d904ad` per-file baseline. |
 | `edit.lock` is cooperative and reconciliation still needs the watch session ([storage decision](STORAGE.md)). | Uncooperative writers are unsupported and full folder decoupling is unfinished. | Concurrent-writer tests pass without `edit.lock` and reconciliation runs without a watch session. |
-| `--watch` hint refresh bounds only the filesystem scan. Each hinted pass reopens `History`, revalidates the whole pack and compares full local and remote rows, while periodic ticks and ambiguous or lossy events still run full scans. | Per-hint metadata cost and `edit.lock` hold time still scale with the tree, and the measured single-edit run showed no elapsed improvement. | Revisit when a hinted single edit on a disposable 100k-path tree avoids the full pack reopen or full-row compare, or runs in less elapsed time than the full-scan baseline. Retire periodic full scans when incremental events pass the 100k-path macOS and multi-peer tests. |
+| A scoped pass reuses `History` but still verifies all live references and compares all rows. | A 100k local edit and echo read 76 MB. Metadata cost and `edit.lock` duration still depend on tree size. | Compare a change-only pass with the full oracle on the same 100k tree. Preserve the periodic full scan for missed events. |
 | `--watch` is Linux-only and sandbox bounds limit files, names and peers. | No macOS, multi-peer or representative-tree evidence. | Disposable Linux/macOS multi-peer 100k-path exit test passes. |
 | History state is version 3 and disposable; it rejects v2 scratch state with no migration or identity reuse ([storage decision](STORAGE.md)). | A live folder cannot cut over or import history. | Cutover rehearsal proves identity reuse, history import and format migration with rollback. |
 
