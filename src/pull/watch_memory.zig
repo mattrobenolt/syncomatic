@@ -167,8 +167,27 @@ pub const Storage = struct {
 const warm_prefix_bytes: usize = 2 * 1024 * 1024;
 
 pub const Workspace = struct {
+    const vtable: Allocator.VTable = .{
+        .alloc = rawAlloc,
+        .resize = rawResize,
+        .remap = rawRemap,
+        .free = rawFree,
+    };
+
     fixed: FixedBufferAllocator,
     peak: usize,
+
+    /// A LIFO scratch phase. Deinit before resetting or deinitializing the
+    /// Workspace; every allocation after the mark is then reclaimed.
+    pub const Scope = struct {
+        workspace: *Workspace,
+        end_index: usize,
+
+        pub fn deinit(self: *Scope) void {
+            defer self.* = undefined;
+            self.workspace.rewind(self.end_index);
+        }
+    };
 
     pub fn init(gpa: Allocator, bytes: usize) !Workspace {
         if (bytes == 0) return .{ .fixed = .init(&.{}), .peak = 0 };
@@ -195,15 +214,15 @@ pub const Workspace = struct {
     }
 
     pub fn allocator(self: *Workspace) Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .alloc = rawAlloc,
-                .resize = rawResize,
-                .remap = rawRemap,
-                .free = rawFree,
-            },
-        };
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    /// Mark a scratch phase only for a Workspace allocator. Other allocators
+    /// return null without inspecting or casting their context.
+    pub fn scope(arena: Allocator) ?Scope {
+        if (arena.vtable != &vtable) return null;
+        const workspace: *Workspace = @ptrCast(@alignCast(arena.ptr));
+        return .{ .workspace = workspace, .end_index = workspace.fixed.end_index };
     }
 
     pub fn reset(self: *Workspace) void {
@@ -482,6 +501,29 @@ test "Workspace rewind preserves its watermark and trim retains page neighbors" 
     const again = allocator.rawAlloc(16, .@"1", 0) orelse return error.OutOfMemory;
     try testing.expect(again == buffer.ptr);
     workspace.reset();
+}
+
+test "Workspace scopes nest and ignore ordinary allocators" {
+    try testing.expect(Workspace.scope(testing.allocator) == null);
+    var workspace: Workspace = try .init(testing.allocator, 256);
+    defer workspace.deinit(testing.allocator);
+    const arena = workspace.allocator();
+    const retained = try arena.alloc(u8, 8);
+    @memset(retained, 0x11);
+    const retained_end = workspace.fixed.end_index;
+
+    var outer = Workspace.scope(arena).?;
+    const outer_temporary = try arena.alloc(u8, 16);
+    @memset(outer_temporary, 0x22);
+    const outer_end = workspace.fixed.end_index;
+    var inner = Workspace.scope(arena).?;
+    const inner_temporary = try arena.alloc(u8, 16);
+    @memset(inner_temporary, 0x33);
+    inner.deinit();
+    try testing.expectEqual(outer_end, workspace.fixed.end_index);
+    outer.deinit();
+    try testing.expectEqual(retained_end, workspace.fixed.end_index);
+    try testing.expect(mem.allEqual(u8, retained, 0x11));
 }
 
 test "Workspace peak survives grow shrink and last-allocation free" {

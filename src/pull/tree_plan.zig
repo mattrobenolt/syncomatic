@@ -22,6 +22,7 @@ const max_files = @import("limits.zig").max_files;
 const FileInfo = @import("metadata.zig").FileInfo;
 const paths = @import("paths.zig");
 const scan = @import("scan.zig");
+const Workspace = @import("watch_memory.zig").Workspace;
 
 const Phase = enum(u8) {
     remove,
@@ -50,6 +51,16 @@ pub fn order(
     remote: []const FileInfo,
     final: []const FileInfo,
 ) ![]const usize {
+    try validateRowCounts(local, remote, final);
+
+    // The caller keeps the result. An outer error mark releases it on failure,
+    // while the inner phase reclaims every temporary after a successful order.
+    var failure_scope = Workspace.scope(arena);
+    errdefer if (failure_scope) |*scope| scope.deinit();
+    const result = try arena.alloc(usize, remote.len);
+    var scratch_scope = Workspace.scope(arena);
+    defer if (scratch_scope) |*scope| scope.deinit();
+
     var local_index = try indexRows(arena, local);
     defer local_index.deinit();
     var remote_index = try indexRows(arena, remote);
@@ -80,7 +91,6 @@ pub fn order(
     }
 
     mem.sort(PlanEntry, entries.items, {}, entryBefore);
-    const result = try arena.alloc(usize, entries.items.len);
     for (entries.items, result) |entry, *remote_position| {
         remote_position.* = entry.remote_index;
     }
@@ -110,16 +120,28 @@ pub fn validateAliases(
     remote: []const FileInfo,
     final: []const FileInfo,
 ) !void {
-    if (local.len > max_files) return error.TooManyFiles;
-    if (remote.len > max_files) return error.TooManyFiles;
-    if (final.len > max_files) return error.TooManyFiles;
+    try validateRowCounts(local, remote, final);
 
+    // The map and its folded keys share this phase, so rewind only after
+    // deinit. Inputs and all earlier allocations survive both success and error.
+    var scratch_scope = Workspace.scope(arena);
+    defer if (scratch_scope) |*scope| scope.deinit();
     var aliases: StringHashMap([]const u8) = .init(arena);
     defer aliases.deinit();
     try aliases.ensureTotalCapacity(@intCast(local.len + remote.len + final.len));
     try addAliasRows(arena, &aliases, local);
     try addAliasRows(arena, &aliases, remote);
     try addAliasRows(arena, &aliases, final);
+}
+
+fn validateRowCounts(
+    local: []const FileInfo,
+    remote: []const FileInfo,
+    final: []const FileInfo,
+) !void {
+    if (local.len > max_files) return error.TooManyFiles;
+    if (remote.len > max_files) return error.TooManyFiles;
+    if (final.len > max_files) return error.TooManyFiles;
 }
 
 fn addAliasRows(
@@ -273,6 +295,78 @@ test "tree plan: empty inputs return an empty permutation" {
     defer arena.deinit();
     const result = try order(arena.allocator(), &.{}, &.{}, &.{});
     try testing.expectEqual(@as(usize, 0), result.len);
+}
+
+test "tree plan: Workspace alias validation rewinds success and failure exactly" {
+    var workspace: Workspace = try .init(testing.allocator, 64 * 1024);
+    defer workspace.deinit(testing.allocator);
+    const arena = workspace.allocator();
+    const file = bep.messages.FileInfoType.FILE_INFO_TYPE_FILE;
+    const input_name = try arena.dupe(u8, "dir/file");
+    const valid = [_]FileInfo{
+        row("dir", directory_type),
+        row(input_name, file),
+    };
+    const mark = workspace.fixed.end_index;
+
+    try validateAliases(arena, &.{}, &valid, &.{});
+    try testing.expectEqual(mark, workspace.fixed.end_index);
+    try testing.expectEqualStrings("dir/file", input_name);
+    const peak = workspace.peak;
+    try testing.expect(peak > mark);
+    @memset(workspace.fixed.buffer[mark..peak], 0xa5);
+    const reused = try arena.alloc(u8, peak - mark);
+    try testing.expect(reused.ptr == workspace.fixed.buffer.ptr + mark);
+    try testing.expectEqualStrings("dir/file", input_name);
+
+    workspace.rewind(mark);
+    const invalid = [_]FileInfo{ row("Foo", file), row("foo", file) };
+    try testing.expectError(
+        error.CaseCollision,
+        validateAliases(arena, &.{}, &invalid, &.{}),
+    );
+    try testing.expectEqual(mark, workspace.fixed.end_index);
+    try testing.expectEqualStrings("dir/file", input_name);
+}
+
+test "tree plan: Workspace order retains only its result and rewinds failures" {
+    var workspace: Workspace = try .init(testing.allocator, 64 * 1024);
+    defer workspace.deinit(testing.allocator);
+    const arena = workspace.allocator();
+    const file = bep.messages.FileInfoType.FILE_INFO_TYPE_FILE;
+    const input_dir = try arena.dupe(u8, "dir");
+    const input_file = try arena.dupe(u8, "dir/file");
+    const final = [_]FileInfo{
+        row(input_dir, directory_type),
+        row(input_file, file),
+    };
+    const remote = [_]FileInfo{ final[1], final[0] };
+    const initial = workspace.fixed.end_index;
+
+    const result = try order(arena, &.{}, &remote, &final);
+    const result_start = @intFromPtr(result.ptr) - @intFromPtr(workspace.fixed.buffer.ptr);
+    const result_end = result_start + result.len * @sizeOf(usize);
+    try testing.expectEqual(result_end, workspace.fixed.end_index);
+    try expectOrderNames(&remote, result, &.{ "dir", "dir/file" });
+    const peak = workspace.peak;
+    try testing.expect(peak > result_end);
+    @memset(workspace.fixed.buffer[result_end..peak], 0xa5);
+    try expectOrderNames(&remote, result, &.{ "dir", "dir/file" });
+    try testing.expectEqualStrings("dir", input_dir);
+    try testing.expectEqualStrings("dir/file", input_file);
+    const reused = try arena.alloc(u8, peak - result_end);
+    try testing.expect(reused.ptr == workspace.fixed.buffer.ptr + result_end);
+    try expectOrderNames(&remote, result, &.{ "dir", "dir/file" });
+
+    workspace.rewind(initial);
+    const missing = [_]FileInfo{row("missing/child", file)};
+    try testing.expectError(
+        error.MissingParent,
+        order(arena, &.{}, &missing, &missing),
+    );
+    try testing.expectEqual(initial, workspace.fixed.end_index);
+    try testing.expectEqualStrings("dir", input_dir);
+    try testing.expectEqualStrings("dir/file", input_file);
 }
 
 test "tree plan: changes use final kinds and deterministic remove directory leaf phases" {

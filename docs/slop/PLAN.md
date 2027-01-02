@@ -271,6 +271,12 @@ The same Linux arm64 fast 100k fixture compared `3b634e9` with both changes agai
 
 The local edit took 10.409 s before and 10.574 s after. CPU ticks fell from 250 to 229. Restart read 1.2% more bytes with read-ahead. Peak RSS rose from 364,636 to 366,488 KiB. Neither elapsed time nor peak memory improved in this run.
 
+#### Release alias and topology scratch before publication
+
+`tree_plan.order` reserves the result before it builds temporary indexes. `Workspace.scope` rewinds each temporary region after its last use. A failed plan also releases the result. Other allocators retain their existing lifetime rules. Tests overwrite the reclaimed bytes and check that the input names and result order survive.
+
+Against `b32f84d`, peak RSS fell from 366,488 to 312,924 KiB on the same 100k test. The local edit and echo took 10.530 s, with 75,956,264 logical read bytes and 4,661 calls. The stock edit took 9.681 s, with 206,259,983 bytes and 108,424 calls. Restart transferred no rows or blocks. The test took 408.20 s. These single runs do not establish a latency improvement.
+
 ### Writer contract
 
 External local edits are allowed between reconciliation passes only under `STATE_DIR/edit.lock`. The client creates this file after its first `History.open`. A writer opens the existing file and holds an exclusive advisory flock across local edits and forced stock scan. The client holds the same lock across generation check, offline scan, reconciliation and incoming transfers. Between passes it serves requests without the lock. It may also serve while waiting for `edit.lock` and interleaved during block transfer. Concurrent uncooperative writers are unsupported. The watch harness edits under the lock and forces stock scans through loopback REST. Watch shares the sandbox limits and assumptions below. macOS sandbox coverage is TODO.
